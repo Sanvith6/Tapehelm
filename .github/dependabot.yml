@@ -5,11 +5,20 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
       arrow-parquet:
         patterns:
           - "arrow-*"
           - "parquet"
+      rustcrypto:
+        patterns:
+          - "sha2"
+          - "hkdf"
+          - "chacha20poly1305"
+          - "digest"
       rustls:
         patterns:
           - "rustls*"
@@ -23,6 +32,16 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    groups:
+      react:
+        patterns:
+          - "react"
+          - "react-dom"
+          - "@types/react"
+          - "@types/react-dom"
 
   - package-ecosystem: "github-actions"
     directory: "/"
