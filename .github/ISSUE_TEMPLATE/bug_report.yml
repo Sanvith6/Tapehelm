@@ -1,0 +1,37 @@
+name: Bug Report
+description: Report a reproducible bug in Tapehelm (CLI, WAL, risk kernel, UI, or docs)
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security Reminder:** NEVER paste Zerodha passwords, TOTP codes, `config.json`, session tokens, `DHAN_ACCESS_TOKEN`, or live account credentials into a public issue.
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Concise summary of what went wrong and what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      description: Exact command(s) or minimal anonymized CSV/fixture snippet to reproduce.
+      placeholder: |
+        tapehelm ...
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Actual Output / Logs
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Tapehelm Version & OS
+      placeholder: "tapehelm 0.1.0 | Windows 11 x86_64 | kite-cli 0.2.10"
+    validations:
+      required: true

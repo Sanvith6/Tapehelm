@@ -4,7 +4,7 @@
 
 $ErrorActionPreference = 'Stop'
 
-$Repo = if ($env:TAPEHELM_REPO) { $env:TAPEHELM_REPO } else { 'tapehelm/tapehelm' }
+$Repo = if ($env:TAPEHELM_REPO) { $env:TAPEHELM_REPO } else { 'Sanvith6/Tapehelm' }
 $Version = if ($env:TAPEHELM_VERSION) { $env:TAPEHELM_VERSION } else { 'latest' }
 $InstallDir = if ($env:TAPEHELM_INSTALL_DIR) {
     $env:TAPEHELM_INSTALL_DIR

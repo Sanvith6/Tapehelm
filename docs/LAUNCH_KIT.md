@@ -61,7 +61,7 @@ Get-FileHash .\tapehelm-v0.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 >
 > No unattended live execution, no credential storage. Runs fully offline with a wire-compatible `mock-kite` binary and a bundled Tradebook CSV demonstrating a counterfactual autopsy.
 >
-> Repo: https://github.com/tapehelm/tapehelm
+> Repo: https://github.com/Sanvith6/Tapehelm
 
 ---
 
@@ -92,7 +92,7 @@ Get-FileHash .\tapehelm-v0.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
    > - Pure-Rust Zstd Parquet + Black-Scholes Greeks/GEX
    > - ChaCha20-Poly1305 headless VPS sync (`daemon`/`connect`)
    >
-   > Apache-2.0 · Zero credential storage: https://github.com/tapehelm/tapehelm
+   > Apache-2.0 · Zero credential storage: https://github.com/Sanvith6/Tapehelm
 
 ---
 
@@ -108,7 +108,7 @@ Get-FileHash .\tapehelm-v0.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 > 2. **Fail-closed safety for MCP & OpenAlgo migrations:** Both `tapehelm mcp serve` and `tapehelm up --compat openalgo-v1` route strictly to `RiskKernel` -> 5-level `L2Matcher` -> `PaperLedger` -> binary WAL. `--confirm`, `request post|put|delete`, and Dhan `POST`/`PUT`/`DELETE` are physically blocked in safe modes.
 > 3. **Deterministic chaos replay & Parquet Time-Machine:** Replays 100k ticks across expiry gamma spikes, 429 storms, and 12s WS blackouts in ~51–54 ms per scenario, and archives ticks/candles/options OI + Black-Scholes Greeks/GEX as Zstd Parquet (DuckDB-ready).
 >
-> Strict scope: no unattended live auto-trading, no credential storage, Apache-2.0. Would love feedback from Indian Rust devs and systematic traders: https://github.com/tapehelm/tapehelm
+> Strict scope: no unattended live auto-trading, no credential storage, Apache-2.0. Would love feedback from Indian Rust devs and systematic traders: https://github.com/Sanvith6/Tapehelm
 
 ---
 

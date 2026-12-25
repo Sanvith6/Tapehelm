@@ -4,9 +4,9 @@ PackageVersion: 0.1.0
 PackageLocale: en-US
 Publisher: Tapehelm Contributors
 PackageName: Tapehelm
-PackageUrl: https://github.com/tapehelm/tapehelm
+PackageUrl: https://github.com/Sanvith6/Tapehelm
 License: Apache-2.0
-LicenseUrl: https://github.com/tapehelm/tapehelm/blob/main/LICENSE
+LicenseUrl: https://github.com/Sanvith6/Tapehelm/blob/main/LICENSE
 ShortDescription: Single-binary Rust deterministic trading OS, L2 chaos engine, counterfactual trade autopsy, and fail-closed AI risk kernel.
 Tags:
   - trading
@@ -23,7 +23,7 @@ Installers:
     NestedInstallerFiles:
       - RelativeFilePath: tapehelm.exe
         PortableCommandAlias: tapehelm
-    InstallerUrl: https://github.com/tapehelm/tapehelm/releases/download/v<VERSION>/tapehelm-v<VERSION>-x86_64-pc-windows-msvc.zip
+    InstallerUrl: https://github.com/Sanvith6/Tapehelm/releases/download/v<VERSION>/tapehelm-v<VERSION>-x86_64-pc-windows-msvc.zip
     InstallerSha256: <REPLACE_WITH_SHA256_FROM_SHA256SUMS_TXT>
 ManifestType: singleton
 ManifestVersion: 1.6.0

@@ -1,0 +1,39 @@
+# Changelog
+
+All notable changes to **Tapehelm** are documented in this file.
+Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-25
+
+Initial public release of **Tapehelm** — a single-binary (`13.21 MB`) Apache-2.0 Rust Deterministic Trading OS, 1000x L2 Chaos Engine, Counterfactual Trade Autopsy, and Fail-Closed AI Risk Kernel.
+
+### Added
+- **Deterministic Core (`th-core`, `th-wal`, `th-book`, `th-risk`, `th-chaos`):**
+  - Fixed-point `Price(i64)` (`PRICE_SCALE = 10_000`), `Qty(i64)`, `i128` checked notional math, zero-allocation 5-level `L2Tick`, `Clock`, and `BrokerAdapter` traits.
+  - Append-only 26-byte little-endian binary WAL with IEEE CRC32 trailers, `SIGKILL` torn-tail recovery, hard `MidStreamCorruption` errors, `SyncPolicy`, and deterministic SHA-256 replay hashing.
+  - 5-level L2 matching engine, post-April 2026 Zerodha/NSE statutory fee calculator (Futures STT `0.05%` sell, Options STT `0.15%` sell, nearest-rupee rounding, GST, stamp duty), and `PaperLedger` with exact `cost_basis_paise` accounting.
+  - Synchronous fail-closed `RiskKernel` (mode lock, kill-switch latch, idempotency ledger, order/symbol caps, anti-revenge cooldown, sliding-window rate shaper).
+  - `SplitMix64` PRNG, 3 chaos scenarios (`expiry-gamma-spike`, `rate-limit-429-storm`, `ws-blackout-partial-race`), `Sequencer`, `Strategy` trait, `BarAggregator`, differential fuzzer (`diff_fuzz`), and isolated latency benchmark (`bench_latency`).
+- **Broker Adapters, Safety & Audit (`th-kite`, `th-mock-kite`, `th-dhan`, `th-audit`, `th-mcp`):**
+  - Fail-closed `kite-cli` v0.2.9/v0.2.10+ subprocess adapter (`Command::new` only, no shell) with supervised NDJSON streaming (`StreamHandle`), `KiteRatePacer`, and `kite auth login` session nudges.
+  - Offline wire-compatible `mock-kite` binary (`portfolio summary`, `--mtf`, `session_expired`, `SENSEX`/`BANKEX`, fault injection, exit `99` `--confirm` tripwire).
+  - Direct DhanHQ v2 read-only `BrokerAdapter` (`rustls-tls`, redacted `Debug`, `DhanRatePacer`, fail-closed mutation lock).
+  - Read-only FIFO counterfactual trade autopsy (`th-audit`) with UTF-8 BOM CSV handling, revenge size-up detection, and `DailyLossCap` / `MaxDailyTrades` / `NoLateEntries` simulators.
+  - Safe stdio JSON-RPC 2.0 MCP server (`th-mcp`) with 8 tools locked to `ReadOnly` / `PaperOnly`.
+- **Storage, Console, Compat, Python SDK & Split Sync (`th-store`, `th-server`, `th-compat`, `th-py`, `th-sync`, `th-cli`, `ui/`):**
+  - Pure-Rust Zstd Parquet warehouse (`ticks/`, `candles_1m/`, `options_oi/`) with IST dynamic date partitions and unique run IDs, plus cold-path Black-Scholes Greeks/GEX (Kite share-quantity OI convention).
+  - Localhost-only (`127.0.0.1`) Axum server embedding the monochrome obsidian React/Tailwind UI (`ui/dist`) with 256-bit CSPRNG token auth, constant-time compare, CSP, and WebSocket streaming.
+  - Opt-in OpenAlgo v1 compatibility shim (`--compat openalgo-v1`), excluded PyO3 `abi3-py310` Python SDK (`crates/th-py`), and HKDF-SHA256 + ChaCha20-Poly1305 AEAD split-mode RPC (`daemon` / `connect` read-only WAL mirror).
+  - Single-binary `tapehelm` CLI with `--version`/`-V`/`version`, `doctor`, `audit`, `replay`, `record`, `archive`, `up`, `daemon`, `connect`, `completions`, and `mcp`.
+- **Security Hardening & Verification:**
+  - Fail-closed explicit flag allowlist in `th-kite::guard` (eliminating unknown-flag skip masking).
+  - Durable WAL-persisted manual kill-switch latch (`KILL_SWITCH:LATCHED`) re-latched automatically on restart.
+  - Fail-closed `Host`/`Origin` enforcement (`403` on missing/non-UTF-8/non-loopback) on both console and daemon routers.
+  - HTTPS-only SHA-256-verified installers (`scripts/install.sh`, `scripts/install.ps1`), cross-platform CI/release workflows, and winget manifest template.
+  - Verified against 1M-op × 2 differential fuzz (`0 paise` drift), 15s concurrent HTTP+OpenAlgo+4-WS soak (`39,553` reqs, `0` `5xx`, `100,968` WS frames), 200-RPC dual-process burst soak, and `90` total tests (`80` Rust + `5` UI + `3` Python SDK + `2` soak).
+
+### Fixed
+- Eliminated a **2-paisa multi-level VWAP rounding drift** caught by `diff_fuzz` by tracking exact signed integer `cost_basis_paise` per position in `PaperLedger`.
+- Added UTF-8 BOM stripping in `th-audit` CSV header parsing.
+- Replaced hardcoded `"2026-12-25"` / `"rec001"` / `"snap001"` Parquet partition names with IST dates and unique run IDs.
+- Fixed `kite login` → `kite auth login` session nudge text to match `zerodha/kite-cli`.

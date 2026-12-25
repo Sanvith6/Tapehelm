@@ -24,7 +24,9 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
 license = "Apache-2.0"
-repository = "https://github.com/tapehelm/tapehelm"
+repository = "https://github.com/Sanvith6/Tapehelm"
+homepage = "https://github.com/Sanvith6/Tapehelm"
+description = "Deterministic Rust Trading OS, 1000x L2 Chaos Engine, Counterfactual Trade Autopsy & Fail-Closed AI Risk Kernel"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

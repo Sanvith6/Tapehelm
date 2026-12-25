@@ -1,0 +1,37 @@
+name: Feature Request
+description: Propose an improvement aligned with Tapehelm's local-first, fail-closed design
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Note: Tapehelm strictly excludes unattended live auto-execution, credential storage, and signal marketplaces.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What workflow friction or missing capability does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Outline the CLI flag, crate boundary, API shape, or UI change.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Core / WAL / Book / Risk
+        - CLI (`th-cli`)
+        - Broker Adapters (`th-kite` / `th-dhan`)
+        - Audit / Parquet / Greeks (`th-audit` / `th-store`)
+        - Server / UI / OpenAlgo / MCP
+        - Python SDK (`th-py`)
+        - Docs / CI / Packaging
+    validations:
+      required: true

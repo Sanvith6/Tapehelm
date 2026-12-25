@@ -1,116 +1,207 @@
-# Tapehelm
+<div align="center">
 
-**Deterministic Trading OS, 1000x L2 Chaos Engine, Counterfactual Trade Autopsy & Fail-Closed AI Risk Kernel.**
+<img src="docs/assets/banner.svg" alt="Tapehelm — Deterministic Trading OS, 1000x L2 Chaos Engine, Fail-Closed AI Risk Kernel" width="100%" />
 
-Apache-2.0 · Single `13.21 MB` Rust binary · Built for Zerodha `kite-cli` v0.2.9+ and DhanHQ API v2 · Zero Rust `unsafe` · Zero floats on the hot path.
+<p>
+  <a href="https://github.com/Sanvith6/Tapehelm/actions/workflows/ci.yml"><img src="https://github.com/Sanvith6/Tapehelm/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/Sanvith6/Tapehelm/releases"><img src="https://img.shields.io/github/v/release/Sanvith6/Tapehelm?style=flat-square&color=111114&labelColor=09090B" alt="Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-111114?style=flat-square&labelColor=09090B" alt="License" /></a>
+  <img src="https://img.shields.io/badge/rust-1.80%2B-111114?style=flat-square&labelColor=09090B" alt="Rust MSRV 1.80+" />
+  <img src="https://img.shields.io/badge/unsafe-0%20lines-10B981?style=flat-square&labelColor=09090B" alt="Zero unsafe" />
+</p>
+
+<p>
+  <a href="#installation">Install</a> ·
+  <a href="#60-second-quickstart">60s Quickstart</a> ·
+  <a href="#verified-benchmarks">Benchmarks</a> ·
+  <a href="docs/ARCHITECTURE.md">Architecture</a> ·
+  <a href="docs/SECURITY.md">Security</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
+
+</div>
 
 ---
 
-## Why Tapehelm
+## The Problem & Why Tapehelm
 
-| Capability | Python Monoliths (Flask/SQLite) | Raw CLI / MCP Wrappers | Tapehelm (`v0.1.0`) |
-|---|---|---|---|
-| Isolated order hot-path `p99` | ~5–50 ms (GIL + ORM) | Network-bound | **`2.9–4.0 μs`** (`SyncPolicy::Never`) |
+Indian retail systematic traders face two bad defaults: Python monoliths that suffer GIL and SQLite jitter while simulating fills at naive mid-prices without realistic statutory charges, and thin CLI/MCP wrappers that let scripts or AI agents accidentally dispatch live `--confirm` orders with no hard pre-trade risk kernel.
+
+**Tapehelm** replaces both with a single **`13.21 MB`** Apache-2.0 Rust binary built around Zerodha `kite-cli` v0.2.9/v0.2.10+ and DhanHQ API v2: fixed-point integer math (zero floats on the hot path), 5-level L2 depth slippage, post-April 2026 NSE/Zerodha statutory fees, a 26-byte CRC32 Write-Ahead Log, an embedded obsidian monochrome console, and a fail-closed AI risk kernel that physically blocks live mutations in safe modes.
+
+| Capability | Python Monoliths (e.g. OpenAlgo) | Raw CLI / MCP Wrappers | Tapehelm (`v0.1.0`) |
+| --- | --- | --- | --- |
+| Isolated order hot-path `p99` | ~5–50 ms (GIL + ORM) | Network-bound | **`2.5–4.0 μs`** (`SyncPolicy::Never`) |
 | Price & P&L arithmetic | IEEE-754 `float` | Pass-through | Fixed-point `Price(i64)` (`0 paise` drift) |
-| Paper fill realism | LTP / mid-price | None | 5-level L2 depth walking + post-April 2026 Zerodha/NSE fees |
+| Paper fill realism | LTP / mid-price | None | 5-level L2 depth walking + post-April 2026 statutory fees |
 | AI / MCP safety model | Prompt discipline | Thin CLI forwarding | Fail-closed `READ_ONLY`/`PAPER_ONLY`, hard `--confirm` block |
-| Crash & replay integrity | SQLite WAL | None | 26-byte CRC32 binary WAL + SHA-256 parity (`494–679 MiB/s` replay) |
+| Crash & replay integrity | SQLite WAL | None | 26-byte CRC32 binary WAL + SHA-256 parity (`494–679 MiB/s`) |
 | Historical warehouse | SQLite / CSV | None | Pure-Rust Zstd Parquet (DuckDB / Polars queryable) |
 | Deployment | Python venv + deps | Runtime scripts | Single `13.21 MB` binary w/ embedded obsidian UI |
-| License | Varies (often GPL/AGPL) | Varies | **Apache-2.0** |
+| License | Often GPL / AGPL | Varies | **Apache-2.0** |
 
 ---
 
-## Verified Numbers (`v0.1.0`, Windows x86_64 `--release` snapshot)
+## Installation
 
-Single-machine release snapshot ranges reflecting normal OS scheduling and storage variance:
+### One-Line Binary Install (SHA-256 Verified, HTTPS-Only)
 
-- **`2.9–4.0 μs`** isolated order-only `p99` (`10,000` consecutive full orders, `SyncPolicy::Never`; `p50 = 1.0–1.4 μs`, `p99.9 = 25.7–36.5 μs`)
-- **`1.48–1.75M ticks/s`** tick-only ingestion (`100,000` L2 ticks, `p99 = 0.5–1.1 μs`)
-- **`494–679 MiB/s`** cold WAL replay (`100,000` frames / `27.4 MB` in `38.47–52.86 ms`, `1.89–2.60M frames/s`)
-- **`0 paise`** conservation drift across **`100,000` fuzzed ops** + **`13`** torn-tail `SIGKILL` recoveries (`determinism=PASS`)
-- **`0`** Rust `unsafe` lines across all 16 crates; **`0`** `f32`/`f64` lines across all 15 hot-path crates
-- **`80 / 80`** Rust workspace tests (+ 5 UI + 3 Python SDK = **`88`** total) passing · **`13.21 MB`** single binary (embedded React UI, pure-Rust `rustls-tls`, Arrow/Parquet/Zstd, ChaCha20-Poly1305)
+```sh
+# Linux / macOS
+curl -fsSL https://raw.githubusercontent.com/Sanvith6/Tapehelm/main/scripts/install.sh | sh
+```
 
-See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for reproduction commands and raw outputs (including `EveryNFrames(256)` fsync tail latency).
+```powershell
+# Windows (PowerShell 5.1+)
+irm https://raw.githubusercontent.com/Sanvith6/Tapehelm/main/scripts/install.ps1 | iex
+```
+
+### Build from Source
+
+```sh
+git clone https://github.com/Sanvith6/Tapehelm.git
+cd Tapehelm
+npm --prefix ui ci && npm --prefix ui run build
+cargo build --release -p th-cli
+```
 
 ---
 
 ## 60-Second Quickstart
 
-### 1. Install
-```bash
-# Linux / macOS (SHA-256 verified against SHA256SUMS.txt)
-curl -fsSL https://raw.githubusercontent.com/tapehelm/tapehelm/main/scripts/install.sh | bash
-```
-```powershell
-# Windows (PowerShell 5.1+, SHA-256 verified)
-irm https://raw.githubusercontent.com/tapehelm/tapehelm/main/scripts/install.ps1 | iex
-```
-Or build from source:
-```bash
-cargo build --release -p th-cli --bin tapehelm
-```
+### 1. Counterfactual Trade Autopsy (Read-Only, Zero Broker Login Needed)
 
-### 2. Counterfactual Trade Autopsy (60 Seconds, Read-Only)
-```bash
+```sh
 tapehelm audit --csv tests/fixtures/sample_console_tradebook.csv
 ```
-On the bundled 18-fill NSE Equity / NFO Option fixture, Tapehelm flags **2 revenge size-up trades**, applies post-April 2026 statutory fees (`Rs 481.22`), and quantifies **`Rs 8,493.25` saved** under `DailyLossCap (INR 3000)` and **`Rs 1,864.41` saved** under `MaxDailyTrades (3/day)` and `NoLateEntries (14:30 IST)`.
 
-### 3. 100,000-Tick Chaos Replay
-```bash
+<details>
+<summary>Sample terminal output (bundled 18-fill NSE Equity / NFO Option fixture)</summary>
+
+```text
+============================================================
+TAPEHELM 60-SECOND COUNTERFACTUAL TRADE AUTOPSY (READ-ONLY)
+============================================================
+Fills: 18 | Round-Trips: 9 | Open Lots: 0
+Gross P&L:      -Rs 9710.00
+Statutory Fees: Rs 481.22 (4.95% of |gross|)
+Net P&L:        -Rs 10191.22
+Win Rate:       44.44% | Profit Factor: 0.15
+Max Drawdown:   Rs 12051.51
+Revenge Flags:  2 (Size-Ups: 2)
+
+--- Hourly Expectancy (IST) ---
+Hour   Trades   Net P&L          Expectancy
+09:00  4        -Rs 6353.22      -Rs 1588.30
+10:00  2        -Rs 3157.76      -Rs 1578.88
+11:00  1        Rs 1184.17       Rs 1184.17
+14:00  1        -Rs 1071.37      -Rs 1071.37
+15:00  1        -Rs 793.04       -Rs 793.04
+
+--- Counterfactual Rules ---
+Rule             Threshold    Kept/Skip  Sim Net P&L      Delta
+DailyLossCap     INR 3000     5/4       -Rs 1697.97      Rs 8493.25
+MaxDailyTrades   3/day        7/2       -Rs 8326.81      Rs 1864.41
+NoLateEntries    14:30 IST    7/2       -Rs 8326.81      Rs 1864.41
+============================================================
+```
+
+</details>
+
+### 2. 100,000-Tick Chaos Replay
+
+```sh
 tapehelm replay --chaos all --ticks 100000
 ```
+
 Runs `expiry-gamma-spike`, `rate-limit-429-storm`, and `ws-blackout-partial-race` (100k ticks each) in ~51–54 ms per scenario with deterministic SHA-256 state hashes.
 
-### 4. Local Obsidian Console & OpenAlgo v1 Migration Shim
-```bash
-# Weekend/offline demo with embedded monochrome console on 127.0.0.1
+### 3. Local Obsidian Console & Opt-In OpenAlgo v1 Shim
+
+```sh
+# Offline demo console strictly bound to 127.0.0.1 with 256-bit per-launch token auth
 tapehelm up --demo-replay --csv tests/fixtures/sample_console_tradebook.csv
 
-# Mount optional OpenAlgo v1 drop-in shim at /api/v1 (routes strictly to PaperLedger + RiskKernel)
+# Mount opt-in OpenAlgo v1 compatibility shim at /api/v1 (routes strictly to PaperLedger + RiskKernel)
 tapehelm up --demo-replay --compat openalgo-v1 --compat-apikey dev-key
 ```
 
-### 5. Safe MCP Server (Claude Code / Cursor / Codex)
-```bash
+### 4. Fail-Closed MCP Server (Claude Code / Cursor / Codex)
+
+```sh
 tapehelm mcp config
 tapehelm mcp serve --mode paper-only
 ```
 
-### 6. Headless VPS Split Mode (Encrypted ChaCha20-Poly1305 RPC + WAL Mirror)
-```bash
-# On VPS
+### 5. Headless Split Mode (Encrypted ChaCha20-Poly1305 RPC + WAL Mirror)
+
+```sh
+# On VPS (binds AEAD RPC at /rpc/v1/sync)
 tapehelm daemon --bind 127.0.0.1:7700 --broker kite --demo-replay
 
-# On local desktop (binds read-only WAL mirror UI strictly to 127.0.0.1:7701, catches up mirror.wal)
+# On local desktop (read-only WAL mirror UI strictly on 127.0.0.1:7701)
 tapehelm connect --remote http://127.0.0.1:7700 --token <hex-token>
 ```
 
-> **`v0.1.0` scope notes:**
-> - `tapehelm connect` operates as a **read-only encrypted WAL mirror** in the local UI (local order/kill-switch mutations return `403`; encrypted `/rpc/v1/sync` supports remote RPCs directly, and UI write-forwarding is slated for `v0.2.0`).
-> - `--broker dhan` is live on `tapehelm doctor` and verified in `th-dhan`; direct Dhan streaming/console execution on `up`/`daemon` is slated for `v0.2.0` (`up`/`daemon` currently require `--broker kite`).
-> - OpenAlgo `POST /api/v1/cancelorder` and `POST /api/v1/cancelallorder` are instant-fill market-shim no-ops (no resting limit order book in `v0.1.0`).
+### 6. Python Strategy SDK (`abi3-py310`)
 
-### 7. Python Strategy SDK (`abi3-py310`)
-```bash
-uv venv .venv && source .venv/bin/activate
+```sh
+uv venv .venv
 PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 uvx maturin develop --manifest-path crates/th-py/Cargo.toml
 python examples/python/vwap_reclaim_strategy.py
 ```
 
+*(Shell completions: `tapehelm completions <bash|zsh|fish|powershell>` · Version: `tapehelm --version`)*
+
+---
+
+## Verified Benchmarks
+
+Measured on Windows x86_64 (`rustc 1.99.1`, `--release`, single-machine snapshots — see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for reproduction commands and `EveryNFrames(256)` disk `fsync` disclosure):
+
+| Metric | Measured Result |
+| --- | --- |
+| Isolated order-only `p99` (`SyncPolicy::Never`, 10k consecutive orders) | **`2.5–4.0 μs`** (`p50 = 1.0–1.4 μs`) |
+| Tick-only ingestion (100k L2 ticks) | **`1.48–1.97M ticks/s`** (`p99 = 0.4–1.1 μs`) |
+| Cold WAL replay (100k frames / `27.4 MB`, CRC32 + SHA-256) | **`494–679 MiB/s`** (`38.47–52.86 ms`) |
+| Differential fuzz endurance (`1,000,000 × 2` ops, `seed=2026`) | **`0 paise` drift** · `9.20s` · `sha256` match |
+| 15s concurrent soak (8 HTTP clients + OpenAlgo + 4 WS + hostile probes) | **`39,553` HTTP reqs**, **`0` `5xx`**, **`100,968` WS frames**, `relatch=true` |
+| Dual-process `daemon` + `connect` burst (200 RPCs + mid-stream kill/restart) | **`314 / 314` frames**, byte-identical WAL SHA-256 |
+| Automated tests | **`90` total verified** (`80` Rust + `5` UI + `3` Python SDK + `2` soak) |
+| Safety invariants & binary footprint | **`0` Rust `unsafe`** · **`0` hot-path floats** · **`13.21 MB`** single binary |
+
+> **Pre-`v0.1.0` fuzzer catch:** Before tagging `v0.1.0`, `diff_fuzz` caught a real **2-paisa accounting drift** caused by rounding `mark * qty` and `avg_entry_price * qty` independently after multi-level sub-paisa VWAP fills. Switching `PaperLedger` to exact signed integer `cost_basis_paise` eliminated the drift completely (**`0 paise` across 2,000,000 fuzzed ops**). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+---
+
+## Honest `v0.1.0` Scope & `v0.2.0` Roadmap
+
+### `v0.1.0` Boundaries
+- **`tapehelm connect`:** Operates as a **read-only encrypted WAL mirror** in the local UI (local order/kill-switch writes return `403`). Encrypted `/rpc/v1/sync` accepts remote RPCs directly.
+- **`--broker dhan`:** Live on `tapehelm doctor` and verified in `th-dhan`; `up` and `daemon` explicitly reject `--broker dhan` in `v0.1.0` and use `--broker kite`.
+- **OpenAlgo `cancelorder` / `cancelallorder`:** Instant-fill market-shim no-ops (no resting limit order book in `v0.1.0`).
+- **Reverse proxy guidance:** When running `daemon --bind 0.0.0.0 --compat openalgo-v1`, place it behind a TLS reverse proxy or WireGuard tunnel so OpenAlgo body `apikey` values never traverse plaintext HTTP.
+
+### `v0.2.0` Roadmap (Contributions Welcome)
+- [ ] Full order & kill-switch write forwarding in `tapehelm connect` UI proxy
+- [ ] Direct DhanHQ v2 streaming & console adapter on `up` / `daemon`
+- [ ] Resting limit order book (supporting real OpenAlgo `cancelorder` / `cancelallorder`)
+- [ ] Multi-symbol L2 selector & dynamic counterfactual threshold curves in `ui/`
+- [ ] Add `cargo-audit` to `.github/workflows/ci.yml`
+- [ ] Subcommand-aware `--help` and full flag shell completions
+
 ---
 
 ## Documentation
-- [Architecture & Crate Map](docs/ARCHITECTURE.md)
+
+- [Architecture & 16-Crate Map](docs/ARCHITECTURE.md)
 - [Security Model & Threat Mitigations](docs/SECURITY.md)
 - [Benchmarks & Differential Fuzzing](docs/BENCHMARKS.md)
-- [Launch Kit](docs/LAUNCH_KIT.md)
+- [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Launch Kit](docs/LAUNCH_KIT.md)
 
 ---
 
-## Compliance & Scope Notice
+## Safety, Compliance & License
 
 Tapehelm is strictly a **local-first verification engine, realistic paper-trading simulator, and read-only trade forensics tool**.
 - No unattended live auto-execution (`READ_ONLY` and `PAPER_ONLY` physically reject live broker mutations and `--confirm`).

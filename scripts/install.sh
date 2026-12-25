@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="${TAPEHELM_REPO:-tapehelm/tapehelm}"
+REPO="${TAPEHELM_REPO:-Sanvith6/Tapehelm}"
 VERSION="${TAPEHELM_VERSION:-latest}"
 INSTALL_DIR="${TAPEHELM_INSTALL_DIR:-$HOME/.local/bin}"
 
