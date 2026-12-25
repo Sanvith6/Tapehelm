@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo "[pre-push] Checking zero-float & zero-unsafe invariants..."
+if command -v python3 >/dev/null 2>&1; then
+  python3 scripts/check_invariants.py
+else
+  python scripts/check_invariants.py
+fi
+
+echo "[pre-push] Running clippy (-D warnings)..."
+cargo clippy --workspace --all-targets -- -D warnings

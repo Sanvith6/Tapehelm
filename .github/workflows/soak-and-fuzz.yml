@@ -1,0 +1,68 @@
+name: Soak & Differential Fuzz
+
+on:
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      ops:
+        description: "Number of differential fuzz operations"
+        required: false
+        default: "1000000"
+        type: string
+
+env:
+  CARGO_TERM_COLOR: always
+  MOCK_KITE_CONFIRM_TRIPWIRE: "1"
+
+jobs:
+  soak-and-fuzz:
+    name: 1M Fuzz, Latency Bench & Soak Torture
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build embedded UI bundle
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run 1,000,000-op deterministic differential fuzzer
+        run: |
+          OPS="${{ inputs.ops || '1000000' }}"
+          cargo run --release -p th-chaos --example diff_fuzz -- --ops "${OPS}" --seed 2026
+
+      - name: Run isolated latency benchmark (JSON)
+        run: |
+          mkdir -p artifacts
+          cargo run --release -p th-chaos --example bench_latency -- --json > artifacts/bench_latency.json
+          cat artifacts/bench_latency.json
+
+      - name: Upload latency benchmark artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-latency-json
+          path: artifacts/bench_latency.json
+
+      - name: Build release mock-kite fixture
+        run: cargo build --release -p th-mock-kite --bin mock-kite
+
+      - name: Run release soak torture suite (HTTP/OpenAlgo/WS + daemon/connect)
+        run: cargo test --release -p th-cli --test soak_torture -- --ignored --nocapture

@@ -1,4 +1,10 @@
-# Master Sprint 4C / Release Verification Gate (Windows PowerShell 5.1+)
+# Master Verification Gate for Tapehelm (Windows PowerShell 5.1+)
+# Standard mode: 12 gates. Pass -Full to run all 14 gates (adds 1M diff_fuzz + release soak_torture).
+
+param(
+    [switch]$Full
+)
+
 $ErrorActionPreference = 'Stop'
 
 $results = [System.Collections.Generic.List[PSCustomObject]]::new()
@@ -28,32 +34,32 @@ function Invoke-Gate {
 $env:PYO3_USE_ABI3_FORWARD_COMPATIBILITY = '1'
 $env:MOCK_KITE_CONFIRM_TRIPWIRE = '1'
 
-Invoke-Gate 'Invariants (zero-float/zero-unsafe)' {
+Invoke-Gate '1. Invariants (zero-float/zero-unsafe)' {
     $global:LASTEXITCODE = 0
     python scripts/check_invariants.py
 }
 
-Invoke-Gate 'Clippy (-D warnings)' {
+Invoke-Gate '2. Clippy (-D warnings)' {
     $global:LASTEXITCODE = 0
     cargo clippy --workspace --all-targets -- -D warnings
 }
 
-Invoke-Gate 'Workspace Tests (unit + red-team + E2E)' {
+Invoke-Gate '3. Workspace Tests (unit + red-team + E2E)' {
     $global:LASTEXITCODE = 0
     cargo test --workspace
 }
 
-Invoke-Gate '100k Differential Fuzzer' {
+Invoke-Gate '4. 100k Differential Fuzzer' {
     $global:LASTEXITCODE = 0
     cargo run --release -p th-chaos --example diff_fuzz -- --ops 100000 --seed 42
 }
 
-Invoke-Gate 'Isolated Latency Benchmark' {
+Invoke-Gate '5. Isolated Latency Benchmark' {
     $global:LASTEXITCODE = 0
     cargo run --release -p th-chaos --example bench_latency
 }
 
-Invoke-Gate 'UI Typecheck + Unit + Build' {
+Invoke-Gate '6. UI Typecheck + Unit + Build' {
     Push-Location ui
     try {
         $global:LASTEXITCODE = 0
@@ -67,29 +73,80 @@ Invoke-Gate 'UI Typecheck + Unit + Build' {
     }
 }
 
-Invoke-Gate 'th-py Cargo Check' {
+Invoke-Gate '7. th-py Cargo Check' {
     $global:LASTEXITCODE = 0
     cargo check --manifest-path crates/th-py/Cargo.toml --features pyo3/extension-module
 }
 
-Invoke-Gate 'YAML Syntax Check' {
+Invoke-Gate '8. Python SDK E2E (test_sdk + vwap_reclaim)' {
     $global:LASTEXITCODE = 0
-    @'
-import pathlib, sys, yaml
-files = [
-    ".github/workflows/ci.yml",
-    ".github/workflows/release.yml",
-    "packaging/winget/tapehelm.yaml",
-]
-for f in files:
-    data = yaml.safe_load(pathlib.Path(f).read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        sys.exit(f"invalid YAML object in {f}")
-print("YAML OK:", ", ".join(files))
-'@ | uvx --with pyyaml python -
+    $tmpVenv = Join-Path $env:TEMP ("tapehelm-py-venv-" + [Guid]::NewGuid().ToString('N'))
+    $prevVirtualEnv = $env:VIRTUAL_ENV
+    try {
+        uv venv --python 3.12 $tmpVenv
+        if ($LASTEXITCODE -ne 0) { return }
+        $venvPy = Join-Path $tmpVenv 'Scripts\python.exe'
+        uv pip install --python $venvPy maturin
+        if ($LASTEXITCODE -ne 0) { return }
+        $env:VIRTUAL_ENV = $tmpVenv
+        & $venvPy -m maturin develop --manifest-path crates/th-py/Cargo.toml
+        if ($LASTEXITCODE -ne 0) { return }
+        & $venvPy -m unittest examples/python/test_sdk.py
+        if ($LASTEXITCODE -ne 0) { return }
+        & $venvPy examples/python/vwap_reclaim_strategy.py
+    } finally {
+        if ($null -eq $prevVirtualEnv) {
+            Remove-Item Env:VIRTUAL_ENV -ErrorAction SilentlyContinue
+        } else {
+            $env:VIRTUAL_ENV = $prevVirtualEnv
+        }
+        Remove-Item -Path $tmpVenv -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
-Invoke-Gate 'PowerShell AST Check' {
+Invoke-Gate '9. Installer Parity & Tamper Test' {
+    $global:LASTEXITCODE = 0
+    python scripts/test_installers.py
+}
+
+Invoke-Gate '10. YAML, SVG & Shell Syntax Check' {
+    $global:LASTEXITCODE = 0
+    @'
+import pathlib, sys, xml.etree.ElementTree as ET, yaml
+
+yaml_files = sorted(
+    [
+        *pathlib.Path(".github").rglob("*.yml"),
+        *pathlib.Path(".github").rglob("*.yaml"),
+        *pathlib.Path("packaging").rglob("*.yml"),
+        *pathlib.Path("packaging").rglob("*.yaml"),
+    ]
+)
+for f in yaml_files:
+    data = yaml.safe_load(f.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        sys.exit(f"invalid YAML object in {f}")
+print("YAML OK:", ", ".join(str(f) for f in yaml_files))
+
+svg = pathlib.Path("docs/assets/banner.svg")
+ET.parse(svg)
+print(f"SVG XML OK: {svg}")
+'@ | uvx --with pyyaml python -
+    if ($LASTEXITCODE -ne 0) { return }
+    $bashCmd = Get-Command bash -ErrorAction SilentlyContinue
+    if ($bashCmd) {
+        $shFiles = @(Get-ChildItem scripts -Filter '*.sh' | ForEach-Object { "scripts/$($_.Name)" }) + '.githooks/pre-push'
+        foreach ($sf in $shFiles) {
+            & $bashCmd.Source -n $sf
+            if ($LASTEXITCODE -ne 0) { return }
+        }
+        Write-Host "BASH -N OK: $($shFiles.Count) file(s)"
+    } else {
+        Write-Host "NOTE: bash not found on PATH; skipped bash -n"
+    }
+}
+
+Invoke-Gate '11. PowerShell AST Check' {
     $global:LASTEXITCODE = 0
     $psFiles = @('scripts/install.ps1', 'scripts/demo.ps1', 'scripts/verify_all.ps1')
     foreach ($f in $psFiles) {
@@ -103,7 +160,7 @@ Invoke-Gate 'PowerShell AST Check' {
     Write-Host "PS1 AST OK: $($psFiles -join ', ')"
 }
 
-Invoke-Gate 'Release Build & Version' {
+Invoke-Gate '12. Release Build, Live Console & Demo Check' {
     $global:LASTEXITCODE = 0
     cargo build --release -p th-cli -p th-mock-kite
     if ($LASTEXITCODE -ne 0) { return }
@@ -112,6 +169,21 @@ Invoke-Gate 'Release Build & Version' {
     Write-Host "$ver | $size bytes ($([math]::Round($size / 1MB, 2)) MB)"
     $mkSize = (Get-Item 'target\release\mock-kite.exe').Length
     Write-Host "mock-kite | $mkSize bytes ($([math]::Round($mkSize / 1MB, 2)) MB)"
+    node --test ui/scripts/test_live_console.mjs
+    if ($LASTEXITCODE -ne 0) { return }
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/demo.ps1 -Check
+}
+
+if ($Full) {
+    Invoke-Gate '13. 1M Differential Fuzzer (seed 2026)' {
+        $global:LASTEXITCODE = 0
+        cargo run --release -p th-chaos --example diff_fuzz -- --ops 1000000 --seed 2026
+    }
+
+    Invoke-Gate '14. Release Soak Torture Suite' {
+        $global:LASTEXITCODE = 0
+        cargo test --release -p th-cli --test soak_torture -- --ignored --nocapture
+    }
 }
 
 Write-Host "`n================ VERIFICATION SCORECARD ================" -ForegroundColor Yellow

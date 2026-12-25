@@ -63,5 +63,118 @@ jobs:
       - name: Workspace tests (including 10k-op differential fuzz regression)
         run: cargo test --workspace
 
+      - name: Live embedded console API & security header contract test
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          cargo build -p th-cli --bin tapehelm -p th-mock-kite --bin mock-kite
+          EXE=""
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then EXE=".exe"; fi
+          TAPEHELM_BIN="${PWD}/target/debug/tapehelm${EXE}" \
+          TAPEHELM_KITE_BIN="${PWD}/target/debug/mock-kite${EXE}" \
+          MOCK_KITE_CONFIRM_TRIPWIRE=1 \
+            node --test ui/scripts/test_live_console.mjs
+
       - name: Check Python SDK crate (th-py)
         run: cargo check --manifest-path crates/th-py/Cargo.toml --features pyo3/extension-module
+
+  python-sdk-e2e:
+    name: Python SDK E2E (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: py-sdk-${{ matrix.os }}
+
+      - name: Build and install th-py via maturin
+        shell: bash
+        run: |
+          python -m venv .ci-venv
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            VENV_PY=".ci-venv/Scripts/python.exe"
+          else
+            VENV_PY=".ci-venv/bin/python"
+          fi
+          "${VENV_PY}" -m pip install --upgrade pip maturin
+          VIRTUAL_ENV="${PWD}/.ci-venv" "${VENV_PY}" -m maturin develop --manifest-path crates/th-py/Cargo.toml
+          "${VENV_PY}" -m unittest examples/python/test_sdk.py
+          "${VENV_PY}" examples/python/vwap_reclaim_strategy.py
+
+  security-and-lint:
+    name: Security, Installer Parity & Lint
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Audit UI production dependencies
+        working-directory: ui
+        run: |
+          npm ci
+          npm audit --omit=dev
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run installer parity & SHA-256 tamper-rejection tests
+        run: python scripts/test_installers.py
+
+      - name: Validate YAML workflows/manifests & SVG banner XML
+        run: |
+          python -m pip install pyyaml
+          python - <<'PY'
+          import pathlib, sys, xml.etree.ElementTree as ET, yaml
+
+          yaml_files = sorted(
+              [
+                  *pathlib.Path(".github").rglob("*.yml"),
+                  *pathlib.Path(".github").rglob("*.yaml"),
+                  *pathlib.Path("packaging").rglob("*.yml"),
+                  *pathlib.Path("packaging").rglob("*.yaml"),
+              ]
+          )
+          for f in yaml_files:
+              data = yaml.safe_load(f.read_text(encoding="utf-8"))
+              if not isinstance(data, dict):
+                  sys.exit(f"invalid YAML object in {f}")
+          print("YAML OK:", ", ".join(str(f) for f in yaml_files))
+
+          svg = pathlib.Path("docs/assets/banner.svg")
+          ET.parse(svg)
+          print(f"SVG XML OK: {svg}")
+          PY
+
+      - name: Shell syntax check (scripts/*.sh & .githooks/pre-push)
+        run: bash -n scripts/*.sh .githooks/pre-push
+
+      - name: RustSec cargo-audit
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

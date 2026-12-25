@@ -18,7 +18,10 @@ Prerequisites:
 npm --prefix ui ci
 npm --prefix ui run build
 
-# 2. Run all verification gates
+# 2. Optional: enable local pre-push hook (invariants + clippy -D warnings)
+git config core.hooksPath .githooks
+
+# 3. Run all verification gates
 # Windows (PowerShell 5.1+)
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify_all.ps1
 
