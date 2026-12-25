@@ -31,6 +31,13 @@ fn main() -> ExitCode {
         print_usage();
         return ExitCode::SUCCESS;
     }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("--version" | "-V" | "version")
+    ) {
+        println!("tapehelm {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
 
     let res = match args.first().map(String::as_str) {
         Some("doctor") => cmd_doctor(&args[1..]),
@@ -57,8 +64,9 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     println!(
-        "tapehelm — Deterministic Trading OS (Phase 1)\n\
+        "tapehelm v{} — Deterministic Trading OS\n\
          Usage:\n\
+           tapehelm --version | -V | version\n\
            tapehelm doctor [--broker kite|dhan] [--json]\n\
            tapehelm audit [--csv <path>]... [--max-daily-loss <inr>] [--max-trades-per-day <n>] [--cutoff-hhmm <HH:MM>] [--json]\n\
            tapehelm replay --chaos <expiry-gamma-spike|rate-limit-429-storm|ws-blackout-partial-race|all> [--ticks <n>] [--seed <u64>] [--json]\n\
@@ -68,7 +76,8 @@ fn print_usage() {
            tapehelm daemon [--bind 127.0.0.1:7700] [--broker kite|dhan] [--mode paper-only|read-only] [--compat openalgo-v1] [--compat-apikey <key>] [--demo-replay] [--wal <path>]\n\
            tapehelm connect --remote <url> --token <hex> [--port 7701] [--mirror-wal <path>]\n\
            tapehelm mcp serve [--mode read-only|paper-only]\n\
-           tapehelm mcp config"
+           tapehelm mcp config",
+        env!("CARGO_PKG_VERSION")
     );
 }
 
