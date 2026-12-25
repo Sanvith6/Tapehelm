@@ -47,7 +47,7 @@ export function AuditWorkspace({
   const maxDailyLossPaise = audit?.max_daily_loss_paise ?? 300_000;
 
   const chart = useMemo(() => {
-    return computeAuditChart(audit?.round_trips ?? [], maxDailyLossPaise, chartWidth, 168);
+    return computeAuditChart(audit?.round_trips ?? [], maxDailyLossPaise, chartWidth, 160);
   }, [audit, maxDailyLossPaise, chartWidth]);
 
   const brokerLabel = useMemo(() => {
@@ -61,7 +61,7 @@ export function AuditWorkspace({
     return Math.max(1, ...hourlyBuckets.map((b) => Math.abs(b.expectancy_paise)));
   }, [hourlyBuckets]);
 
-  const handleDrop = (e: DragEvent<HTMLLabelElement>) => {
+  const handleDrop = (e: DragEvent<HTMLElement>) => {
     e.preventDefault();
     setDragging(false);
     const f = e.dataTransfer.files?.[0];
@@ -80,43 +80,51 @@ export function AuditWorkspace({
       id="panel-audit"
       role="tabpanel"
       aria-labelledby="tab-audit"
-      className="flex flex-col gap-3"
+      className="flex flex-col gap-3 relative"
+      onDragOver={(e) => {
+        e.preventDefault();
+        if (!dragging) setDragging(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDragging(false);
+      }}
+      onDrop={handleDrop}
     >
-      {/* Top Bar: Broker Source Attribution + Drag-and-Drop CSV Upload */}
-      <div className="th-panel px-3.5 py-2.5 flex flex-row items-center justify-between gap-3 flex-wrap">
+      {/* Full-View Drag Overlay */}
+      {dragging && (
+        <div
+          className="fixed inset-0 z-40 flex items-center justify-center pointer-events-none"
+          style={{ background: 'rgba(9, 9, 11, 0.55)' }}
+        >
+          <div
+            className="th-panel px-6 py-4 flex items-center gap-3 border-2"
+            style={{ borderColor: 'var(--vwap-fg)' }}
+          >
+            <IconUpload size={18} />
+            <span className="text-[14px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+              Drop Tradebook CSV to analyze (Zerodha, Dhan, Fyers, Upstox)
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Clean Header Bar: Broker Pill + Upload CSV */}
+      <div className="th-panel px-4 py-2.5 flex flex-row items-center justify-between gap-3 flex-wrap">
         <div className="flex items-center gap-2.5 flex-wrap">
-          <span className="th-panel-title">
-            <IconAutopsy size={14} />
-            Counterfactual Tradebook Autopsy
-          </span>
-          <span className="th-badge th-badge-info">{brokerLabel}</span>
+          <h2 className="th-panel-title">Tradebook Autopsy</h2>
+          <span className="th-badge">{brokerLabel}</span>
           {audit && (
-            <span className="text-[12px] text-[#A1A1AA] font-mono-num">
-              {groupIndianInteger(audit.total_fills)} fills →{' '}
-              {groupIndianInteger(audit.round_trip_count)} FIFO round-trips
-              {audit.open_lots_remaining ? ` (${audit.open_lots_remaining} open carry-forward)` : ''}
+            <span className="text-[12px] font-mono-num" style={{ color: 'var(--text-muted)' }}>
+              {groupIndianInteger(audit.total_fills)} fills ·{' '}
+              {groupIndianInteger(audit.round_trip_count)} round-trips
+              {audit.open_lots_remaining ? ` · ${audit.open_lots_remaining} open` : ''}
             </span>
           )}
         </div>
 
-        <label
-          className={`th-dropzone ${dragging ? 'is-dragging' : ''}`}
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragging(true);
-          }}
-          onDragLeave={() => setDragging(false)}
-          onDrop={handleDrop}
-        >
-          <IconUpload size={15} />
-          <div className="text-[12px]">
-            <span className="font-medium text-[#F4F4F5]">
-              {uploading ? 'Analyzing CSV…' : 'Drop Tradebook CSV or Click to Upload'}
-            </span>
-            <span className="text-[#71717A] ml-1.5 hidden sm:inline">
-              (Zerodha · Dhan · Fyers · Upstox)
-            </span>
-          </div>
+        <label className={`th-dropzone ${dragging ? 'is-dragging' : ''}`}>
+          <IconUpload size={14} />
+          <span>{uploading ? 'Analyzing…' : 'Upload CSV'}</span>
           <input
             type="file"
             accept=".csv,text/csv"
@@ -131,7 +139,7 @@ export function AuditWorkspace({
         </label>
       </div>
 
-      {/* 4-Card Forensics KPI Strip */}
+      {/* 4 Executive KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="th-kpi-card">
           <div className="th-kpi-label">
@@ -152,13 +160,15 @@ export function AuditWorkspace({
 
         <div className="th-kpi-card">
           <div className="th-kpi-label">
-            <span>Statutory Fee Drag</span>
-            <span className="th-badge">{formatBpsPercent(audit?.fee_drag_bps ?? 0, 1)} |Gross|</span>
+            <span>Statutory Fees</span>
+            <span className="th-badge th-badge-mono">
+              {formatBpsPercent(audit?.fee_drag_bps ?? 0, 1)} |Gross|
+            </span>
           </div>
-          <div className="th-kpi-value text-[#F4F4F5]">
-            {formatInrPaise(audit?.total_fees_paise ?? 0)}
+          <div className="th-kpi-value">{formatInrPaise(audit?.total_fees_paise ?? 0)}</div>
+          <div className="th-kpi-sub font-mono-num">
+            <span>{groupIndianInteger(audit?.total_fills ?? 0)} executed fills</span>
           </div>
-          <div className="th-kpi-sub">Post-April 2026 STT + Brokerage + GST</div>
         </div>
 
         <div className="th-kpi-card">
@@ -167,23 +177,31 @@ export function AuditWorkspace({
           </div>
           <div className="th-kpi-value">
             {formatBpsPercent(audit?.win_rate_bps ?? 0, 1)}{' '}
-            <span className="text-[14px] text-[#A1A1AA] font-normal">· PF {pfDisplay}</span>
+            <span
+              className="text-[14px] font-normal"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              · PF {pfDisplay}
+            </span>
           </div>
           <div className="th-kpi-sub font-mono-num">
-            <span>{groupIndianInteger(audit?.round_trip_count ?? 0)} closed FIFO trades</span>
+            <span>{groupIndianInteger(audit?.round_trip_count ?? 0)} closed trades</span>
           </div>
         </div>
 
         <div className="th-kpi-card">
           <div className="th-kpi-label">
-            <span>Behavioral Tilt & Drawdown</span>
+            <span>Behavioral Tilt</span>
             {(audit?.revenge_trades ?? 0) > 0 && (
-              <span className="th-badge th-badge-ask">TILT DETECTED</span>
+              <span className="th-badge th-badge-ask">Tilt Detected</span>
             )}
           </div>
-          <div className="th-kpi-value text-[#F87171]">
+          <div className="th-kpi-value" style={{ color: 'var(--ask-fg)' }}>
             {audit?.revenge_trades ?? 0} Revenge{' '}
-            <span className="text-[14px] text-[#A1A1AA] font-normal">
+            <span
+              className="text-[14px] font-normal"
+              style={{ color: 'var(--text-secondary)' }}
+            >
               ({audit?.size_up_trades ?? 0} size-ups)
             </span>
           </div>
@@ -193,18 +211,24 @@ export function AuditWorkspace({
         </div>
       </div>
 
-      {/* Dual-Curve Counterfactual Equity Comparison Chart */}
+      {/* Edge-to-Edge Dual-Curve Counterfactual Equity Chart */}
       <section className="th-panel">
-        <div className="th-panel-header">
-          <div className="flex items-center gap-2.5 flex-wrap">
+        <div className="th-panel-header !min-h-[40px] !py-2">
+          <div className="flex items-center gap-3 flex-wrap">
             <h2 className="th-panel-title">Counterfactual Equity Curve</h2>
-            <span className="text-[12px] text-[#A1A1AA] inline-flex items-center gap-3 font-mono-num">
-              <span className="text-[#F87171] inline-flex items-center gap-1">
-                <span className="inline-block w-2.5 h-[2px] bg-[#F87171]" />
-                Actual Net
+            <span className="text-[12px] inline-flex items-center gap-3 font-mono-num">
+              <span className="inline-flex items-center gap-1.5" style={{ color: 'var(--ask-fg)' }}>
+                <span
+                  className="inline-block w-2.5 h-[2px]"
+                  style={{ background: 'var(--ask-fg)' }}
+                />
+                Actual
               </span>
-              <span className="text-[#34D399] inline-flex items-center gap-1">
-                <span className="inline-block w-2.5 h-[2px] bg-[#34D399]" />
+              <span className="inline-flex items-center gap-1.5" style={{ color: 'var(--bid-fg)' }}>
+                <span
+                  className="inline-block w-2.5 h-[2px]"
+                  style={{ background: 'var(--bid-fg)' }}
+                />
                 DailyLossCap ({formatInrPaise(Math.abs(maxDailyLossPaise))}/day)
               </span>
             </span>
@@ -212,17 +236,17 @@ export function AuditWorkspace({
 
           <div className="flex items-center gap-2 flex-wrap">
             {inspectedPt && inspectedPt.index > 0 && (
-              <span className="th-badge">
-                #{inspectedPt.index} {inspectedPt.symbol} · Actual{' '}
-                {formatInrPaise(inspectedPt.actualPaise, true)} vs Capped{' '}
+              <span className="th-badge th-badge-mono">
+                #{inspectedPt.index} {inspectedPt.symbol} ·{' '}
+                {formatInrPaise(inspectedPt.actualPaise, true)} vs{' '}
                 {formatInrPaise(inspectedPt.cappedPaise, true)}
               </span>
             )}
             {chart && chart.savedDeltaPaise !== 0 && (
               <span
-                className={`th-badge ${
+                className={`th-badge th-badge-mono ${
                   chart.savedDeltaPaise >= 0 ? 'th-badge-bid' : 'th-badge-ask'
-                } font-semibold`}
+                }`}
               >
                 <IconCheck size={12} />
                 {formatInrPaise(chart.savedDeltaPaise, true)} Saved
@@ -234,22 +258,16 @@ export function AuditWorkspace({
         <div className="th-panel-body !py-2">
           {!chart ? (
             <div className="th-empty-state">
-              <IconAutopsy size={18} />
-              <div className="text-[12px] text-[#A1A1AA] font-medium">
-                No closed FIFO round-trips loaded
-              </div>
-              <div className="text-[12px] text-[#71717A]">
-                Drop a Zerodha Console, Dhan, Fyers, or Upstox tradebook CSV above to run counterfactual forensics.
+              <IconAutopsy size={16} />
+              <div className="text-[12.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                Drop or upload a tradebook CSV to run counterfactual forensics
               </div>
             </div>
           ) : (
-            <div
-              ref={chartBoxRef}
-              className="rounded bg-[#09090B] border border-[rgba(255,255,255,0.07)] px-2 py-1.5"
-            >
+            <div ref={chartBoxRef} className="th-chart-well !py-1.5 !px-2">
               <svg
                 viewBox={`0 0 ${chart.width} ${chart.height}`}
-                className="w-full h-[168px] block select-none"
+                className="w-full h-[160px] block select-none"
                 role="img"
                 aria-label="Actual versus DailyLossCap counterfactual equity curve"
                 onMouseLeave={() => setHoverIdx(null)}
@@ -268,7 +286,6 @@ export function AuditWorkspace({
                   setHoverIdx(best);
                 }}
               >
-                {/* Horizontal Reference Gridlines */}
                 {chart.gridLines.map((g, idx) => (
                   <g key={idx}>
                     <line
@@ -276,7 +293,7 @@ export function AuditWorkspace({
                       y1={g.y}
                       x2={chart.plotRight}
                       y2={g.y}
-                      stroke="rgba(255,255,255,0.06)"
+                      stroke="var(--chart-grid)"
                       strokeDasharray="3 3"
                       strokeWidth="1"
                     />
@@ -284,7 +301,7 @@ export function AuditWorkspace({
                       x={chart.padLeft - 6}
                       y={g.y + 3}
                       textAnchor="end"
-                      fill="#71717A"
+                      fill="var(--chart-axis)"
                       fontSize="9.5"
                       fontFamily="var(--font-mono)"
                     >
@@ -293,38 +310,33 @@ export function AuditWorkspace({
                   </g>
                 ))}
 
-                {/* Zero Breakeven Baseline */}
                 <line
                   x1={chart.padLeft}
                   y1={chart.zeroY}
                   x2={chart.plotRight}
                   y2={chart.zeroY}
-                  stroke="rgba(255,255,255,0.2)"
+                  stroke="var(--chart-zero)"
                   strokeWidth="1"
                 />
 
-                {/* Shaded Delta Area Between Capped & Actual */}
-                <path d={chart.areaBetweenPath} fill="rgba(16, 185, 129, 0.10)" />
+                <path d={chart.areaBetweenPath} fill="var(--chart-savings-fill)" />
 
-                {/* Actual Curve */}
                 <path
                   d={chart.actualPath}
                   fill="none"
-                  stroke="#F87171"
-                  strokeWidth="1.75"
+                  stroke="var(--ask-fg)"
+                  strokeWidth="1.8"
                   strokeLinejoin="round"
                 />
 
-                {/* Counterfactual DailyLossCap Curve */}
                 <path
                   d={chart.cappedPath}
                   fill="none"
-                  stroke="#34D399"
+                  stroke="var(--bid-fg)"
                   strokeWidth="2"
                   strokeLinejoin="round"
                 />
 
-                {/* Revenge Trade Warning Markers on Actual Curve */}
                 {chart.points.map((pt) =>
                   pt.isRevenge ? (
                     <circle
@@ -332,14 +344,13 @@ export function AuditWorkspace({
                       cx={pt.x}
                       cy={pt.actualY}
                       r={pt.isSizeUp ? 4 : 3}
-                      fill="#09090B"
-                      stroke="#FBBF24"
-                      strokeWidth="1.6"
+                      fill="var(--chart-bg)"
+                      stroke="var(--warn-fg)"
+                      strokeWidth="1.7"
                     />
                   ) : null,
                 )}
 
-                {/* Hover Crosshair */}
                 {inspectedPt && (
                   <g>
                     <line
@@ -347,20 +358,29 @@ export function AuditWorkspace({
                       y1={chart.padTop}
                       x2={inspectedPt.x}
                       y2={chart.bottomY}
-                      stroke="rgba(255,255,255,0.3)"
+                      stroke="var(--chart-crosshair)"
                       strokeDasharray="2 2"
                       strokeWidth="1"
                     />
-                    <circle cx={inspectedPt.x} cy={inspectedPt.actualY} r="3.5" fill="#F87171" />
-                    <circle cx={inspectedPt.x} cy={inspectedPt.cappedY} r="3.5" fill="#34D399" />
+                    <circle
+                      cx={inspectedPt.x}
+                      cy={inspectedPt.actualY}
+                      r="3.5"
+                      fill="var(--ask-fg)"
+                    />
+                    <circle
+                      cx={inspectedPt.x}
+                      cy={inspectedPt.cappedY}
+                      r="3.5"
+                      fill="var(--bid-fg)"
+                    />
                   </g>
                 )}
 
-                {/* X-Axis Trade Index Captions */}
                 <text
                   x={chart.padLeft}
-                  y={chart.height - 5}
-                  fill="#71717A"
+                  y={chart.height - 4}
+                  fill="var(--chart-axis)"
                   fontSize="9.5"
                   fontFamily="var(--font-mono)"
                 >
@@ -368,13 +388,13 @@ export function AuditWorkspace({
                 </text>
                 <text
                   x={chart.plotRight}
-                  y={chart.height - 5}
+                  y={chart.height - 4}
                   textAnchor="end"
-                  fill="#71717A"
+                  fill="var(--chart-axis)"
                   fontSize="9.5"
                   fontFamily="var(--font-mono)"
                 >
-                  Trade #{chart.points.length - 1} (● = Revenge Entry)
+                  Trade #{chart.points.length - 1} (● Revenge)
                 </text>
               </svg>
             </div>
@@ -382,24 +402,22 @@ export function AuditWorkspace({
         </div>
       </section>
 
-      {/* Bottom 2-Column Analytical Grid: Hourly IST Expectancy + Counterfactual Rules / Round-Trips */}
+      {/* Bottom 2-Column Analytics: Hourly IST Expectancy + Counterfactual Rules / Round-Trips */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
-        {/* Left: Hourly IST Expectancy Profile */}
         <section className="th-panel lg:col-span-5">
-          <div className="th-panel-header">
-            <h2 className="th-panel-title">Hourly Expectancy Profile (IST)</h2>
-            <span className="text-[12px] text-[#71717A]">Entry-hour attribution</span>
+          <div className="th-panel-header !min-h-[40px] !py-2">
+            <h2 className="th-panel-title">Hourly Expectancy (IST)</h2>
           </div>
           <div className="th-table-wrap">
             {hourlyBuckets.length === 0 ? (
               <div className="th-empty-state">
-                <span className="text-[12px]">No hourly trade buckets available</span>
+                <span className="text-[12px]">No hourly buckets available</span>
               </div>
             ) : (
               <table className="th-table">
                 <thead>
                   <tr>
-                    <th>Hour (IST)</th>
+                    <th>Hour</th>
                     <th className="num">Trades</th>
                     <th className="num">Net P&L</th>
                     <th className="num">Expectancy</th>
@@ -415,28 +433,26 @@ export function AuditWorkspace({
                     );
                     return (
                       <tr key={b.hour}>
-                        <td className="font-mono-num text-[#A1A1AA]">
+                        <td className="font-mono-num" style={{ color: 'var(--text-secondary)' }}>
                           {String(b.hour).padStart(2, '0')}:00
                         </td>
                         <td className="num">{b.trades}</td>
                         <td
-                          className={`num ${
-                            b.net_pnl_paise >= 0 ? '!text-[#34D399]' : '!text-[#F87171]'
-                          }`}
+                          className="num"
+                          style={{ color: b.net_pnl_paise >= 0 ? 'var(--bid-fg)' : 'var(--ask-fg)' }}
                         >
                           {formatInrPaise(b.net_pnl_paise, true)}
                         </td>
                         <td
-                          className={`num font-medium ${
-                            pos ? '!text-[#34D399]' : '!text-[#F87171]'
-                          }`}
+                          className="num font-medium"
+                          style={{ color: pos ? 'var(--bid-fg)' : 'var(--ask-fg)' }}
                         >
                           {formatInrPaise(b.expectancy_paise, true)}
                         </td>
-                        <td className="w-[100px]">
+                        <td className="w-[96px]">
                           <svg
                             viewBox="0 0 100 12"
-                            className="w-[92px] h-[12px] block"
+                            className="w-[88px] h-[12px] block"
                             preserveAspectRatio="none"
                             aria-hidden="true"
                           >
@@ -445,7 +461,7 @@ export function AuditWorkspace({
                               y1="0"
                               x2="50"
                               y2="12"
-                              stroke="rgba(255,255,255,0.2)"
+                              stroke="var(--chart-zero)"
                               strokeWidth="1"
                             />
                             {pct > 0 && (
@@ -454,8 +470,8 @@ export function AuditWorkspace({
                                 y="2"
                                 width={pct}
                                 height="8"
-                                rx="1"
-                                fill={pos ? '#10B981' : '#EF4444'}
+                                rx="1.2"
+                                fill={pos ? 'var(--bid-fg)' : 'var(--ask-fg)'}
                               />
                             )}
                           </svg>
@@ -469,9 +485,8 @@ export function AuditWorkspace({
           </div>
         </section>
 
-        {/* Right: Counterfactual Discipline Rules & FIFO Round-Trip Ledger */}
         <section className="th-panel lg:col-span-7">
-          <div className="th-panel-header">
+          <div className="th-panel-header !min-h-[40px] !py-2">
             <div className="th-nav-tabs" role="tablist" aria-label="Autopsy detail tables">
               <button
                 id="audit-tab-rules"
@@ -515,11 +530,11 @@ export function AuditWorkspace({
                 <table className="th-table">
                   <thead>
                     <tr>
-                      <th>Guardrail Rule</th>
+                      <th>Rule</th>
                       <th>Threshold</th>
-                      <th className="num">Actual Net</th>
-                      <th className="num">Simulated Net</th>
-                      <th className="num">Kept / Skipped</th>
+                      <th className="num">Actual</th>
+                      <th className="num">Simulated</th>
+                      <th className="num">Kept / Skip</th>
                       <th className="num">Capital Delta</th>
                     </tr>
                   </thead>
@@ -529,26 +544,28 @@ export function AuditWorkspace({
                       return (
                         <tr key={cf.rule}>
                           <td className="font-mono-num font-semibold">{cf.rule}</td>
-                          <td className="font-mono-num text-[#A1A1AA]">{cf.threshold}</td>
-                          <td className="num text-[#A1A1AA]">
+                          <td className="font-mono-num" style={{ color: 'var(--text-secondary)' }}>
+                            {cf.threshold}
+                          </td>
+                          <td className="num" style={{ color: 'var(--text-secondary)' }}>
                             {formatInrPaise(cf.actual_net_pnl_paise, true)}
                           </td>
                           <td
-                            className={`num font-medium ${
-                              cf.simulated_net_pnl_paise >= 0
-                                ? '!text-[#34D399]'
-                                : '!text-[#F87171]'
-                            }`}
+                            className="num font-medium"
+                            style={{
+                              color:
+                                cf.simulated_net_pnl_paise >= 0 ? 'var(--bid-fg)' : 'var(--ask-fg)',
+                            }}
                           >
                             {formatInrPaise(cf.simulated_net_pnl_paise, true)}
                           </td>
-                          <td className="num text-[#A1A1AA]">
+                          <td className="num" style={{ color: 'var(--text-secondary)' }}>
                             {cf.kept_trades} /{' '}
-                            <span className="text-[#FBBF24]">{cf.skipped_trades}</span>
+                            <span style={{ color: 'var(--warn-fg)' }}>{cf.skipped_trades}</span>
                           </td>
                           <td className="num">
                             <span
-                              className={`th-badge ${
+                              className={`th-badge th-badge-mono ${
                                 improved
                                   ? 'th-badge-bid'
                                   : cf.delta_paise < 0
@@ -571,7 +588,7 @@ export function AuditWorkspace({
               id="audit-panel-trades"
               role="tabpanel"
               aria-labelledby="audit-tab-trades"
-              className="th-table-wrap max-h-[260px] overflow-y-auto"
+              className="th-table-wrap max-h-[240px] overflow-y-auto"
             >
               {(audit?.round_trips?.length ?? 0) === 0 ? (
                 <div className="th-empty-state">
@@ -586,20 +603,25 @@ export function AuditWorkspace({
                       <th>Symbol</th>
                       <th className="num">Qty</th>
                       <th className="num">Net P&L</th>
-                      <th>Behavioral Flags</th>
+                      <th>Flags</th>
                     </tr>
                   </thead>
                   <tbody>
                     {(audit?.round_trips ?? []).map((rt, idx) => (
                       <tr key={`${rt.symbol}-${rt.entry_ts_secs}-${idx}`}>
-                        <td className="font-mono-num text-[#71717A]">{idx + 1}</td>
-                        <td className="font-mono-num text-[#A1A1AA]">{rt.entry_date}</td>
+                        <td className="font-mono-num" style={{ color: 'var(--text-muted)' }}>
+                          {idx + 1}
+                        </td>
+                        <td className="font-mono-num" style={{ color: 'var(--text-secondary)' }}>
+                          {rt.entry_date}
+                        </td>
                         <td className="font-mono-num font-medium">{rt.symbol}</td>
                         <td className="num">{rt.qty ? groupIndianInteger(rt.qty) : '—'}</td>
                         <td
-                          className={`num font-medium ${
-                            rt.net_pnl_paise >= 0 ? '!text-[#34D399]' : '!text-[#F87171]'
-                          }`}
+                          className="num font-medium"
+                          style={{
+                            color: rt.net_pnl_paise >= 0 ? 'var(--bid-fg)' : 'var(--ask-fg)',
+                          }}
                         >
                           {formatInrPaise(rt.net_pnl_paise, true)}
                         </td>
@@ -608,13 +630,15 @@ export function AuditWorkspace({
                             {rt.is_revenge ? (
                               <span className="th-badge th-badge-warn">
                                 <IconAlert size={11} />
-                                REVENGE
+                                Revenge
                               </span>
                             ) : (
-                              <span className="text-[#71717A] text-[12px]">Clean</span>
+                              <span style={{ color: 'var(--text-muted)' }} className="text-[12px]">
+                                Clean
+                              </span>
                             )}
                             {rt.is_size_up && (
-                              <span className="th-badge th-badge-ask">SIZE-UP</span>
+                              <span className="th-badge th-badge-ask">Size-Up</span>
                             )}
                           </div>
                         </td>

@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import type { RiskFeedResponse } from '../types';
 import { formatLatencyNs, groupIndianInteger } from './Formatters';
-import { IconLock, IconShield, IconShieldAlert } from './Icons';
+import { IconCheck, IconShield, IconShieldAlert } from './Icons';
 
 interface RiskWorkspaceProps {
   risk: RiskFeedResponse | null;
@@ -11,12 +11,12 @@ interface RiskWorkspaceProps {
 
 type VerdictFilter = 'ALL' | 'ALLOWED' | 'BLOCKED';
 
-const GUARDRAILS = [
-  { label: 'Subprocess Lock', value: '--confirm BLOCKED', tone: 'bid' },
-  { label: 'Sign-Flip Guard', value: 'CROSS-ZERO PROTECTED', tone: 'bid' },
-  { label: 'Idempotency', value: 'CLIENT_ID DEDUP', tone: 'bid' },
-  { label: 'Order Pacing', value: '≤ 9 OPS / SEC', tone: 'bid' },
-  { label: 'Crash Recovery', value: 'WAL RE-LATCH', tone: 'bid' },
+const POLICIES = [
+  'Live --confirm blocked',
+  'Cross-zero sign-flip guard',
+  'Client ID deduplication',
+  'Rate limit ≤ 9 ops/s',
+  'WAL crash re-latch',
 ] as const;
 
 export function RiskWorkspace({ risk, mode, onTriggerKillSwitch }: RiskWorkspaceProps) {
@@ -52,20 +52,17 @@ export function RiskWorkspace({ risk, mode, onTriggerKillSwitch }: RiskWorkspace
 
   return (
     <div id="panel-risk" role="tabpanel" aria-labelledby="tab-risk" className="flex flex-col gap-3">
-      {/* Firewall Status Hero + Microsecond Latency KPI Strip */}
+      {/* Firewall Status Banner + Latency KPI Cards */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
         <div
-          className="th-panel lg:col-span-5 p-3.5 flex flex-row items-center justify-between gap-3"
+          className="th-panel lg:col-span-5 p-4 flex flex-row items-center justify-between gap-3"
           style={{
             borderColor: latched ? 'var(--ask-border)' : 'var(--bid-border)',
-            background: latched
-              ? 'linear-gradient(180deg, rgba(239,68,68,0.09) 0%, var(--bg-panel) 100%)'
-              : 'linear-gradient(180deg, rgba(16,185,129,0.07) 0%, var(--bg-panel) 100%)',
           }}
         >
           <div className="flex items-start gap-3 min-w-0">
             <div
-              className="p-2 rounded shrink-0 border"
+              className="p-2 rounded-md shrink-0 border"
               style={
                 latched
                   ? {
@@ -84,17 +81,15 @@ export function RiskWorkspace({ risk, mode, onTriggerKillSwitch }: RiskWorkspace
             </div>
             <div className="min-w-0">
               <div
-                className="text-[12px] font-semibold tracking-wide uppercase"
+                className="text-[14px] font-semibold tracking-[-0.01em]"
                 style={{ color: latched ? 'var(--ask-fg)' : 'var(--bid-fg)' }}
               >
-                {latched
-                  ? 'KILL SWITCH LATCHED — FLATTEN ONLY'
-                  : 'ARMED — ALL 6 DETERMINISTIC GATES ACTIVE'}
+                {latched ? 'Kill Switch Latched — Flatten Only' : 'Firewall Armed'}
               </div>
-              <div className="text-[12px] text-[#A1A1AA] mt-0.5">
+              <div className="text-[12px] mt-0.5" style={{ color: 'var(--text-secondary)' }}>
                 {latched
-                  ? 'WAL marker KILL_SWITCH:LATCHED persisted on disk. Risk-increasing orders & sign-flips blocked.'
-                  : 'Synchronous single-writer kernel guarding UI, OpenAlgo v1, and MCP order intents.'}
+                  ? 'Persisted to WAL across restarts. Risk-increasing orders are blocked.'
+                  : 'All 6 pre-trade gates actively guarding UI, OpenAlgo, and MCP orders.'}
               </div>
             </div>
           </div>
@@ -103,11 +98,11 @@ export function RiskWorkspace({ risk, mode, onTriggerKillSwitch }: RiskWorkspace
             <button
               type="button"
               onClick={() => void onTriggerKillSwitch()}
-              className="th-btn shrink-0 font-mono-num"
+              className="th-btn shrink-0"
               style={{
                 borderColor: 'var(--ask-border)',
                 color: 'var(--ask-fg)',
-                background: 'rgba(239,68,68,0.08)',
+                background: 'var(--ask-fill)',
               }}
             >
               Latch Now
@@ -118,25 +113,27 @@ export function RiskWorkspace({ risk, mode, onTriggerKillSwitch }: RiskWorkspace
         <div className="lg:col-span-7 grid grid-cols-2 sm:grid-cols-4 gap-3">
           <div className="th-kpi-card">
             <div className="th-kpi-label">
-              <span>p50 Eval Latency</span>
+              <span>p50 Latency</span>
             </div>
             <div
-              className={`th-kpi-value ${counts.total === 0 ? '!text-[#8E8E98]' : ''}`}
+              className="th-kpi-value"
+              style={counts.total === 0 ? { color: 'var(--text-muted)' } : undefined}
               title={counts.total > 0 ? `${risk?.p50_ns ?? 0} ns` : 'No intents evaluated yet'}
             >
               {counts.total === 0 ? '—' : formatLatencyNs(risk?.p50_ns ?? 0)}
             </div>
             <div className="th-kpi-sub">
-              {counts.total === 0 ? 'No intents yet' : 'Median hot-path check'}
+              {counts.total === 0 ? 'No intents yet' : 'Median check'}
             </div>
           </div>
 
           <div className="th-kpi-card">
             <div className="th-kpi-label">
-              <span>p95 Eval Latency</span>
+              <span>p95 Latency</span>
             </div>
             <div
-              className={`th-kpi-value ${counts.total === 0 ? '!text-[#8E8E98]' : ''}`}
+              className="th-kpi-value"
+              style={counts.total === 0 ? { color: 'var(--text-muted)' } : undefined}
               title={counts.total > 0 ? `${risk?.p95_ns ?? 0} ns` : 'No intents evaluated yet'}
             >
               {counts.total === 0 ? '—' : formatLatencyNs(risk?.p95_ns ?? 0)}
@@ -148,16 +145,17 @@ export function RiskWorkspace({ risk, mode, onTriggerKillSwitch }: RiskWorkspace
 
           <div className="th-kpi-card">
             <div className="th-kpi-label">
-              <span>p99 Eval Latency</span>
+              <span>p99 Latency</span>
             </div>
             <div
-              className={`th-kpi-value ${counts.total === 0 ? '!text-[#8E8E98]' : 'text-[#38BDF8]'}`}
+              className="th-kpi-value"
+              style={{ color: counts.total === 0 ? 'var(--text-muted)' : 'var(--vwap-fg)' }}
               title={counts.total > 0 ? `${risk?.p99_ns ?? 0} ns` : 'No intents evaluated yet'}
             >
               {counts.total === 0 ? '—' : formatLatencyNs(risk?.p99_ns ?? 0)}
             </div>
             <div className="th-kpi-sub">
-              {counts.total === 0 ? 'No intents yet' : 'Tail dispatch bound'}
+              {counts.total === 0 ? 'No intents yet' : 'Tail bound'}
             </div>
           </div>
 
@@ -167,40 +165,34 @@ export function RiskWorkspace({ risk, mode, onTriggerKillSwitch }: RiskWorkspace
             </div>
             <div className="th-kpi-value">{groupIndianInteger(counts.total)}</div>
             <div className="th-kpi-sub font-mono-num">
-              <span className="text-[#34D399]">{counts.allowed} ok</span>
+              <span style={{ color: 'var(--bid-fg)' }}>{counts.allowed} ok</span>
               <span>·</span>
-              <span className="text-[#F87171]">{counts.blocked} blk</span>
+              <span style={{ color: 'var(--ask-fg)' }}>{counts.blocked} blocked</span>
             </div>
           </div>
         </div>
       </div>
 
-      {/* Active Deterministic Guardrails Strip */}
-      <div className="th-panel px-3 py-2 flex flex-row items-center justify-between gap-2 flex-wrap">
-        <span className="text-[12px] font-semibold uppercase tracking-wider text-[#A1A1AA] inline-flex items-center gap-1.5">
-          <IconLock size={12} />
-          Enforced Invariants
+      {/* Quiet Single-Line Policy Bar */}
+      <div className="th-policy-bar" aria-label="Active risk policies">
+        <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+          {mode === 'READ_ONLY' ? 'Read-Only Mode' : 'Paper Mode'}
         </span>
-        <div className="flex items-center gap-2 flex-wrap">
-          <span className="th-badge">
-            Mode: <strong className="text-[#F4F4F5]">{mode}</strong>
-          </span>
-          {GUARDRAILS.map((g) => (
-            <span key={g.label} className="th-badge th-badge-bid">
-              <span className="text-[#A1A1AA]">{g.label}:</span> {g.value}
+        {POLICIES.map((p) => (
+          <span key={p} className="inline-flex items-center gap-1.5">
+            <span style={{ color: 'var(--bid-fg)' }} className="inline-flex items-center">
+              <IconCheck size={12} />
             </span>
-          ))}
-        </div>
+            <span>{p}</span>
+          </span>
+        ))}
       </div>
 
-      {/* Filterable Evaluated Order / Risk Verdict Feed */}
+      {/* Filterable Evaluated Order Feed */}
       <section className="th-panel">
         <div className="th-panel-header">
           <div className="flex items-center gap-3 flex-wrap">
-            <h2 className="th-panel-title">
-              <IconShield size={13} />
-              Evaluated Order & Firewall Feed
-            </h2>
+            <h2 className="th-panel-title">Verdict Log</h2>
             <div className="th-nav-tabs" role="group" aria-label="Filter risk verdicts">
               {(
                 [
@@ -214,7 +206,7 @@ export function RiskWorkspace({ risk, mode, onTriggerKillSwitch }: RiskWorkspace
                   type="button"
                   aria-pressed={filter === id}
                   onClick={() => setFilter(id)}
-                  className="th-nav-tab !py-0.5 !px-2.5"
+                  className="th-nav-tab !py-1 !px-2.5"
                 >
                   {label}
                 </button>
@@ -226,22 +218,19 @@ export function RiskWorkspace({ risk, mode, onTriggerKillSwitch }: RiskWorkspace
             aria-label="Filter risk events by symbol, rule, or client order ID"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Filter symbol / rule / client ID…"
-            className="th-input !h-[28px] !w-[230px] max-w-full"
+            placeholder="Filter symbol, rule, or ID…"
+            className="th-input !h-[30px] !w-[230px] max-w-full"
           />
         </div>
 
         <div className="th-table-wrap">
           {filteredEvents.length === 0 ? (
             <div className="th-empty-state">
-              <IconShield size={18} />
-              <div className="text-[12px] text-[#A1A1AA] font-medium">
+              <IconShield size={16} />
+              <div className="text-[12.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
                 {events.length === 0
-                  ? 'No pre-trade verdicts recorded in this session'
-                  : 'No risk verdicts match current filter'}
-              </div>
-              <div className="text-[12px] text-[#71717A]">
-                Orders submitted from the L2 Ticket, OpenAlgo /api/v1, or MCP tools appear here in real time.
+                  ? 'No pre-trade verdicts recorded yet'
+                  : 'No verdicts match current filter'}
               </div>
             </div>
           ) : (
@@ -251,9 +240,9 @@ export function RiskWorkspace({ risk, mode, onTriggerKillSwitch }: RiskWorkspace
                   <th>Client Order ID</th>
                   <th>Symbol</th>
                   <th>Verdict</th>
-                  <th>Triggered Rule</th>
-                  <th className="num">Eval Latency</th>
-                  <th>Diagnostic Reason</th>
+                  <th>Rule</th>
+                  <th className="num">Latency</th>
+                  <th>Reason</th>
                 </tr>
               </thead>
               <tbody>
@@ -261,7 +250,9 @@ export function RiskWorkspace({ risk, mode, onTriggerKillSwitch }: RiskWorkspace
                   const allowed = ev.verdict === 'ALLOWED';
                   return (
                     <tr key={`${ev.ts_ns}-${ev.client_order_id}-${i}`}>
-                      <td className="font-mono-num text-[#A1A1AA]">{ev.client_order_id}</td>
+                      <td className="font-mono-num" style={{ color: 'var(--text-secondary)' }}>
+                        {ev.client_order_id}
+                      </td>
                       <td className="font-mono-num font-medium">{ev.symbol}</td>
                       <td>
                         <span className={`th-badge ${allowed ? 'th-badge-bid' : 'th-badge-ask'}`}>
@@ -270,15 +261,19 @@ export function RiskWorkspace({ risk, mode, onTriggerKillSwitch }: RiskWorkspace
                       </td>
                       <td>
                         {ev.rule ? (
-                          <span className="th-badge font-mono-num !text-[#F4F4F5]">{ev.rule}</span>
+                          <span className="th-badge th-badge-mono">{ev.rule}</span>
                         ) : (
-                          <span className="text-[#71717A] font-mono-num">PASS_ALL_6</span>
+                          <span className="font-mono-num" style={{ color: 'var(--text-muted)' }}>
+                            PASS
+                          </span>
                         )}
                       </td>
                       <td className="num" title={`${ev.latency_ns} ns`}>
                         {formatLatencyNs(ev.latency_ns)}
                       </td>
-                      <td className="text-[#A1A1AA]">{ev.reason ?? 'Cleared pre-trade checks'}</td>
+                      <td style={{ color: 'var(--text-secondary)' }}>
+                        {ev.reason ?? 'Cleared pre-trade checks'}
+                      </td>
                     </tr>
                   );
                 })}

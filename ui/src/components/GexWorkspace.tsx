@@ -66,15 +66,15 @@ export function GexWorkspace({ gex, loading, onRefresh }: GexWorkspaceProps) {
 
   return (
     <div id="panel-gex" role="tabpanel" aria-labelledby="tab-gex" className="flex flex-col gap-3">
-      {/* Top 5-Card Dealer Gamma Positioning KPI Strip */}
+      {/* 5 Balanced Dealer Gamma KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
         <div className="th-kpi-card">
           <div className="th-kpi-label">
             <span>Underlying Spot</span>
-            <span className="th-badge">{gex?.underlying ?? 'NIFTY'}</span>
+            <span className="th-badge th-badge-mono">{gex?.underlying ?? 'NIFTY'}</span>
           </div>
           <div className="th-kpi-value">{gex ? formatPriceE4Inr(gex.spot_price) : '—'}</div>
-          <div className="th-kpi-sub">
+          <div className="th-kpi-sub font-mono-num">
             <span>Exp {gex?.expiry ?? '—'}</span>
             <span>· Lot {gex ? groupIndianInteger(gex.lot_size) : '—'}</span>
           </div>
@@ -82,7 +82,7 @@ export function GexWorkspace({ gex, loading, onRefresh }: GexWorkspaceProps) {
 
         <div className="th-kpi-card">
           <div className="th-kpi-label">
-            <span>Net Dealer GEX (1% Move)</span>
+            <span>Net Dealer GEX</span>
           </div>
           <div
             className="th-kpi-value"
@@ -92,7 +92,7 @@ export function GexWorkspace({ gex, loading, onRefresh }: GexWorkspaceProps) {
           </div>
           <div className="th-kpi-sub">
             <span className={`th-badge ${isPositiveRegime ? 'th-badge-bid' : 'th-badge-ask'}`}>
-              {isPositiveRegime ? 'LONG GAMMA · PINNING' : 'SHORT GAMMA · VOLATILE'}
+              {isPositiveRegime ? 'Long Gamma' : 'Short Gamma'}
             </span>
           </div>
         </div>
@@ -101,25 +101,25 @@ export function GexWorkspace({ gex, loading, onRefresh }: GexWorkspaceProps) {
           <div className="th-kpi-label">
             <span>Zero-Gamma Flip</span>
           </div>
-          <div className="th-kpi-value text-[#38BDF8]">
+          <div className="th-kpi-value" style={{ color: 'var(--vwap-fg)' }}>
             {gex?.gamma_flip_price ? formatPriceE4Inr(gex.gamma_flip_price) : 'Unbounded'}
           </div>
-          <div className="th-kpi-sub">
-            <span>{flipDistancePct ?? 'Single-signed gamma regime'}</span>
+          <div className="th-kpi-sub font-mono-num">
+            <span>{flipDistancePct ?? 'Single-signed regime'}</span>
           </div>
         </div>
 
         <div className="th-kpi-card">
           <div className="th-kpi-label">
             <span>Top Call OI Wall</span>
-            <span className="text-[#34D399] font-mono-num text-[12px]">RESISTANCE</span>
+            <span className="th-badge th-badge-bid">RESISTANCE</span>
           </div>
-          <div className="th-kpi-value text-[#34D399]">
+          <div className="th-kpi-value" style={{ color: 'var(--bid-fg)' }}>
             {gex?.top_call_wall ? formatPriceE4Inr(gex.top_call_wall[0]) : '—'}
           </div>
           <div className="th-kpi-sub font-mono-num">
             <span>
-              OI {gex?.top_call_wall ? groupIndianInteger(gex.top_call_wall[1]) : '—'} shares
+              OI {gex?.top_call_wall ? groupIndianInteger(gex.top_call_wall[1]) : '—'}
             </span>
           </div>
         </div>
@@ -127,80 +127,80 @@ export function GexWorkspace({ gex, loading, onRefresh }: GexWorkspaceProps) {
         <div className="th-kpi-card">
           <div className="th-kpi-label">
             <span>Top Put OI Wall</span>
-            <button
-              type="button"
-              onClick={() => void onRefresh()}
-              disabled={loading}
-              className="th-chip-btn inline-flex items-center gap-1"
-              title="Refresh live option chain & Black-76 Greeks"
-            >
-              <IconRefresh size={12} />
-              <span>{loading ? 'Sync…' : 'Refresh'}</span>
-            </button>
+            <span className="th-badge th-badge-ask">SUPPORT</span>
           </div>
-          <div className="th-kpi-value text-[#F87171]">
+          <div className="th-kpi-value" style={{ color: 'var(--ask-fg)' }}>
             {gex?.top_put_wall ? formatPriceE4Inr(gex.top_put_wall[0]) : '—'}
           </div>
           <div className="th-kpi-sub font-mono-num">
             <span>
-              OI {gex?.top_put_wall ? groupIndianInteger(gex.top_put_wall[1]) : '—'} shares
+              OI {gex?.top_put_wall ? groupIndianInteger(gex.top_put_wall[1]) : '—'}
             </span>
           </div>
         </div>
       </div>
 
-      {/* Diverging Dealer Gamma Profile + Strike Inspector */}
+      {/* Diverging Dealer Gamma Profile */}
       <section className="th-panel">
         <div className="th-panel-header">
           <div className="flex items-center gap-2.5 flex-wrap">
-            <h2 className="th-panel-title">
-              <IconActivity size={13} />
-              Signed Dealer GEX Profile by Strike
-            </h2>
-            {gex?.is_synthetic && (
-              <span
-                className="th-badge th-badge-info"
-                title="Live kite binary offline — rendering deterministic synthetic NIFTY chain via th-store::compute_greeks"
-              >
-                DEMO SYNTHETIC
-              </span>
-            )}
-            <span className="text-[12px] text-[#71717A]">
-              Share-quantity calibrated (no double lot multiplication)
-            </span>
+            <h2 className="th-panel-title">Dealer GEX Profile</h2>
+            {gex?.is_synthetic && <span className="th-badge">Synthetic Chain</span>}
           </div>
 
-          {inspectedRow && (
-            <div className="flex items-center gap-2.5 font-mono-num text-[12px] flex-wrap">
-              <span className="th-badge">Strike {formatE4(inspectedRow.strike)}</span>
-              <span className="text-[#34D399]">
-                Call GEX {formatInrSymbol(inspectedRow.call_gex_inr, true)}
-              </span>
-              <span className="text-[#F87171]">
-                Put GEX {formatInrSymbol(inspectedRow.put_gex_inr, true)}
-              </span>
-              <span className="text-[#F4F4F5] font-semibold">
-                Net {formatInrSymbol(inspectedRow.net_gex_inr, true)}
-              </span>
-            </div>
-          )}
+          <div className="flex items-center gap-3 flex-wrap">
+            {inspectedRow && (
+              <div className="flex items-center gap-2.5 font-mono-num text-[12px] flex-wrap">
+                <span className="th-badge th-badge-mono">
+                  {formatE4(inspectedRow.strike)}
+                </span>
+                <span style={{ color: 'var(--bid-fg)' }}>
+                  Call {formatInrSymbol(inspectedRow.call_gex_inr, true)}
+                </span>
+                <span style={{ color: 'var(--ask-fg)' }}>
+                  Put {formatInrSymbol(inspectedRow.put_gex_inr, true)}
+                </span>
+                <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                  Net {formatInrSymbol(inspectedRow.net_gex_inr, true)}
+                </span>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => void onRefresh()}
+              disabled={loading}
+              className="th-icon-btn !w-[28px] !h-[28px]"
+              aria-label="Refresh option chain"
+              title="Refresh option chain"
+            >
+              <IconRefresh size={14} />
+            </button>
+          </div>
         </div>
 
         <div className="th-panel-body gap-1.5">
           {rows.length === 0 ? (
             <div className="th-empty-state">
-              <IconActivity size={18} />
-              <div className="text-[12px] text-[#A1A1AA]">No option-chain strikes loaded</div>
+              <IconActivity size={16} />
+              <div className="text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
+                No option-chain strikes loaded
+              </div>
             </div>
           ) : (
             <div className="flex flex-col gap-1">
-              {/* Axis Legend Row */}
-              <div className="grid grid-cols-12 items-center gap-2 px-2 pb-1 text-[12px] text-[#71717A] border-b border-[rgba(255,255,255,0.06)]">
-                <span className="col-span-2">Strike / Tag</span>
+              <div
+                className="grid grid-cols-12 items-center gap-2 px-2 pb-1.5 text-[11.5px] font-medium border-b"
+                style={{
+                  color: 'var(--text-muted)',
+                  borderColor: 'var(--border-hairline)',
+                }}
+              >
+                <span className="col-span-2">Strike</span>
                 <div className="col-span-7 flex justify-between font-mono-num">
-                  <span className="text-[#F87171]">← Short Gamma (-GEX)</span>
+                  <span style={{ color: 'var(--ask-fg)' }}>Short Gamma</span>
                   <span>0</span>
-                  <span className="text-[#34D399]">Long Gamma (+GEX) →</span>
+                  <span style={{ color: 'var(--bid-fg)' }}>Long Gamma</span>
                 </div>
                 <span className="col-span-3 text-right">Net GEX (₹)</span>
               </div>
@@ -213,7 +213,10 @@ export function GexWorkspace({ gex, loading, onRefresh }: GexWorkspaceProps) {
                   gex?.gamma_flip_price !== null &&
                   gex?.gamma_flip_price !== undefined &&
                   Math.abs(r.strike - gex.gamma_flip_price) <=
-                    Math.max(250_000, Math.abs((rows[1]?.strike ?? r.strike) - rows[0].strike) / 2);
+                    Math.max(
+                      250_000,
+                      Math.abs((rows[1]?.strike ?? r.strike) - rows[0].strike) / 2,
+                    );
                 const isHovered = inspectedRow?.strike === r.strike;
 
                 return (
@@ -235,20 +238,20 @@ export function GexWorkspace({ gex, loading, onRefresh }: GexWorkspaceProps) {
                       background: isHovered
                         ? 'var(--bg-elevated)'
                         : isAtm
-                          ? 'rgba(255, 255, 255, 0.025)'
+                          ? 'var(--atm-row-bg)'
                           : 'transparent',
                       border: isAtm
-                        ? '1px solid rgba(255, 255, 255, 0.14)'
+                        ? '1px solid var(--border-strong)'
                         : '1px solid transparent',
                     }}
                   >
                     <div className="col-span-2 flex items-center gap-1.5 font-mono-num text-[12px]">
-                      <span className="font-medium text-[#F4F4F5]">{formatE4(r.strike)}</span>
-                      {isAtm && <span className="th-badge !py-0 !px-1.5 text-[11px]">SPOT</span>}
+                      <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                        {formatE4(r.strike)}
+                      </span>
+                      {isAtm && <span className="th-badge !py-0 !px-1.5">Spot</span>}
                       {isFlipNearest && (
-                        <span className="th-badge th-badge-info !py-0 !px-1.5 text-[11px]">
-                          FLIP
-                        </span>
+                        <span className="th-badge th-badge-info !py-0 !px-1.5">Flip</span>
                       )}
                     </div>
 
@@ -264,7 +267,7 @@ export function GexWorkspace({ gex, loading, onRefresh }: GexWorkspaceProps) {
                           y1="0"
                           x2="25"
                           y2="14"
-                          stroke="rgba(255,255,255,0.05)"
+                          stroke="var(--chart-grid)"
                           strokeWidth="0.4"
                         />
                         <line
@@ -272,7 +275,7 @@ export function GexWorkspace({ gex, loading, onRefresh }: GexWorkspaceProps) {
                           y1="0"
                           x2="75"
                           y2="14"
-                          stroke="rgba(255,255,255,0.05)"
+                          stroke="var(--chart-grid)"
                           strokeWidth="0.4"
                         />
                         <line
@@ -280,7 +283,7 @@ export function GexWorkspace({ gex, loading, onRefresh }: GexWorkspaceProps) {
                           y1="0"
                           x2="50"
                           y2="14"
-                          stroke="rgba(255,255,255,0.25)"
+                          stroke="var(--chart-zero)"
                           strokeWidth="0.6"
                         />
                         {halfBar > 0 && (
@@ -289,8 +292,8 @@ export function GexWorkspace({ gex, loading, onRefresh }: GexWorkspaceProps) {
                             y="2.2"
                             width={halfBar}
                             height="9.6"
-                            rx="1"
-                            fill={sign === 'positive' ? '#10B981' : '#EF4444'}
+                            rx="1.2"
+                            fill={sign === 'positive' ? 'var(--bid-fg)' : 'var(--ask-fg)'}
                             fillOpacity="0.86"
                           />
                         )}
@@ -298,9 +301,8 @@ export function GexWorkspace({ gex, loading, onRefresh }: GexWorkspaceProps) {
                     </div>
 
                     <div
-                      className={`col-span-3 text-right font-mono-num text-[12px] font-medium ${
-                        r.net_gex_inr >= 0 ? 'text-[#34D399]' : 'text-[#F87171]'
-                      }`}
+                      className="col-span-3 text-right font-mono-num text-[12px] font-medium"
+                      style={{ color: r.net_gex_inr >= 0 ? 'var(--bid-fg)' : 'var(--ask-fg)' }}
                     >
                       {formatInrSymbol(r.net_gex_inr, true)}
                     </div>
@@ -312,30 +314,27 @@ export function GexWorkspace({ gex, loading, onRefresh }: GexWorkspaceProps) {
         </div>
       </section>
 
-      {/* Full Strike Option Chain & Black-76 Greeks Table */}
+      {/* Option Chain & Strike Greeks Table */}
       <section className="th-panel">
         <div className="th-panel-header">
-          <h2 className="th-panel-title">Option Chain & Black-76 Strike Greeks</h2>
-          <span className="text-[12px] text-[#71717A]">
-            Newton-Raphson IV + Bisection Fallback (th-store)
-          </span>
+          <h2 className="th-panel-title">Option Chain</h2>
         </div>
         <div className="th-table-wrap">
           <table className="th-table">
             <thead>
               <tr>
                 <th className="num">Call OI</th>
-                <th className="num">Call LTP ₹</th>
+                <th className="num">Call LTP</th>
                 <th className="num">Call IV</th>
                 <th className="num">Call Δ</th>
-                <th className="num">Strike ₹</th>
-                <th className="num">Gamma (e6)</th>
-                <th className="num">Call Θ</th>
+                <th className="num">Strike</th>
+                <th className="num">Gamma</th>
+                <th className="num">Theta</th>
                 <th className="num">Put Δ</th>
                 <th className="num">Put IV</th>
-                <th className="num">Put LTP ₹</th>
+                <th className="num">Put LTP</th>
                 <th className="num">Put OI</th>
-                <th className="num">Net GEX ₹</th>
+                <th className="num">Net GEX</th>
               </tr>
             </thead>
             <tbody>
@@ -347,60 +346,53 @@ export function GexWorkspace({ gex, loading, onRefresh }: GexWorkspaceProps) {
                 const isPutWall = gex?.top_put_wall?.[0] === r.strike;
 
                 return (
-                  <tr
-                    key={r.strike}
-                    style={
-                      isAtm
-                        ? {
-                            background: 'rgba(56, 189, 248, 0.06)',
-                          }
-                        : undefined
-                    }
-                  >
+                  <tr key={r.strike} style={isAtm ? { background: 'var(--atm-row-bg)' } : undefined}>
                     <td className="num">
                       <span
                         className="inline-block px-1.5 py-0.5 rounded"
                         style={{
-                          background: `linear-gradient(90deg, transparent ${100 - callOiPct}%, rgba(16,185,129,0.16) ${100 - callOiPct}%)`,
+                          background: `linear-gradient(90deg, transparent ${100 - callOiPct}%, var(--call-oi-bar) ${100 - callOiPct}%)`,
                         }}
                       >
                         {groupIndianInteger(r.call_oi)}
-                        {isCallWall ? ' · WALL' : ''}
+                        {isCallWall ? ' · Wall' : ''}
                       </span>
                     </td>
-                    <td className="num text-[#A1A1AA]">{formatE4(r.call_price)}</td>
+                    <td className="num" style={{ color: 'var(--text-secondary)' }}>
+                      {formatE4(r.call_price)}
+                    </td>
                     <td className="num">{(r.call_greeks.iv_bps / 100).toFixed(2)}%</td>
-                    <td className="num text-[#34D399]">
+                    <td className="num" style={{ color: 'var(--bid-fg)' }}>
                       {(r.call_greeks.delta_e4 / 10000).toFixed(3)}
                     </td>
-                    <td className="num font-semibold !text-[#F4F4F5]">
+                    <td className="num font-semibold" style={{ color: 'var(--text-primary)' }}>
                       {formatE4(r.strike)}
-                      {isAtm ? ' ★' : ''}
                     </td>
                     <td className="num">{groupIndianInteger(r.call_greeks.gamma_e6)}</td>
-                    <td className="num text-[#A1A1AA]">
+                    <td className="num" style={{ color: 'var(--text-secondary)' }}>
                       {(r.call_greeks.theta_e4 / 10000).toFixed(2)}
                     </td>
-                    <td className="num text-[#F87171]">
+                    <td className="num" style={{ color: 'var(--ask-fg)' }}>
                       {(r.put_greeks.delta_e4 / 10000).toFixed(3)}
                     </td>
                     <td className="num">{(r.put_greeks.iv_bps / 100).toFixed(2)}%</td>
-                    <td className="num text-[#A1A1AA]">{formatE4(r.put_price)}</td>
+                    <td className="num" style={{ color: 'var(--text-secondary)' }}>
+                      {formatE4(r.put_price)}
+                    </td>
                     <td className="num">
                       <span
                         className="inline-block px-1.5 py-0.5 rounded"
                         style={{
-                          background: `linear-gradient(90deg, rgba(239,68,68,0.16) ${putOiPct}%, transparent ${putOiPct}%)`,
+                          background: `linear-gradient(90deg, var(--put-oi-bar) ${putOiPct}%, transparent ${putOiPct}%)`,
                         }}
                       >
                         {groupIndianInteger(r.put_oi)}
-                        {isPutWall ? ' · WALL' : ''}
+                        {isPutWall ? ' · Wall' : ''}
                       </span>
                     </td>
                     <td
-                      className={`num font-medium ${
-                        r.net_gex_inr >= 0 ? '!text-[#34D399]' : '!text-[#F87171]'
-                      }`}
+                      className="num font-medium"
+                      style={{ color: r.net_gex_inr >= 0 ? 'var(--bid-fg)' : 'var(--ask-fg)' }}
                     >
                       {formatInrSymbol(r.net_gex_inr, true)}
                     </td>

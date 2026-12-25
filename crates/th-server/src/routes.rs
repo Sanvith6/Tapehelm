@@ -613,7 +613,7 @@ fn build_demo_option_chain(underlying: &str) -> th_kite::OptionChain {
         } else if label.contains("BANKNIFTY") {
             (5_200_000, 10_000, 15, 13_600_000)
         } else {
-            (2_450_000, 5_000, 25, 13_500_000)
+            (2_450_000, 5_000, 65, 13_500_000)
         };
     let expiry = "2026-12-31".to_owned();
     let strikes_each_side: i64 = 5;

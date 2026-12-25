@@ -50,11 +50,17 @@ export function ToastViewport({
                 )}
               </span>
               <div className="min-w-0">
-                <div className="text-[12px] font-semibold text-[#F4F4F5] leading-tight">
+                <div
+                  className="text-[12.5px] font-semibold leading-tight"
+                  style={{ color: 'var(--text-primary)' }}
+                >
                   {t.title}
                 </div>
                 {t.detail && (
-                  <div className="text-[12px] text-[#A1A1AA] font-mono-num mt-0.5 break-words">
+                  <div
+                    className="text-[12px] font-mono-num mt-0.5 break-words"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
                     {t.detail}
                   </div>
                 )}
@@ -64,7 +70,8 @@ export function ToastViewport({
               type="button"
               onClick={() => onDismiss(t.id)}
               aria-label="Dismiss notification"
-              className="text-[#71717A] hover:text-[#F4F4F5] p-0.5 bg-transparent border-0 cursor-pointer shrink-0"
+              className="p-0.5 bg-transparent border-0 cursor-pointer shrink-0"
+              style={{ color: 'var(--text-muted)' }}
             >
               <IconX size={13} />
             </button>

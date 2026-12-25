@@ -369,6 +369,27 @@ export function appendSparkSample(samples, incoming, maxSamples = 120) {
 }
 
 /**
+ * Resolves the active L2 chart legend readout:
+ * - When `hoverIdx` is null or out of range, ALWAYS returns the latest sample
+ *   so the top-left legend matches live LTP and VWAP bps with zero stale desync.
+ * - When hovering a valid sample index, returns that hovered sample.
+ */
+export function resolveChartReadout(chart, hoverIdx) {
+  if (!chart || !Array.isArray(chart.points) || chart.points.length === 0) {
+    return null;
+  }
+  if (
+    typeof hoverIdx === 'number' &&
+    Number.isInteger(hoverIdx) &&
+    hoverIdx >= 0 &&
+    hoverIdx < chart.points.length
+  ) {
+    return { point: chart.points[hoverIdx], isHovering: true };
+  }
+  return { point: chart.points[chart.points.length - 1], isHovering: false };
+}
+
+/**
  * Guarantees the chart series ends at the current live `activeTick`, resetting on wrap so
  * Range, VWAP, and VWAP bps always derive from the exact synchronized series ending at LTP.
  */

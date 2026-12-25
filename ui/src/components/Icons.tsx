@@ -23,13 +23,37 @@ export function TapehelmMark({ size = 18, ...props }: IconProps) {
   return (
     <svg {...baseProps(size, props)} viewBox="0 0 24 24">
       <rect x="2.5" y="2.5" width="19" height="19" rx="3" stroke="currentColor" strokeWidth="1.5" />
-      <line x1="12" y1="5.5" x2="12" y2="18.5" stroke="currentColor" strokeWidth="1.3" opacity="0.55" />
-      <line x1="5.5" y1="8" x2="10" y2="8" stroke="#34D399" strokeWidth="1.6" />
-      <line x1="6.8" y1="11.5" x2="10" y2="11.5" stroke="#34D399" strokeWidth="1.6" />
-      <line x1="8" y1="15" x2="10" y2="15" stroke="#34D399" strokeWidth="1.6" />
-      <line x1="14" y1="9" x2="18.5" y2="9" stroke="#F87171" strokeWidth="1.6" />
-      <line x1="14" y1="12.5" x2="17.2" y2="12.5" stroke="#F87171" strokeWidth="1.6" />
-      <line x1="14" y1="16" x2="16" y2="16" stroke="#F87171" strokeWidth="1.6" />
+      <line x1="12" y1="5.5" x2="12" y2="18.5" stroke="currentColor" strokeWidth="1.3" opacity="0.45" />
+      <line x1="5.5" y1="8" x2="10" y2="8" stroke="var(--bid-fg)" strokeWidth="1.6" />
+      <line x1="6.8" y1="11.5" x2="10" y2="11.5" stroke="var(--bid-fg)" strokeWidth="1.6" />
+      <line x1="8" y1="15" x2="10" y2="15" stroke="var(--bid-fg)" strokeWidth="1.6" />
+      <line x1="14" y1="9" x2="18.5" y2="9" stroke="var(--ask-fg)" strokeWidth="1.6" />
+      <line x1="14" y1="12.5" x2="17.2" y2="12.5" stroke="var(--ask-fg)" strokeWidth="1.6" />
+      <line x1="14" y1="16" x2="16" y2="16" stroke="var(--ask-fg)" strokeWidth="1.6" />
+    </svg>
+  );
+}
+
+export function IconSun({ size = 15, ...props }: IconProps) {
+  return (
+    <svg {...baseProps(size, props)}>
+      <circle cx="12" cy="12" r="4" />
+      <line x1="12" y1="2.5" x2="12" y2="5" />
+      <line x1="12" y1="19" x2="12" y2="21.5" />
+      <line x1="4.93" y1="4.93" x2="6.7" y2="6.7" />
+      <line x1="17.3" y1="17.3" x2="19.07" y2="19.07" />
+      <line x1="2.5" y1="12" x2="5" y2="12" />
+      <line x1="19" y1="12" x2="21.5" y2="12" />
+      <line x1="4.93" y1="19.07" x2="6.7" y2="17.3" />
+      <line x1="17.3" y1="6.7" x2="19.07" y2="4.93" />
+    </svg>
+  );
+}
+
+export function IconMoon({ size = 15, ...props }: IconProps) {
+  return (
+    <svg {...baseProps(size, props)}>
+      <path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11Z" />
     </svg>
   );
 }

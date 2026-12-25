@@ -7,7 +7,7 @@ import { IconLock, TapehelmMark } from './components/Icons';
 import { L2Workspace } from './components/L2Workspace';
 import { RiskWorkspace } from './components/RiskWorkspace';
 import { ToastViewport, type ToastItem, type ToastKind } from './components/Toast';
-import { TopBar } from './components/TopBar';
+import { TopBar, type ThemeMode } from './components/TopBar';
 import type {
   AuditReport,
   GexResponse,
@@ -19,9 +19,15 @@ import type {
 } from './types';
 
 const MAX_SPARKLINE_SAMPLES = 120;
+const THEME_STORAGE_KEY = 'tapehelm-theme';
+
+function readInitialTheme(): ThemeMode {
+  return document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+}
 
 export default function App() {
   const [token, setToken] = useState<string | null>(() => captureTokenFromHash());
+  const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
   const [tab, setTab] = useState<WorkspaceTab>('l2');
   const [wsConnected, setWsConnected] = useState(false);
 
@@ -37,7 +43,7 @@ export default function App() {
   const [submittingOrder, setSubmittingOrder] = useState(false);
   const [uploadedBrokerHint, setUploadedBrokerHint] = useState<string | null>(null);
 
-  // Paper Execution Ticket State
+  // Paper Order Ticket State
   const [symbol, setSymbol] = useState('NIFTY26DECCE');
   const [exchange, setExchange] = useState('NFO');
   const [side, setSide] = useState<'BUY' | 'SELL'>('BUY');
@@ -57,6 +63,47 @@ export default function App() {
   const requestSeqRef = useRef(0);
   const appliedSeqRef = useRef(0);
   const wsLiveRef = useRef(false);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => {
+      const next: ThemeMode = prev === 'dark' ? 'light' : 'dark';
+      document.documentElement.dataset.theme = next;
+      try {
+        window.localStorage.setItem(THEME_STORAGE_KEY, next);
+      } catch {
+        // Ignore storage errors in restricted contexts.
+      }
+      return next;
+    });
+  }, []);
+
+  // Global Keyboard Shortcuts: 1/2/3/4 switch tabs; Alt+T toggles Dark/Light theme.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 't') {
+        e.preventDefault();
+        toggleTheme();
+        return;
+      }
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key === '1') setTab('l2');
+      else if (e.key === '2') setTab('gex');
+      else if (e.key === '3') setTab('risk');
+      else if (e.key === '4') setTab('audit');
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [toggleTheme]);
 
   const dismissToast = useCallback((id: number) => {
     const t = toastTimersRef.current.get(id);
@@ -150,7 +197,7 @@ export default function App() {
     try {
       setGex(await apiFetch<GexResponse>('/api/gex'));
     } catch {
-      // Offline Kite CLI without mock-kite may return 502 on /api/gex; keep existing state quietly.
+      // Offline non-demo Kite CLI may return 502; preserve existing state quietly.
     } finally {
       setGexLoading(false);
     }
@@ -160,7 +207,7 @@ export default function App() {
     try {
       setAudit(await apiFetch<AuditReport>('/api/audit'));
     } catch {
-      // Offline Kite CLI without --csv may return 502 on initial /api/audit; user can drop a CSV.
+      // Offline Kite CLI without --csv may return 502 on initial load; user can drop a CSV.
     }
   }, []);
 
@@ -201,7 +248,6 @@ export default function App() {
     };
 
     connectWs();
-    // Fallback poll runs only when WebSocket stream is disconnected.
     const pollTimer = window.setInterval(() => {
       if (!wsLiveRef.current) {
         void refreshCore().catch(() => undefined);
@@ -253,12 +299,12 @@ export default function App() {
       }>('/api/paper/order', { method: 'POST', body: JSON.stringify(body) });
 
       if (res.status === 'blocked') {
-        pushToast('error', `Order Blocked [${res.rule ?? 'RISK'}]`, res.reason ?? undefined);
+        pushToast('error', `Blocked [${res.rule ?? 'RISK'}]`, res.reason ?? undefined);
       } else if (res.status === 'open') {
         pushToast(
           'warn',
-          `Resting Order Parked (${res.order_id ?? orderType})`,
-          `${side} ${res.remaining_qty ?? qty} ${symbol.trim()} awaiting trigger/fill`,
+          `Resting Order Placed (${res.order_id ?? orderType})`,
+          `${side} ${res.remaining_qty ?? qty} ${symbol.trim()}`,
         );
       } else if (res.status === 'partial') {
         pushToast(
@@ -269,7 +315,7 @@ export default function App() {
       } else {
         pushToast(
           'success',
-          `Paper Fill Executed`,
+          'Paper Fill Executed',
           `${side} ${res.filled_qty ?? qty} ${symbol.trim()} (${orderType})`,
         );
       }
@@ -318,7 +364,7 @@ export default function App() {
   const cancelOpenOrder = async (orderId: string) => {
     try {
       await apiFetch(`/api/paper/order/${encodeURIComponent(orderId)}/cancel`, { method: 'POST' });
-      pushToast('info', 'Resting Order Cancelled', orderId);
+      pushToast('info', 'Order Cancelled', orderId);
       await refreshCore();
     } catch (e) {
       pushToast('error', 'Cancel failed', e instanceof Error ? e.message : String(e));
@@ -351,7 +397,7 @@ export default function App() {
       pushToast(
         'error',
         'Kill Switch Latched',
-        'Durable WAL marker written — risk-increasing orders blocked.',
+        'Persisted to WAL — risk-increasing orders blocked.',
       );
       await refreshCore();
     } catch (e) {
@@ -374,7 +420,7 @@ export default function App() {
       pushToast(
         'success',
         `Imported ${detected} CSV`,
-        `${rep.round_trip_count} FIFO round-trips analyzed from ${file.name}`,
+        `${rep.round_trip_count} round-trips analyzed from ${file.name}`,
       );
     } catch (e) {
       pushToast('error', 'CSV parse error', e instanceof Error ? e.message : String(e));
@@ -388,25 +434,36 @@ export default function App() {
     if (orderType === 'MARKET' || orderType === 'SL-M' || orderType === 'TRAILING_SL') {
       setOrderType('LIMIT');
     }
-    pushToast('info', `Limit Price Loaded`, `₹${priceStr} (LMT selected)`);
+    pushToast('info', 'Limit Price Loaded', `₹${priceStr}`);
   };
 
   if (!token) {
     return (
-      <div className="min-h-screen bg-[#09090B] flex items-center justify-center p-6">
+      <div
+        className="min-h-screen flex items-center justify-center p-6"
+        style={{ background: 'var(--bg-canvas)' }}
+      >
         <div className="th-panel max-w-md w-full p-6 gap-3">
           <div className="flex items-center gap-2.5">
             <TapehelmMark size={22} />
-            <h1 className="font-mono-num text-[15px] font-bold tracking-[0.16em]">TAPEHELM</h1>
+            <h1
+              className="m-0 font-sans text-[16px] font-semibold tracking-[-0.02em]"
+              style={{ color: 'var(--text-primary)' }}
+            >
+              Tapehelm
+            </h1>
           </div>
-          <p className="text-[#A1A1AA] text-[13px] leading-relaxed m-0">
+          <p className="text-[13px] leading-relaxed m-0" style={{ color: 'var(--text-secondary)' }}>
             Session bearer token missing. Open the authenticated localhost URL printed by{' '}
-            <code className="font-mono-num text-[#F4F4F5] bg-[#18181B] px-1.5 py-0.5 rounded">
+            <code
+              className="font-mono-num px-1.5 py-0.5 rounded"
+              style={{ background: 'var(--bg-elevated)', color: 'var(--text-primary)' }}
+            >
               tapehelm up
             </code>
             .
           </p>
-          <div className="flex items-center gap-1.5 text-[12px] text-[#71717A] pt-1">
+          <div className="flex items-center gap-1.5 text-[12px] pt-1" style={{ color: 'var(--text-muted)' }}>
             <IconLock size={12} />
             <span>256-bit per-launch loopback authentication required</span>
           </div>
@@ -426,6 +483,8 @@ export default function App() {
       <TopBar
         tab={tab}
         onSelectTab={setTab}
+        theme={theme}
+        onToggleTheme={toggleTheme}
         health={health}
         wsConnected={wsConnected}
         hasLiveTicks={hasLiveTicks}
@@ -441,7 +500,6 @@ export default function App() {
             priceHistory={priceHistory}
             killSwitchTripped={killTripped}
             maxDailyLossPaise={audit?.max_daily_loss_paise ?? 300_000}
-            mode={modeLabel}
             symbol={symbol}
             setSymbol={setSymbol}
             exchange={exchange}

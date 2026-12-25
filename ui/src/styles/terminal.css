@@ -1,4 +1,4 @@
-/* Institutional Terminal Primitives & Execution Desk Layout */
+/* Institutional Terminal Primitives & Dual-Theme Execution Desk Layout */
 
 *,
 *::before,
@@ -19,7 +19,7 @@ body {
   -moz-osx-font-smoothing: grayscale;
 }
 
-/* Custom Low-Profile Obsidian Scrollbars */
+/* Custom Low-Profile Scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -28,11 +28,11 @@ body {
   background: var(--bg-canvas);
 }
 ::-webkit-scrollbar-thumb {
-  background: #27272a;
+  background: var(--scrollbar-thumb);
   border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #3f3f46;
+  background: var(--scrollbar-thumb-hover);
 }
 
 /* Numeric & Monospace Discipline */
@@ -51,6 +51,7 @@ button:focus-visible,
 select:focus-visible,
 input:focus-visible,
 [role='tab']:focus-visible,
+[role='button']:focus-visible,
 label.th-dropzone:focus-within {
   outline: 2px solid var(--border-focus);
   outline-offset: 1px;
@@ -69,19 +70,21 @@ label.th-dropzone:focus-within {
   width: 100%;
   max-width: 1640px;
   margin: 0 auto;
-  padding: 12px 14px 20px;
+  padding: 14px 16px 20px;
   flex: 1;
   display: flex;
   flex-direction: column;
   gap: 12px;
 }
 
-/* Top Command Bar */
+/* Serene 56px Sticky Command Header (blur strictly on topbar, never cards) */
 .th-topbar {
   min-height: var(--topbar-height);
-  background: var(--bg-panel);
+  background: var(--bg-topbar);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--border-hairline);
-  padding: 0 14px;
+  padding: 0 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -96,54 +99,55 @@ label.th-dropzone:focus-within {
   background: var(--bg-panel);
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-md);
+  box-shadow: var(--shadow-card);
   display: flex;
   flex-direction: column;
   min-width: 0;
 }
 
 .th-panel-header {
-  min-height: 38px;
-  padding: 7px 12px;
+  min-height: 44px;
+  padding: 10px 16px;
   border-bottom: 1px solid var(--border-hairline);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
   flex-wrap: wrap;
 }
 
 .th-panel-title {
   font-family: var(--font-sans);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
-  letter-spacing: 0.03em;
-  text-transform: uppercase;
-  color: var(--text-secondary);
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   margin: 0;
 }
 
 .th-panel-body {
-  padding: 12px;
+  padding: 14px 16px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
   flex: 1;
   min-width: 0;
 }
 
-/* KPI Strip Cards */
+/* Executive KPI Cards */
 .th-kpi-card {
   background: var(--bg-panel);
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-md);
-  padding: 10px 12px;
+  box-shadow: var(--shadow-card);
+  padding: 14px 16px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 4px;
+  gap: 6px;
   min-width: 0;
 }
 
@@ -160,11 +164,21 @@ label.th-dropzone:focus-within {
 .th-kpi-value {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 18px;
+  font-size: 22px;
   font-weight: 600;
-  line-height: 1.2;
+  line-height: 1.18;
   color: var(--text-primary);
-  letter-spacing: -0.01em;
+  letter-spacing: -0.025em;
+}
+
+.th-hero-value {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 26px;
+  font-weight: 600;
+  line-height: 1.15;
+  color: var(--text-primary);
+  letter-spacing: -0.025em;
 }
 
 .th-kpi-sub {
@@ -195,19 +209,55 @@ label.th-dropzone:focus-within {
 
 @media (min-width: 1200px) {
   .th-desk-grid {
-    grid-template-columns: minmax(340px, 1.35fr) minmax(310px, 1fr) minmax(270px, 0.85fr);
+    grid-template-columns: minmax(360px, 1.38fr) minmax(310px, 1fr) minmax(275px, 0.86fr);
   }
   .th-desk-account {
     grid-column: auto;
   }
 }
 
-/* Segmented Navigation & Pill Tabs */
+/* Topbar Navigation Tabs — Soft Pill Indicator */
+.th-top-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.th-top-tab {
+  position: relative;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 500;
+  padding: 6px 11px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+}
+
+.th-top-tab:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.th-top-tab[aria-selected='true'] {
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+  font-weight: 600;
+}
+
+/* Secondary Segmented Tabs (Blotter, Filter, Autopsy Detail) */
 .th-nav-tabs {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  background: var(--bg-canvas);
+  background: var(--bg-elevated);
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-sm);
   padding: 2px;
@@ -232,32 +282,37 @@ label.th-dropzone:focus-within {
 
 .th-nav-tab:hover {
   color: var(--text-primary);
-  background: var(--bg-hover);
 }
 
 .th-nav-tab[aria-selected='true'],
 .th-nav-tab[aria-pressed='true'] {
-  background: var(--bg-elevated);
+  background: var(--bg-panel);
   color: var(--text-primary);
-  box-shadow: inset 0 0 0 1px var(--border-strong);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12), inset 0 0 0 1px var(--border-hairline);
+  font-weight: 600;
 }
 
-/* Status Pills & Chips */
+/* Refined Badges & Semantic Pills */
 .th-badge {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 2px 7px;
-  border-radius: var(--radius-xs);
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1.35;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1.4;
   border: 1px solid var(--border-hairline);
   background: var(--bg-elevated);
   color: var(--text-secondary);
   white-space: nowrap;
+}
+
+.th-badge-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 .th-badge-bid {
@@ -286,8 +341,8 @@ label.th-dropzone:focus-within {
 
 /* Pulse Indicator Dots */
 .th-dot {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
   border-radius: 9999px;
   display: inline-block;
   flex-shrink: 0;
@@ -295,17 +350,47 @@ label.th-dropzone:focus-within {
 
 .th-dot-live {
   background: var(--bid-fg);
-  box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.2);
+}
+
+.th-dot-info {
+  background: var(--vwap-fg);
 }
 
 .th-dot-warn {
   background: var(--warn-fg);
-  box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.2);
 }
 
 .th-dot-alert {
   background: var(--ask-fg);
-  box-shadow: 0 0 0 2px rgba(248, 113, 113, 0.25);
+}
+
+@keyframes th-pulse-ring {
+  0% {
+    opacity: 0.55;
+    transform: scale(1);
+  }
+  70% {
+    opacity: 0;
+    transform: scale(2.4);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(2.4);
+  }
+}
+
+.th-live-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: th-pulse-ring 2.2s ease-out infinite;
+}
+
+/* Chart Well */
+.th-chart-well {
+  background: var(--chart-bg);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
 }
 
 /* Order Book 5-Level Depth Ladder — ZERO transition on bars/numbers for jitter-free L2 updates */
@@ -318,11 +403,12 @@ label.th-dropzone:focus-within {
 .th-depth-head {
   display: flex;
   justify-content: space-between;
-  padding: 0 6px 4px;
+  padding: 0 6px 5px;
   border-bottom: 1px solid var(--border-hairline);
-  font-size: 12px;
-  font-weight: 500;
+  font-size: 11px;
+  font-weight: 600;
   color: var(--text-muted);
+  letter-spacing: 0.02em;
 }
 
 .th-depth-row {
@@ -331,7 +417,7 @@ label.th-dropzone:focus-within {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 6px;
+  padding: 0 7px;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: 12px;
@@ -362,13 +448,13 @@ label.th-dropzone:focus-within {
 .th-depth-bar-bid {
   right: 0;
   background: var(--bid-fill);
-  border-left: 1px solid rgba(52, 211, 153, 0.22);
+  border-left: 1px solid var(--bid-border);
 }
 
 .th-depth-bar-ask {
   left: 0;
   background: var(--ask-fill);
-  border-right: 1px solid rgba(248, 113, 113, 0.22);
+  border-right: 1px solid var(--ask-border);
 }
 
 .th-depth-cell {
@@ -380,7 +466,7 @@ label.th-dropzone:focus-within {
 .th-field {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
 }
 
 .th-label {
@@ -394,15 +480,19 @@ label.th-dropzone:focus-within {
 
 .th-input,
 .th-select {
-  height: 32px;
-  background: var(--bg-canvas);
+  height: 34px;
+  background: var(--bg-elevated);
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-sm);
-  padding: 0 9px;
+  padding: 0 10px;
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: 12.5px;
   transition: border-color var(--transition-fast), background-color var(--transition-fast);
   width: 100%;
+}
+
+.th-input::placeholder {
+  color: var(--text-muted);
 }
 
 .th-input:hover:not(:disabled),
@@ -410,21 +500,27 @@ label.th-dropzone:focus-within {
   border-color: var(--border-strong);
 }
 
+.th-input:focus,
+.th-select:focus {
+  background: var(--bg-panel);
+  border-color: var(--border-focus);
+}
+
 .th-input:disabled,
 .th-select:disabled {
-  opacity: 0.42;
+  opacity: 0.45;
   cursor: not-allowed;
 }
 
 .th-btn {
-  height: 30px;
-  padding: 0 10px;
+  height: 32px;
+  padding: 0 12px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-hairline);
   background: var(--bg-elevated);
   color: var(--text-primary);
   font-family: var(--font-sans);
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
   display: inline-flex;
@@ -446,13 +542,34 @@ label.th-dropzone:focus-within {
   cursor: not-allowed;
 }
 
+.th-icon-btn {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color var(--transition-fast), color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.th-icon-btn:hover:not(:disabled) {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
 .th-btn-buy {
-  height: 36px;
+  height: 38px;
   background: var(--bid-btn);
-  border-color: rgba(52, 211, 153, 0.35);
+  border-color: transparent;
   color: #ffffff;
   font-weight: 600;
-  letter-spacing: 0.02em;
 }
 
 .th-btn-buy:hover:not(:disabled) {
@@ -460,12 +577,11 @@ label.th-dropzone:focus-within {
 }
 
 .th-btn-sell {
-  height: 36px;
+  height: 38px;
   background: var(--ask-btn);
-  border-color: rgba(248, 113, 113, 0.35);
+  border-color: transparent;
   color: #ffffff;
   font-weight: 600;
-  letter-spacing: 0.02em;
 }
 
 .th-btn-sell:hover:not(:disabled) {
@@ -474,14 +590,18 @@ label.th-dropzone:focus-within {
 
 .th-chip-btn {
   height: 24px;
-  padding: 0 7px;
+  padding: 0 8px;
   border-radius: var(--radius-xs);
   border: 1px solid var(--border-hairline);
   background: var(--bg-elevated);
   color: var(--text-secondary);
-  font-family: var(--font-mono);
-  font-size: 12px;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   transition: background-color var(--transition-fast), color var(--transition-fast),
     border-color var(--transition-fast);
 }
@@ -501,7 +621,7 @@ label.th-dropzone:focus-within {
 .th-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 12px;
+  font-size: 12.5px;
 }
 
 .th-table thead th {
@@ -512,9 +632,9 @@ label.th-dropzone:focus-within {
   color: var(--text-secondary);
   font-family: var(--font-sans);
   font-weight: 600;
-  font-size: 12px;
+  font-size: 11.5px;
   text-align: left;
-  padding: 6px 10px;
+  padding: 7px 12px;
   border-bottom: 1px solid var(--border-hairline);
   white-space: nowrap;
 }
@@ -540,35 +660,38 @@ label.th-dropzone:focus-within {
 }
 
 .th-table tbody td {
-  padding: 5px 10px;
+  padding: 6px 12px;
   color: var(--text-primary);
   white-space: nowrap;
   vertical-align: middle;
 }
 
-/* Compact Empty State */
+/* Compact Empty State (~72px) */
 .th-empty-state {
-  min-height: 86px;
+  min-height: 72px;
   padding: 14px 12px;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 4px;
   color: var(--text-muted);
   text-align: center;
 }
 
-/* Drag & Drop CSV Forensics Zone */
+/* Clean Dropzone Button & Full-View Drag Overlay */
 .th-dropzone {
-  border: 1px dashed var(--border-strong);
-  background: var(--bg-canvas);
-  border-radius: var(--radius-md);
-  padding: 8px 14px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  border-radius: var(--radius-sm);
+  padding: 6px 12px;
   display: inline-flex;
   align-items: center;
-  gap: 10px;
+  gap: 7px;
   cursor: pointer;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
   transition: border-color var(--transition-fast), background-color var(--transition-fast);
 }
 
@@ -581,27 +704,42 @@ label.th-dropzone:focus-within {
 /* Toast Notification Stack */
 .th-toast-stack {
   position: fixed;
-  right: 14px;
-  bottom: 14px;
+  right: 16px;
+  bottom: 16px;
   z-index: 50;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-width: min(390px, calc(100vw - 28px));
+  max-width: min(380px, calc(100vw - 32px));
   pointer-events: none;
 }
 
 .th-toast {
   pointer-events: auto;
-  background: var(--bg-elevated);
+  background: var(--bg-panel);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
-  padding: 9px 11px;
+  padding: 10px 12px;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  box-shadow: var(--shadow-toast);
+}
+
+/* Quiet Policy Bar (Risk Kernel) */
+.th-policy-bar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-card);
+  font-size: 12px;
+  color: var(--text-secondary);
 }
 
 /* Reduced Motion Compliance */

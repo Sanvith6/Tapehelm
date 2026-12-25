@@ -512,6 +512,7 @@ async fn api_gex_demo_replay_falls_back_to_synthetic_while_live_returns_502() {
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(v["is_synthetic"], true);
     assert_eq!(v["underlying"], "NIFTY");
+    assert_eq!(v["lot_size"], 65);
     let rows = v["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 11);
     assert!(v["gamma_flip_price"].is_number(), "expected gamma_flip_price");

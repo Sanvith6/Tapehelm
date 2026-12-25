@@ -23,6 +23,7 @@ import {
   formatPriceE4Inr,
   gexSignAndWidthPct,
   groupIndianInteger,
+  resolveChartReadout,
   syncSamplesWithTick,
 } from '../src/utils/formatCore.js';
 
@@ -177,6 +178,28 @@ test('appendSparkSample & syncSamplesWithTick handle wrap-around resets without 
   assert.equal(capped.length, 120);
   assert.equal(capped[0].ts_ns, 31);
   assert.equal(capped[119].ts_ns, 150);
+});
+
+test('resolveChartReadout always falls back to latest sample when not hovering or out-of-range', () => {
+  const chart = computeIntradayChart([
+    { ts_ns: 1, price: 1197100, qty: 10 },
+    { ts_ns: 2, price: 1500000, qty: 10 },
+    { ts_ns: 3, price: 1950800, qty: 10 },
+  ]);
+  const idle = resolveChartReadout(chart, null);
+  assert.equal(idle.isHovering, false);
+  assert.equal(idle.point.price, 1950800);
+  assert.equal(idle.point.vwap, chart.latestVwap);
+
+  // Stale out-of-range hover index after wrap/reset safely snaps back to latest sample.
+  const stale = resolveChartReadout(chart, 99);
+  assert.equal(stale.isHovering, false);
+  assert.equal(stale.point.price, 1950800);
+
+  // Valid hover index returns that exact hovered point.
+  const hovered = resolveChartReadout(chart, 0);
+  assert.equal(hovered.isHovering, true);
+  assert.equal(hovered.point.price, 1197100);
 });
 
 test('detectBrokerCsvLabel identifies Zerodha, Dhan, Fyers, and Upstox formats', () => {

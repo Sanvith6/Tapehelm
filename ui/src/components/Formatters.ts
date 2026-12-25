@@ -17,6 +17,7 @@ export {
   formatPriceE4Inr,
   gexSignAndWidthPct,
   groupIndianInteger,
+  resolveChartReadout,
   syncSamplesWithTick,
   type AuditChartGeometry,
   type AuditChartPoint,

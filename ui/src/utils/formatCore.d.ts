@@ -133,6 +133,10 @@ export function appendSparkSample(
   incoming: SparkSample,
   maxSamples?: number,
 ): SparkSample[];
+export function resolveChartReadout(
+  chart: IntradayChartGeometry | null,
+  hoverIdx: number | null,
+): { point: IntradayPoint; isHovering: boolean } | null;
 export function syncSamplesWithTick(
   samples: SparkSample[],
   activeTick: { ts_ns: number; last_price: number; last_qty: number } | null | undefined,

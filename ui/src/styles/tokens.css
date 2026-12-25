@@ -1,28 +1,32 @@
-/* Tapehelm Institutional Obsidian Design System — Zero External Assets (CSP 'self' Safe) */
+/* Tapehelm Dual-Theme Design System — Obsidian Dark & Alabaster Daylight (CSP 'self' Safe) */
 
-:root {
+:root,
+:root[data-theme='dark'] {
   color-scheme: dark;
 
   /* 4-Tier Stepped Dark Obsidian Surfaces */
   --bg-canvas: #09090b;
-  --bg-panel: #111114;
-  --bg-elevated: #18181b;
-  --bg-subtle: #1f1f23;
-  --bg-hover: rgba(255, 255, 255, 0.038);
+  --bg-panel: #101013;
+  --bg-elevated: #17171b;
+  --bg-subtle: #1e1e24;
+  --bg-topbar: rgba(16, 16, 19, 0.86);
+  --bg-hover: rgba(255, 255, 255, 0.036);
   --bg-active: rgba(255, 255, 255, 0.065);
 
-  /* Structural Hairlines */
-  --border-subtle: rgba(255, 255, 255, 0.05);
-  --border-hairline: rgba(255, 255, 255, 0.085);
-  --border-strong: rgba(255, 255, 255, 0.16);
-  --border-focus: rgba(228, 228, 231, 0.45);
+  /* Structural Hairlines & Shadows */
+  --border-subtle: rgba(255, 255, 255, 0.045);
+  --border-hairline: rgba(255, 255, 255, 0.075);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --border-focus: rgba(228, 228, 231, 0.42);
+  --shadow-card: none;
+  --shadow-toast: 0 12px 32px rgba(0, 0, 0, 0.55);
 
-  /* Typography Color Hierarchy (WCAG AA >= 4.5:1 Verified on All Stepped Surfaces) */
+  /* Typography Hierarchy */
   --text-primary: #f4f4f5;
   --text-secondary: #a1a1aa;
-  --text-muted: #8e8e98;
+  --text-muted: #71717a;
 
-  /* Bid / Buy / Positive P&L / Armed */
+  /* Bid / Buy / Positive / Armed */
   --bid-fg: #34d399;
   --bid-fill: rgba(16, 185, 129, 0.14);
   --bid-fill-strong: rgba(16, 185, 129, 0.22);
@@ -30,7 +34,7 @@
   --bid-btn: #059669;
   --bid-btn-hover: #10b981;
 
-  /* Ask / Sell / Negative P&L / Blocked / Kill Switch */
+  /* Ask / Sell / Negative / Blocked */
   --ask-fg: #f87171;
   --ask-fill: rgba(239, 68, 68, 0.14);
   --ask-fill-strong: rgba(239, 68, 68, 0.22);
@@ -38,27 +42,109 @@
   --ask-btn: #dc2626;
   --ask-btn-hover: #ef4444;
 
-  /* Warning / Latched / Resting / Trigger Pending */
+  /* Warning / Latched / Pending */
   --warn-fg: #fbbf24;
   --warn-fill: rgba(251, 191, 36, 0.12);
-  --warn-border: rgba(251, 191, 36, 0.3);
+  --warn-border: rgba(251, 191, 36, 0.28);
 
-  /* Analytical Accent / VWAP / Replay Stream */
+  /* Analytical Accent / VWAP / Flip */
   --vwap-fg: #38bdf8;
   --vwap-fill: rgba(56, 189, 248, 0.12);
-  --vwap-border: rgba(56, 189, 248, 0.28);
-  --accent-fg: #e4e4e7;
+  --vwap-border: rgba(56, 189, 248, 0.26);
 
-  /* Font Stacks — Sans for UI Chrome, Tabular Mono strictly for Numerals & Codes */
+  /* Theme-Aware SVG Chart Tokens */
+  --chart-bg: #09090b;
+  --chart-line: #f4f4f5;
+  --chart-area: rgba(244, 244, 245, 0.055);
+  --chart-grid: rgba(255, 255, 255, 0.06);
+  --chart-axis: #71717a;
+  --chart-zero: rgba(255, 255, 255, 0.22);
+  --chart-crosshair: rgba(255, 255, 255, 0.28);
+  --chart-pill-bg: #f4f4f5;
+  --chart-pill-fg: #09090b;
+  --chart-savings-fill: rgba(16, 185, 129, 0.11);
+  --atm-row-bg: rgba(56, 189, 248, 0.06);
+  --call-oi-bar: rgba(16, 185, 129, 0.16);
+  --put-oi-bar: rgba(239, 68, 68, 0.16);
+  --scrollbar-thumb: #27272a;
+  --scrollbar-thumb-hover: #3f3f46;
+
+  /* Font Stacks — Sans for UI Chrome, Tabular Mono strictly for Numerals & IDs */
   --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
   --font-mono: 'JetBrains Mono', 'Cascadia Mono', 'SFMono-Regular', ui-monospace, Menlo, Consolas,
     monospace;
 
-  /* Geometry, Density & Motion */
-  --topbar-height: 52px;
-  --row-height: 27px;
-  --radius-xs: 3px;
-  --radius-sm: 5px;
-  --radius-md: 7px;
-  --transition-fast: 120ms cubic-bezier(0.16, 1, 0.3, 1);
+  /* Geometry & Motion */
+  --topbar-height: 56px;
+  --row-height: 28px;
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --transition-fast: 130ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+
+  /* Alabaster Daylight Surfaces (Stripe / Linear / Koyfin Craft) */
+  --bg-canvas: #f6f7f9;
+  --bg-panel: #ffffff;
+  --bg-elevated: #f1f3f6;
+  --bg-subtle: #e9ecf1;
+  --bg-topbar: rgba(255, 255, 255, 0.88);
+  --bg-hover: rgba(15, 23, 42, 0.036);
+  --bg-active: rgba(15, 23, 42, 0.065);
+
+  /* Crisp Light Hairlines & Whisper Card Elevation */
+  --border-subtle: rgba(15, 23, 42, 0.055);
+  --border-hairline: rgba(15, 23, 42, 0.085);
+  --border-strong: rgba(15, 23, 42, 0.16);
+  --border-focus: rgba(15, 23, 42, 0.38);
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-toast: 0 10px 28px rgba(15, 23, 42, 0.12);
+
+  /* Slate Ink Hierarchy */
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+
+  /* Deepened WCAG-AA Semantic Colors for White Surfaces */
+  --bid-fg: #059669;
+  --bid-fill: rgba(5, 150, 105, 0.12);
+  --bid-fill-strong: rgba(5, 150, 105, 0.18);
+  --bid-border: rgba(5, 150, 105, 0.28);
+  --bid-btn: #059669;
+  --bid-btn-hover: #047857;
+
+  --ask-fg: #dc2626;
+  --ask-fill: rgba(220, 38, 38, 0.11);
+  --ask-fill-strong: rgba(220, 38, 38, 0.17);
+  --ask-border: rgba(220, 38, 38, 0.26);
+  --ask-btn: #dc2626;
+  --ask-btn-hover: #b91c1c;
+
+  --warn-fg: #b45309;
+  --warn-fill: rgba(180, 83, 9, 0.1);
+  --warn-border: rgba(180, 83, 9, 0.26);
+
+  --vwap-fg: #0284c7;
+  --vwap-fill: rgba(2, 132, 199, 0.1);
+  --vwap-border: rgba(2, 132, 199, 0.26);
+
+  /* Theme-Aware Light Chart Tokens */
+  --chart-bg: #fafbfc;
+  --chart-line: #0f172a;
+  --chart-area: rgba(15, 23, 42, 0.055);
+  --chart-grid: rgba(15, 23, 42, 0.07);
+  --chart-axis: #64748b;
+  --chart-zero: rgba(15, 23, 42, 0.22);
+  --chart-crosshair: rgba(15, 23, 42, 0.28);
+  --chart-pill-bg: #0f172a;
+  --chart-pill-fg: #ffffff;
+  --chart-savings-fill: rgba(5, 150, 105, 0.12);
+  --atm-row-bg: rgba(2, 132, 199, 0.06);
+  --call-oi-bar: rgba(5, 150, 105, 0.13);
+  --put-oi-bar: rgba(220, 38, 38, 0.12);
+  --scrollbar-thumb: #cbd5e1;
+  --scrollbar-thumb-hover: #94a3b8;
 }
