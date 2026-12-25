@@ -1,0 +1,21 @@
+[package]
+name = "th-chaos"
+description = "Deterministic synthetic L2 stress scenarios, fault injector, and single-writer sequencer for Tapehelm."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+th-core.workspace = true
+th-wal.workspace = true
+th-book.workspace = true
+th-risk.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

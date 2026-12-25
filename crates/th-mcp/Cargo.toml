@@ -1,0 +1,20 @@
+[package]
+name = "th-mcp"
+description = "Safe stdio JSON-RPC 2.0 MCP server for Tapehelm locked to ReadOnly or PaperOnly modes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+th-core.workspace = true
+th-book.workspace = true
+th-risk.workspace = true
+th-kite.workspace = true
+th-audit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

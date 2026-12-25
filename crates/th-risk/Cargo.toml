@@ -1,0 +1,13 @@
+[package]
+name = "th-risk"
+description = "Fail-closed synchronous pre-trade risk kernel for Tapehelm."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+th-core.workspace = true

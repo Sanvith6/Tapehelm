@@ -1,0 +1,17 @@
+[package]
+name = "th-audit"
+description = "Read-only FIFO trade forensics, tilt/revenge detector, and counterfactual equity simulators."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+th-core.workspace = true
+th-book.workspace = true
+th-kite.workspace = true
+serde.workspace = true
+thiserror.workspace = true

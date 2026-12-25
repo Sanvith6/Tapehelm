@@ -1,0 +1,14 @@
+[package]
+name = "th-book"
+description = "5-level L2 matching engine, post-April 2026 Zerodha/NSE statutory fee calculator, and paper portfolio ledger."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+th-core.workspace = true
+thiserror.workspace = true

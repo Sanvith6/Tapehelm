@@ -1,0 +1,25 @@
+[package]
+name = "th-cli"
+description = "Single-binary Tapehelm CLI (`tapehelm`) uniting doctor, audit, chaos replay, and MCP server."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "tapehelm"
+path = "src/main.rs"
+
+[dependencies]
+th-core.workspace = true
+th-wal.workspace = true
+th-book.workspace = true
+th-risk.workspace = true
+th-chaos.workspace = true
+th-kite.workspace = true
+th-audit.workspace = true
+th-mcp.workspace = true
+serde_json.workspace = true

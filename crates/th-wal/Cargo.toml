@@ -1,0 +1,19 @@
+[package]
+name = "th-wal"
+description = "Append-only binary Write-Ahead Log with CRC32 framing, torn-frame recovery, and deterministic SHA-256 replay hashing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+th-core.workspace = true
+thiserror.workspace = true
+crc32fast.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -221,3 +221,14 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# Tapehelm WAL / Parquet / local runtime artifacts
+*.wal
+*.wal.tmp
+*.parquet
+*.thlog
+/data/

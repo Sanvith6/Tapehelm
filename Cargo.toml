@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/th-core",
+    "crates/th-wal",
+    "crates/th-mock-kite",
+    "crates/th-book",
+    "crates/th-risk",
+    "crates/th-chaos",
+    "crates/th-kite",
+    "crates/th-audit",
+    "crates/th-mcp",
+    "crates/th-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "Apache-2.0"
+repository = "https://github.com/tapehelm/tapehelm"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[workspace.dependencies]
+th-core = { path = "crates/th-core" }
+th-wal = { path = "crates/th-wal" }
+th-book = { path = "crates/th-book" }
+th-risk = { path = "crates/th-risk" }
+th-chaos = { path = "crates/th-chaos" }
+th-kite = { path = "crates/th-kite" }
+th-audit = { path = "crates/th-audit" }
+th-mcp = { path = "crates/th-mcp" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+crc32fast = "1"
+sha2 = "0.10"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
