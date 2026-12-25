@@ -39,6 +39,25 @@ export interface PaperPosition {
   avg_entry_price_e4: number;
 }
 
+export interface OpenPaperOrder {
+  order_id: string;
+  client_order_id: string;
+  symbol: string;
+  exchange: string;
+  instrument_token: number;
+  side: string;
+  order_type: string;
+  product: string;
+  qty: number;
+  remaining_qty: number;
+  limit_price_e4: number | null;
+  trigger_price_e4: number | null;
+  trailing_offset_e4: number | null;
+  trail_anchor_e4: number | null;
+  note?: string | null;
+  created_ts_ns: number;
+}
+
 export interface PaperFill {
   client_order_id: string;
   symbol: string;
@@ -54,6 +73,7 @@ export interface PaperFill {
   sebi_paise: number;
   stamp_duty_paise: number;
   gst_paise: number;
+  note?: string | null;
 }
 
 export interface PaperResponse {
@@ -65,6 +85,7 @@ export interface PaperResponse {
   fees_paid_paise: number;
   equity_paise: number;
   positions: PaperPosition[];
+  open_orders: OpenPaperOrder[];
   recent_fills: PaperFill[];
 }
 
@@ -123,6 +144,7 @@ export interface GexResponse {
 export interface AuditReport {
   total_fills: number;
   round_trip_count: number;
+  max_daily_loss_paise?: number;
   gross_pnl_paise: number;
   total_fees_paise: number;
   fee_drag_bps: number;

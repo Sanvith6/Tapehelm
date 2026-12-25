@@ -1,8 +1,19 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { apiFetch, captureTokenFromHash, formatE4, formatInr, formatPaise } from './api';
+import {
+  apiFetch,
+  captureTokenFromHash,
+  computeAuditCurves,
+  computeSparklineSeries,
+  formatE4,
+  formatInr,
+  formatPaise,
+  type SparkSample,
+} from './api';
 import type { AuditReport, GexResponse, HealthResponse, PaperResponse, RiskFeedResponse } from './types';
 
 type Tab = 'l2' | 'gex' | 'risk' | 'audit';
+type UiOrderType = 'MARKET' | 'LIMIT' | 'SL' | 'SL-M' | 'TRAILING_SL';
+const MAX_SPARKLINE_SAMPLES = 120;
 
 export default function App() {
   const [token, setToken] = useState<string | null>(null);
@@ -14,13 +25,17 @@ export default function App() {
   const [audit, setAudit] = useState<AuditReport | null>(null);
   const [statusMsg, setStatusMsg] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string>('');
+  const [priceHistory, setPriceHistory] = useState<Record<string, SparkSample[]>>({});
 
   // Quick Paper Order form state
   const [symbol, setSymbol] = useState('NIFTY26DECCE');
   const [side, setSide] = useState<'BUY' | 'SELL'>('BUY');
-  const [orderType, setOrderType] = useState<'MARKET' | 'LIMIT'>('MARKET');
+  const [orderType, setOrderType] = useState<UiOrderType>('MARKET');
   const [qty, setQty] = useState('10');
   const [limitPrice, setLimitPrice] = useState('');
+  const [triggerPrice, setTriggerPrice] = useState('');
+  const [trailingOffset, setTrailingOffset] = useState('');
+  const [orderNote, setOrderNote] = useState('');
 
   useEffect(() => {
     setToken(captureTokenFromHash());
@@ -36,6 +51,28 @@ export default function App() {
       setHealth(h);
       setPaper(p);
       setRisk(r);
+      setPriceHistory((prev) => {
+        const next: Record<string, SparkSample[]> = { ...prev };
+        const tokToSym = new Map<number, string>();
+        for (const [sym, tok] of Object.entries(p.symbol_tokens || {})) {
+          tokToSym.set(tok, sym);
+        }
+        let changed = false;
+        for (const t of p.ticks || []) {
+          const sym = tokToSym.get(t.instrument_token) ?? String(t.instrument_token);
+          const list = next[sym] ? [...next[sym]] : [];
+          const last = list[list.length - 1];
+          if (!last || last.ts_ns !== t.ts_ns || last.price !== t.last_price) {
+            list.push({ ts_ns: t.ts_ns, price: t.last_price, qty: Math.max(1, t.last_qty) });
+            if (list.length > MAX_SPARKLINE_SAMPLES) {
+              list.splice(0, list.length - MAX_SPARKLINE_SAMPLES);
+            }
+            next[sym] = list;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
       setErrorMsg('');
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
@@ -90,18 +127,49 @@ export default function App() {
         product: 'NRML',
         quantity: Number.parseInt(qty, 10) || 1,
       };
-      if (orderType === 'LIMIT' && limitPrice.trim()) {
+      if ((orderType === 'LIMIT' || orderType === 'SL') && limitPrice.trim()) {
         body.limit_price = limitPrice.trim();
       }
-      const res = await apiFetch<{ status: string; rule?: string; reason?: string; filled_qty?: number }>(
-        '/api/paper/order',
-        { method: 'POST', body: JSON.stringify(body) },
-      );
-      setStatusMsg(
-        res.status === 'blocked'
-          ? `BLOCKED [${res.rule}]: ${res.reason}`
-          : `SIMULATED FILL: qty=${res.filled_qty ?? 0}`,
-      );
+      if ((orderType === 'SL' || orderType === 'SL-M' || orderType === 'TRAILING_SL') && triggerPrice.trim()) {
+        body.trigger_price = triggerPrice.trim();
+      }
+      if (orderType === 'TRAILING_SL' && trailingOffset.trim()) {
+        body.trailing_offset = trailingOffset.trim();
+      }
+      if (orderNote.trim()) {
+        body.note = orderNote.trim();
+      }
+      const res = await apiFetch<{
+        status: string;
+        order_id?: string;
+        rule?: string;
+        reason?: string;
+        filled_qty?: number;
+        remaining_qty?: number;
+      }>('/api/paper/order', { method: 'POST', body: JSON.stringify(body) });
+      if (res.status === 'blocked') {
+        setStatusMsg(`BLOCKED [${res.rule}]: ${res.reason}`);
+      } else if (res.status === 'open') {
+        setStatusMsg(`OPEN ORDER ${res.order_id ?? ''}: qty=${res.remaining_qty ?? 0} resting`);
+      } else if (res.status === 'partial') {
+        setStatusMsg(
+          `PARTIAL FILL ${res.order_id ?? ''}: filled=${res.filled_qty ?? 0}, resting=${res.remaining_qty ?? 0}`,
+        );
+      } else {
+        setStatusMsg(`SIMULATED FILL: qty=${res.filled_qty ?? 0}`);
+      }
+      await refreshAll();
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const cancelOpenOrder = async (orderId: string) => {
+    setStatusMsg('');
+    setErrorMsg('');
+    try {
+      await apiFetch(`/api/paper/order/${encodeURIComponent(orderId)}/cancel`, { method: 'POST' });
+      setStatusMsg(`CANCELLED ${orderId}`);
       await refreshAll();
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
@@ -229,6 +297,7 @@ export default function App() {
         {tab === 'l2' && (
           <L2View
             paper={paper}
+            priceHistory={priceHistory}
             symbol={symbol}
             setSymbol={setSymbol}
             side={side}
@@ -239,7 +308,14 @@ export default function App() {
             setQty={setQty}
             limitPrice={limitPrice}
             setLimitPrice={setLimitPrice}
+            triggerPrice={triggerPrice}
+            setTriggerPrice={setTriggerPrice}
+            trailingOffset={trailingOffset}
+            setTrailingOffset={setTrailingOffset}
+            orderNote={orderNote}
+            setOrderNote={setOrderNote}
             onSubmit={() => void submitPaperOrder()}
+            onCancelOrder={(id) => void cancelOpenOrder(id)}
           />
         )}
         {tab === 'gex' && <GexView gex={gex} onRefresh={() => void refreshGex()} />}
@@ -252,31 +328,124 @@ export default function App() {
 
 function L2View(props: {
   paper: PaperResponse | null;
+  priceHistory: Record<string, SparkSample[]>;
   symbol: string;
   setSymbol: (v: string) => void;
   side: 'BUY' | 'SELL';
   setSide: (v: 'BUY' | 'SELL') => void;
-  orderType: 'MARKET' | 'LIMIT';
-  setOrderType: (v: 'MARKET' | 'LIMIT') => void;
+  orderType: UiOrderType;
+  setOrderType: (v: UiOrderType) => void;
   qty: string;
   setQty: (v: string) => void;
   limitPrice: string;
   setLimitPrice: (v: string) => void;
+  triggerPrice: string;
+  setTriggerPrice: (v: string) => void;
+  trailingOffset: string;
+  setTrailingOffset: (v: string) => void;
+  orderNote: string;
+  setOrderNote: (v: string) => void;
   onSubmit: () => void;
+  onCancelOrder: (orderId: string) => void;
 }) {
   const { paper } = props;
-  const activeTick = paper?.ticks?.[0] ?? null;
+
+  const availableSymbols = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<number>();
+    for (const [sym, tok] of Object.entries(paper?.symbol_tokens ?? {})) {
+      if ((paper?.ticks ?? []).some((t) => t.instrument_token === tok)) {
+        out.push(sym);
+        seen.add(tok);
+      }
+    }
+    for (const t of paper?.ticks ?? []) {
+      if (!seen.has(t.instrument_token)) {
+        out.push(String(t.instrument_token));
+      }
+    }
+    return out;
+  }, [paper]);
+
+  const activeSymbol = availableSymbols.includes(props.symbol)
+    ? props.symbol
+    : availableSymbols[0] ?? props.symbol;
+
+  const activeTick = useMemo(() => {
+    const ticks = paper?.ticks ?? [];
+    if (ticks.length === 0) return null;
+    const mappedTok = paper?.symbol_tokens?.[activeSymbol];
+    if (mappedTok !== undefined) {
+      return ticks.find((t) => t.instrument_token === mappedTok) ?? ticks[0];
+    }
+    return ticks.find((t) => String(t.instrument_token) === activeSymbol) ?? ticks[0];
+  }, [paper, activeSymbol]);
+
+  const spark = useMemo(() => {
+    const samples = props.priceHistory[activeSymbol] ?? [];
+    return computeSparklineSeries(samples);
+  }, [props.priceHistory, activeSymbol]);
+
+  const showLimit = props.orderType === 'LIMIT' || props.orderType === 'SL';
+  const showTrigger =
+    props.orderType === 'SL' || props.orderType === 'SL-M' || props.orderType === 'TRAILING_SL';
+  const showTrailing = props.orderType === 'TRAILING_SL';
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-      {/* 5-Level Depth Ladder */}
-      <section className="bg-[#111114] border border-[#27272A] p-4">
-        <div className="flex items-center justify-between mb-3">
-          <h2 className="font-mono text-xs uppercase text-[#A1A1AA]">5-Level L2 Depth</h2>
-          <span className="font-mono text-xs tabular-nums">
+      {/* 5-Level Depth Ladder + Multi-Symbol Switcher + Inline Sparkline */}
+      <section className="bg-[#111114] border border-[#27272A] p-4 flex flex-col gap-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <h2 className="font-mono text-xs uppercase text-[#A1A1AA] shrink-0">L2 Depth</h2>
+            {availableSymbols.length > 0 && (
+              <select
+                aria-label="Active symbol"
+                value={activeSymbol}
+                onChange={(e) => props.setSymbol(e.target.value)}
+                className="bg-[#09090B] border border-[#27272A] px-2 py-0.5 font-mono text-xs text-[#FAFAFA] max-w-[160px]"
+              >
+                {availableSymbols.map((s) => (
+                  <option key={s} value={s}>
+                    {s}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+          <span className="font-mono text-xs tabular-nums shrink-0">
             LTP {activeTick ? formatE4(activeTick.last_price) : '-'}
           </span>
         </div>
+
+        {/* Inline Monochrome SVG Intraday LTP + VWAP Sparkline */}
+        <div className="bg-[#09090B] border border-[#27272A] p-2">
+          <div className="flex justify-between font-mono text-[10px] text-[#A1A1AA] mb-1 tabular-nums">
+            <span>
+              <span className="text-[#FAFAFA]">— LTP</span>
+              {'  '}
+              <span className="text-[#10B981]">-- VWAP {spark ? formatE4(spark.latestVwap) : '-'}</span>
+            </span>
+            <span>
+              {spark ? `${formatE4(spark.minPrice)}–${formatE4(spark.maxPrice)}` : 'waiting for ticks'}
+            </span>
+          </div>
+          <svg viewBox="0 0 100 32" className="w-full h-14" preserveAspectRatio="none">
+            {spark && (
+              <>
+                <polyline
+                  fill="none"
+                  stroke="#10B981"
+                  strokeWidth="0.8"
+                  strokeDasharray="2 1.5"
+                  points={spark.vwapPts}
+                />
+                <polyline fill="none" stroke="#FAFAFA" strokeWidth="1.0" points={spark.ltpPts} />
+              </>
+            )}
+          </svg>
+        </div>
+
         <div className="grid grid-cols-2 gap-3 font-mono text-xs tabular-nums">
           <div>
             <div className="text-[#A1A1AA] border-b border-[#27272A] pb-1 mb-1 flex justify-between">
@@ -329,11 +498,14 @@ function L2View(props: {
           </select>
           <select
             value={props.orderType}
-            onChange={(e) => props.setOrderType(e.target.value as 'MARKET' | 'LIMIT')}
+            onChange={(e) => props.setOrderType(e.target.value as UiOrderType)}
             className="bg-[#09090B] border border-[#27272A] px-2.5 py-1.5 font-mono text-xs"
           >
             <option value="MARKET">MARKET</option>
             <option value="LIMIT">LIMIT</option>
+            <option value="SL">SL</option>
+            <option value="SL-M">SL-M</option>
+            <option value="TRAILING_SL">TRAILING_SL</option>
           </select>
         </div>
         <div className="grid grid-cols-2 gap-2">
@@ -346,18 +518,43 @@ function L2View(props: {
           <input
             value={props.limitPrice}
             onChange={(e) => props.setLimitPrice(e.target.value)}
-            disabled={props.orderType === 'MARKET'}
+            disabled={!showLimit}
             placeholder="Limit price"
             className="bg-[#09090B] border border-[#27272A] px-2.5 py-1.5 font-mono text-xs tabular-nums disabled:opacity-40"
           />
         </div>
+        {(showTrigger || showTrailing) && (
+          <div className="grid grid-cols-2 gap-2">
+            <input
+              value={props.triggerPrice}
+              onChange={(e) => props.setTriggerPrice(e.target.value)}
+              disabled={!showTrigger}
+              placeholder={showTrailing ? 'Trigger (optional)' : 'Trigger price'}
+              className="bg-[#09090B] border border-[#27272A] px-2.5 py-1.5 font-mono text-xs tabular-nums disabled:opacity-40"
+            />
+            <input
+              value={props.trailingOffset}
+              onChange={(e) => props.setTrailingOffset(e.target.value)}
+              disabled={!showTrailing}
+              placeholder="Trail offset"
+              className="bg-[#09090B] border border-[#27272A] px-2.5 py-1.5 font-mono text-xs tabular-nums disabled:opacity-40"
+            />
+          </div>
+        )}
+        <input
+          value={props.orderNote}
+          onChange={(e) => props.setOrderNote(e.target.value)}
+          placeholder="Order thesis note (optional)"
+          maxLength={160}
+          className="bg-[#09090B] border border-[#27272A] px-2.5 py-1.5 font-mono text-xs"
+        />
         <button
           onClick={props.onSubmit}
           className={`font-mono text-xs font-bold py-2 ${
             props.side === 'BUY' ? 'bg-[#10B981] text-[#09090B]' : 'bg-[#EF4444] text-[#09090B]'
           }`}
         >
-          SIMULATE {props.side} (DRY-RUN)
+          SIMULATE {props.side} ({props.orderType})
         </button>
       </section>
 
@@ -390,10 +587,67 @@ function L2View(props: {
         </div>
       </section>
 
+      {/* Open / Pending Resting Orders */}
+      <section className="bg-[#111114] border border-[#27272A] p-4 lg:col-span-3">
+        <h2 className="font-mono text-xs uppercase text-[#A1A1AA] mb-2">
+          Open / Pending Orders ({paper?.open_orders?.length ?? 0})
+        </h2>
+        <div className="overflow-x-auto font-mono text-xs tabular-nums">
+          <table className="w-full text-left">
+            <thead className="text-[#A1A1AA] border-b border-[#27272A]">
+              <tr>
+                <th className="py-1 pr-3">Order ID</th>
+                <th className="py-1 pr-3">Symbol</th>
+                <th className="py-1 pr-3">Side</th>
+                <th className="py-1 pr-3">Type</th>
+                <th className="py-1 pr-3">Rem/Qty</th>
+                <th className="py-1 pr-3">Limit</th>
+                <th className="py-1 pr-3">Trigger</th>
+                <th className="py-1 pr-3">Note</th>
+                <th className="py-1">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(paper?.open_orders ?? []).map((o) => (
+                <tr key={o.order_id} className="border-b border-[#27272A]/60">
+                  <td className="py-1 pr-3">{o.order_id}</td>
+                  <td className="py-1 pr-3">{o.symbol}</td>
+                  <td className={`py-1 pr-3 ${o.side === 'BUY' ? 'text-[#10B981]' : 'text-[#EF4444]'}`}>
+                    {o.side}
+                  </td>
+                  <td className="py-1 pr-3">{o.order_type}</td>
+                  <td className="py-1 pr-3">
+                    {o.remaining_qty}/{o.qty}
+                  </td>
+                  <td className="py-1 pr-3">{o.limit_price_e4 !== null ? formatE4(o.limit_price_e4) : '-'}</td>
+                  <td className="py-1 pr-3">{o.trigger_price_e4 !== null ? formatE4(o.trigger_price_e4) : '-'}</td>
+                  <td className="py-1 pr-3 text-[#A1A1AA]">{o.note ?? '-'}</td>
+                  <td className="py-1">
+                    <button
+                      onClick={() => props.onCancelOrder(o.order_id)}
+                      className="border border-[#EF4444] text-[#EF4444] px-2 py-0.5 text-[11px] hover:bg-[#EF4444] hover:text-[#09090B]"
+                    >
+                      Cancel
+                    </button>
+                  </td>
+                </tr>
+              ))}
+              {(paper?.open_orders?.length ?? 0) === 0 && (
+                <tr>
+                  <td colSpan={9} className="py-2 text-[#A1A1AA]">
+                    No pending resting orders.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
       {/* Positions & Fills */}
       <section className="bg-[#111114] border border-[#27272A] p-4 lg:col-span-3">
         <h2 className="font-mono text-xs uppercase text-[#A1A1AA] mb-2">
-          Open Positions & Recent Fills (Post-April 2026 Fee Breakdown)
+          Recent Fills (Post-April 2026 Fee Breakdown)
         </h2>
         <div className="overflow-x-auto font-mono text-xs tabular-nums">
           <table className="w-full text-left">
@@ -407,7 +661,8 @@ function L2View(props: {
                 <th className="py-1 pr-3">Brokerage</th>
                 <th className="py-1 pr-3">STT</th>
                 <th className="py-1 pr-3">Txn+SEBI+Stamp+GST</th>
-                <th className="py-1">Total Fee</th>
+                <th className="py-1 pr-3">Total Fee</th>
+                <th className="py-1">Note</th>
               </tr>
             </thead>
             <tbody>
@@ -425,12 +680,13 @@ function L2View(props: {
                   <td className="py-1 pr-3">
                     {formatPaise(f.exchange_txn_paise + f.sebi_paise + f.stamp_duty_paise + f.gst_paise)}
                   </td>
-                  <td className="py-1">{formatPaise(f.fees_paise)}</td>
+                  <td className="py-1 pr-3">{formatPaise(f.fees_paise)}</td>
+                  <td className="py-1 text-[#A1A1AA]">{f.note ?? '-'}</td>
                 </tr>
               ))}
               {(paper?.recent_fills?.length ?? 0) === 0 && (
                 <tr>
-                  <td colSpan={9} className="py-2 text-[#A1A1AA]">
+                  <td colSpan={10} className="py-2 text-[#A1A1AA]">
                     No paper fills yet.
                   </td>
                 </tr>
@@ -619,38 +875,10 @@ function RiskView({ risk }: { risk: RiskFeedResponse | null }) {
 }
 
 function AuditView({ audit, onUploadCsv }: { audit: AuditReport | null; onUploadCsv: (f: File) => void }) {
+  const maxDailyLossPaise = audit?.max_daily_loss_paise ?? 300000;
   const curves = useMemo(() => {
-    const rts = audit?.round_trips ?? [];
-    if (rts.length === 0) return null;
-    const actual: number[] = [0];
-    const capped: number[] = [0];
-    let a = 0;
-    let c = 0;
-    const dayPnl = new Map<string, number>();
-    for (const rt of rts) {
-      a += rt.net_pnl_paise;
-      actual.push(a);
-      const cur = dayPnl.get(rt.entry_date) ?? 0;
-      if (cur > -300000) {
-        c += rt.net_pnl_paise;
-        dayPnl.set(rt.entry_date, cur + rt.net_pnl_paise);
-      }
-      capped.push(c);
-    }
-    const all = [...actual, ...capped];
-    const minV = Math.min(...all);
-    const maxV = Math.max(...all);
-    const span = Math.max(1, maxV - minV);
-    const toPts = (arr: number[]) =>
-      arr
-        .map((v, i) => {
-          const x = (i / Math.max(1, arr.length - 1)) * 100;
-          const y = 38 - ((v - minV) / span) * 34;
-          return `${x.toFixed(1)},${y.toFixed(1)}`;
-        })
-        .join(' ');
-    return { actualPts: toPts(actual), cappedPts: toPts(capped) };
-  }, [audit]);
+    return computeAuditCurves(audit?.round_trips ?? [], maxDailyLossPaise);
+  }, [audit, maxDailyLossPaise]);
 
   return (
     <div className="space-y-4">
@@ -704,7 +932,9 @@ function AuditView({ audit, onUploadCsv }: { audit: AuditReport | null; onUpload
             <span className="text-[#A1A1AA] uppercase">Equity Curve Comparison</span>
             <span className="flex gap-4">
               <span className="text-[#EF4444]">— Actual</span>
-              <span className="text-[#10B981]">— DailyLossCap</span>
+              <span className="text-[#10B981]">
+                — DailyLossCap ({formatPaise(maxDailyLossPaise)})
+              </span>
             </span>
           </div>
           <svg viewBox="0 0 100 40" className="w-full h-40">

@@ -13,8 +13,8 @@ pub use security::{
     is_authorized, is_localhost_host, is_localhost_origin, ServerError,
 };
 pub use state::{
-    AppState, EngineState, PaperFillRecord, PaperOrderParams, RiskFeedEvent,
-    KILL_SWITCH_LATCHED_MARKER,
+    AppState, EngineState, ExtendedOrderMeta, OpenPaperOrder, PaperFillRecord, PaperOrderParams,
+    RiskFeedEvent, KILL_SWITCH_LATCHED_MARKER,
 };
 
 use std::net::{Ipv4Addr, SocketAddr};

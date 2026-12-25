@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use th_audit::AuditReport;
+use th_audit::{AuditConfig, AuditReport};
 use th_book::{L2Matcher, PaperLedger, Segment};
 use th_core::{
     Clock, Event, ExecutionMode, FillEvent, InstrumentToken, L2Tick, OrderIntent, OrderType, Price,
@@ -19,6 +19,7 @@ use tokio::sync::broadcast;
 const MAX_RISK_FEED: usize = 200;
 const MAX_RECENT_FILLS: usize = 100;
 const MAX_LATENCY_SAMPLES: usize = 2_000;
+const MAX_ORDER_NOTE_CHARS: usize = 160;
 
 /// Durable WAL `SessionMarker` note written when the manual kill switch is latched.
 pub const KILL_SWITCH_LATCHED_MARKER: &str = "KILL_SWITCH:LATCHED";
@@ -75,6 +76,60 @@ pub struct PaperFillRecord {
     pub stamp_duty_paise: i64,
     /// GST in paise.
     pub gst_paise: i64,
+    /// Optional operator thesis note attached to the order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Resting paper order (`LIMIT`, `SL`, `SL-M`, or `TRAILING_SL`) awaiting fill or trigger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenPaperOrder {
+    /// Simulator order identifier (e.g., `"PAPER-000001"`).
+    pub order_id: String,
+    /// Caller or generated client order identifier.
+    pub client_order_id: String,
+    /// Exchange trading symbol.
+    pub symbol: String,
+    /// Exchange ticker (e.g., `"NFO"`, `"NSE"`).
+    pub exchange: String,
+    /// Instrument token bound to this resting order.
+    pub instrument_token: u32,
+    /// `"BUY"` or `"SELL"`.
+    pub side: String,
+    /// `"LIMIT"`, `"SL"`, `"SL-M"`, or `"TRAILING_SL"`.
+    pub order_type: String,
+    /// `"CNC"`, `"MIS"`, `"NRML"`, or `"MTF"`.
+    pub product: String,
+    /// Original submitted quantity.
+    pub qty: i64,
+    /// Remaining unfilled quantity.
+    pub remaining_qty: i64,
+    /// Limit price scaled by `10_000` (for `LIMIT` / `SL`).
+    pub limit_price_e4: Option<i64>,
+    /// Trigger price scaled by `10_000` (for `SL` / `SL-M` / `TRAILING_SL`).
+    pub trigger_price_e4: Option<i64>,
+    /// Fixed trailing offset scaled by `10_000` (for `TRAILING_SL`).
+    pub trailing_offset_e4: Option<i64>,
+    /// Extreme favorable `last_price` observed since creation (for `TRAILING_SL`).
+    pub trail_anchor_e4: Option<i64>,
+    /// Optional operator note (trimmed, capped at 160 chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Order creation timestamp in nanoseconds.
+    pub created_ts_ns: u64,
+}
+
+/// Extended paper order metadata for `SL`, `SL-M`, `TRAILING_SL`, and operator notes.
+#[derive(Debug, Clone, Default)]
+pub struct ExtendedOrderMeta {
+    /// Explicit order type label (`"MARKET"`, `"LIMIT"`, `"SL"`, `"SL-M"`, `"TRAILING_SL"`).
+    pub order_type_label: Option<String>,
+    /// Optional trigger price (required for `SL` / `SL-M`).
+    pub trigger_price: Option<Price>,
+    /// Optional positive trailing offset (required for `TRAILING_SL`).
+    pub trailing_offset: Option<Price>,
+    /// Optional short operator note.
+    pub note: Option<String>,
 }
 
 /// Shared mutable engine state protected by a standard mutex for fast synchronous access.
@@ -98,12 +153,16 @@ pub struct EngineState {
     pub warehouse: Warehouse,
     /// Default options underlying symbol.
     pub underlying: String,
+    /// Active audit configuration (carries dynamic `max_daily_loss_paise`).
+    pub audit_config: AuditConfig,
     /// Latest mark prices keyed by token.
     pub marks: BTreeMap<InstrumentToken, Price>,
     /// Mapping between token and symbol name.
     pub token_symbols: BTreeMap<InstrumentToken, String>,
     /// Reverse mapping between symbol and token.
     pub symbol_tokens: BTreeMap<String, InstrumentToken>,
+    /// Active resting paper orders (`LIMIT`, `SL`, `SL-M`, `TRAILING_SL`).
+    pub open_orders: Vec<OpenPaperOrder>,
     /// Recent paper fills (newest first).
     pub recent_fills: VecDeque<PaperFillRecord>,
     /// Bounded recent risk verdicts (newest first).
@@ -179,9 +238,11 @@ impl EngineState {
             wal,
             warehouse,
             underlying,
+            audit_config: AuditConfig::default(),
             marks: BTreeMap::new(),
             token_symbols: BTreeMap::new(),
             symbol_tokens: BTreeMap::new(),
+            open_orders: Vec::new(),
             recent_fills: VecDeque::new(),
             risk_feed: VecDeque::new(),
             latencies_ns: VecDeque::new(),
@@ -209,7 +270,8 @@ impl EngineState {
         Ok(seq)
     }
 
-    /// Ingests a live or replayed `L2Tick`, updates book + marks, and appends to WAL.
+    /// Ingests a live or replayed `L2Tick`, updates book + marks, appends to WAL,
+    /// and updates/triggers any resting paper orders on this instrument.
     pub fn ingest_tick(&mut self, symbol: Option<&str>, tick: L2Tick) {
         self.marks.insert(tick.instrument_token, tick.last_price);
         if let Some(sym) = symbol {
@@ -220,6 +282,28 @@ impl EngineState {
         }
         self.matcher.update_tick(tick);
         let _ = self.wal.append_at(tick.ts_ns, &Event::Tick(tick));
+        if !self.open_orders.is_empty() {
+            self.evaluate_open_orders_on_tick(tick);
+        }
+    }
+
+    /// Cancels a resting paper order by `order_id` and records `Event::OrderCancelled` in WAL.
+    pub fn cancel_open_order(&mut self, order_id: &str) -> Result<OpenPaperOrder, String> {
+        let idx = self
+            .open_orders
+            .iter()
+            .position(|o| o.order_id == order_id)
+            .ok_or_else(|| format!("open order '{order_id}' not found"))?;
+        let removed = self.open_orders.remove(idx);
+        let now_ns = self.clock.now_ns();
+        let _ = self.wal.append_at(
+            now_ns,
+            &Event::OrderCancelled {
+                client_order_id: removed.client_order_id.clone(),
+                reason: "USER_CANCELLED".to_owned(),
+            },
+        );
+        Ok(removed)
     }
 
     /// Returns `(p50_ns, p95_ns, p99_ns)` from recorded latency samples.
@@ -244,6 +328,16 @@ impl EngineState {
         &mut self,
         params: PaperOrderParams,
     ) -> Result<serde_json::Value, String> {
+        self.submit_extended_paper_order(params, ExtendedOrderMeta::default())
+    }
+
+    /// Extended paper order entry supporting `LIMIT`, `SL`, `SL-M`, `TRAILING_SL`,
+    /// resting order book parking, and operator notes.
+    pub fn submit_extended_paper_order(
+        &mut self,
+        params: PaperOrderParams,
+        meta: ExtendedOrderMeta,
+    ) -> Result<serde_json::Value, String> {
         let PaperOrderParams {
             symbol,
             exchange,
@@ -254,32 +348,81 @@ impl EngineState {
             limit_price,
             client_order_id,
         } = params;
-        let symbol = symbol.as_str();
-        let exchange = exchange.as_str();
+        let label = meta
+            .order_type_label
+            .as_deref()
+            .unwrap_or_else(|| order_type.as_str())
+            .trim()
+            .to_ascii_uppercase();
+        let clean_note = sanitize_note(meta.note.as_deref());
+
         let t0 = Instant::now();
         let now_ns = self.clock.now_ns();
 
         let token = self
             .symbol_tokens
-            .get(symbol)
+            .get(symbol.as_str())
             .copied()
             .or_else(|| self.matcher.iter_books().next().map(|(tok, _)| *tok))
             .ok_or_else(|| format!("no L2 liquidity cached for symbol '{symbol}'"))?;
         let mark_price = self.marks.get(&token).copied().unwrap_or(Price::ZERO);
 
+        // Validate extended order-type parameters before consuming risk slots.
+        let (effective_order_type, effective_trigger, trailing_offset, trail_anchor) =
+            match label.as_str() {
+                "MARKET" => (OrderType::Market, None, None, None),
+                "LIMIT" => {
+                    if limit_price.is_none() {
+                        return Err("LIMIT order requires limit_price".to_owned());
+                    }
+                    (OrderType::Limit, None, None, None)
+                }
+                "SL" => {
+                    if limit_price.is_none() || meta.trigger_price.is_none() {
+                        return Err("SL order requires both trigger_price and limit_price".to_owned());
+                    }
+                    (OrderType::Sl, meta.trigger_price, None, None)
+                }
+                "SL-M" => {
+                    if meta.trigger_price.is_none() {
+                        return Err("SL-M order requires trigger_price".to_owned());
+                    }
+                    (OrderType::Slm, meta.trigger_price, None, None)
+                }
+                "TRAILING_SL" => {
+                    let offset = meta
+                        .trailing_offset
+                        .filter(|p| p.raw() > 0)
+                        .ok_or_else(|| "TRAILING_SL requires positive trailing_offset".to_owned())?;
+                    let anchor = mark_price;
+                    let init_trigger = match meta.trigger_price {
+                        Some(t) => t,
+                        None => match side {
+                            Side::Buy => Price::from_raw(anchor.raw().saturating_add(offset.raw())),
+                            Side::Sell => {
+                                Price::from_raw(anchor.raw().saturating_sub(offset.raw()).max(1))
+                            }
+                        },
+                    };
+                    (OrderType::Slm, Some(init_trigger), Some(offset), Some(anchor))
+                }
+                other => return Err(format!("unsupported order_type '{other}'")),
+            };
+
         self.order_seq = self.order_seq.saturating_add(1);
+        let order_id = format!("PAPER-{:06}", self.order_seq);
         let cid = client_order_id.unwrap_or_else(|| format!("ui-{:06}", self.order_seq));
-        let exch = th_kite::parse_exchange(exchange).map_err(|e| e.to_string())?;
+        let exch = th_kite::parse_exchange(&exchange).map_err(|e| e.to_string())?;
         let intent = OrderIntent {
             client_order_id: cid.clone(),
             exchange: exch,
-            symbol: symbol.to_owned(),
+            symbol: symbol.clone(),
             side,
-            order_type,
+            order_type: effective_order_type,
             product,
             qty,
             limit_price,
-            trigger_price: None,
+            trigger_price: effective_trigger,
         };
 
         let mut sym_pos = BTreeMap::new();
@@ -313,7 +456,7 @@ impl EngineState {
             self.push_risk_event(RiskFeedEvent {
                 ts_ns: now_ns,
                 client_order_id: cid.clone(),
-                symbol: symbol.to_owned(),
+                symbol: symbol.clone(),
                 verdict: "BLOCKED".to_owned(),
                 rule: Some(rule.clone()),
                 reason: Some(reason.clone()),
@@ -331,81 +474,96 @@ impl EngineState {
         self.push_risk_event(RiskFeedEvent {
             ts_ns: now_ns,
             client_order_id: cid.clone(),
-            symbol: symbol.to_owned(),
+            symbol: symbol.clone(),
             verdict: "ALLOWED".to_owned(),
             rule: None,
             reason: None,
             latency_ns,
         });
 
-        let segment = match (exchange.to_ascii_uppercase().as_str(), product) {
-            ("NFO" | "BFO", _) if symbol.ends_with("CE") || symbol.ends_with("PE") => {
-                Segment::FnoOptions
-            }
-            ("NFO" | "BFO", _) => Segment::FnoFutures,
-            (_, Product::Cnc) => Segment::EquityDelivery,
-            _ => Segment::EquityIntraday,
-        };
-
-        let match_res = self
-            .matcher
-            .match_order(token, &intent, segment)
-            .map_err(|e| e.to_string())?;
+        let segment = infer_segment(&exchange, product, &symbol);
         let mut filled_qty = 0_i64;
-        if let Some(fill_price) = match_res.avg_fill_price {
-            filled_qty = match_res.filled_qty.raw();
-            let closed = self
-                .ledger
-                .apply_fill(token, side, match_res.filled_qty, fill_price, match_res.fees)
+        let mut remaining_qty = qty.raw();
+        let mut avg_fill_price_e4: Option<i64> = None;
+        let mut slippage_raw = 0_i64;
+        let mut fees_paise = 0_i64;
+
+        // `TRAILING_SL` parks armed at the initial trailing trigger instead of filling immediately.
+        let should_match_now = label != "TRAILING_SL";
+        if should_match_now {
+            let match_res = self
+                .matcher
+                .match_order(token, &intent, segment)
                 .map_err(|e| e.to_string())?;
-            if let Some(pnl) = closed {
-                self.risk.record_trade_outcome(pnl, now_ns);
-            }
-            self.token_symbols.insert(token, symbol.to_owned());
-            self.symbol_tokens.insert(symbol.to_owned(), token);
+            remaining_qty = match_res.remaining_qty.raw();
+            slippage_raw = match_res.slippage_raw;
+            fees_paise = match_res.fees.total_paise;
 
-            let _ = self.wal.append_at(
-                now_ns,
-                &Event::OrderFilled(FillEvent {
-                    order_id: format!("PAPER-{:06}", self.order_seq),
-                    client_order_id: cid.clone(),
+            if let Some(fill_price) = match_res.avg_fill_price {
+                filled_qty = match_res.filled_qty.raw();
+                avg_fill_price_e4 = Some(fill_price.raw());
+                self.apply_paper_fill(
+                    token,
+                    &order_id,
+                    &cid,
+                    &symbol,
+                    side,
+                    match_res.filled_qty,
                     fill_price,
-                    fill_qty: match_res.filled_qty,
-                    fee_paise: match_res.fees.total_paise,
-                    is_partial: match_res.is_partial(),
-                }),
-            );
-
-            self.recent_fills.push_front(PaperFillRecord {
-                client_order_id: cid.clone(),
-                symbol: symbol.to_owned(),
-                side: side.as_str().to_owned(),
-                filled_qty,
-                remaining_qty: match_res.remaining_qty.raw(),
-                avg_fill_price_e4: fill_price.raw(),
-                slippage_raw: match_res.slippage_raw,
-                fees_paise: match_res.fees.total_paise,
-                brokerage_paise: match_res.fees.brokerage_paise,
-                stt_paise: match_res.fees.stt_paise,
-                exchange_txn_paise: match_res.fees.exchange_txn_paise,
-                sebi_paise: match_res.fees.sebi_paise,
-                stamp_duty_paise: match_res.fees.stamp_duty_paise,
-                gst_paise: match_res.fees.gst_paise,
-            });
-            while self.recent_fills.len() > MAX_RECENT_FILLS {
-                let _ = self.recent_fills.pop_back();
+                    match_res.remaining_qty,
+                    match_res.slippage_raw,
+                    match_res.fees,
+                    match_res.is_partial(),
+                    now_ns,
+                    clean_note.clone(),
+                )?;
             }
         }
 
+        // Park resting remainder for non-market orders.
+        let is_resting_type = matches!(label.as_str(), "LIMIT" | "SL" | "SL-M" | "TRAILING_SL");
+        if is_resting_type && remaining_qty > 0 {
+            self.open_orders.push(OpenPaperOrder {
+                order_id: order_id.clone(),
+                client_order_id: cid.clone(),
+                symbol: symbol.clone(),
+                exchange,
+                instrument_token: token.0,
+                side: side.as_str().to_owned(),
+                order_type: label.clone(),
+                product: product.as_str().to_owned(),
+                qty: qty.raw(),
+                remaining_qty,
+                limit_price_e4: limit_price.map(Price::raw),
+                trigger_price_e4: effective_trigger.map(Price::raw),
+                trailing_offset_e4: trailing_offset.map(Price::raw),
+                trail_anchor_e4: trail_anchor.map(Price::raw),
+                note: clean_note.clone(),
+                created_ts_ns: now_ns,
+            });
+        }
+
+        let status = if filled_qty == 0 && is_resting_type {
+            "open"
+        } else if filled_qty > 0 && remaining_qty > 0 && is_resting_type {
+            "partial"
+        } else {
+            "simulated"
+        };
+
         Ok(serde_json::json!({
-            "status": "simulated",
+            "status": status,
             "dry_run": true,
+            "order_id": order_id,
             "client_order_id": cid,
+            "order_type": label,
             "filled_qty": filled_qty,
-            "remaining_qty": match_res.remaining_qty.raw(),
-            "avg_fill_price_e4": match_res.avg_fill_price.map(Price::raw),
-            "slippage_raw": match_res.slippage_raw,
-            "fees_paise": match_res.fees.total_paise,
+            "remaining_qty": remaining_qty,
+            "avg_fill_price_e4": avg_fill_price_e4,
+            "trigger_price_e4": effective_trigger.map(Price::raw),
+            "slippage_raw": slippage_raw,
+            "fees_paise": fees_paise,
+            "note": clean_note,
             "latency_ns": latency_ns
         }))
     }
@@ -472,6 +630,204 @@ impl EngineState {
         })
     }
 
+    fn evaluate_open_orders_on_tick(&mut self, tick: L2Tick) {
+        let mut keep: Vec<OpenPaperOrder> = Vec::with_capacity(self.open_orders.len());
+        let pending = std::mem::take(&mut self.open_orders);
+        for mut order in pending {
+            if order.instrument_token != tick.instrument_token.0 {
+                keep.push(order);
+                continue;
+            }
+            let side = if order.side == "BUY" {
+                Side::Buy
+            } else {
+                Side::Sell
+            };
+            let last_raw = tick.last_price.raw();
+
+            // Update trailing stop anchor & trigger monotonically in the favorable direction.
+            if order.order_type == "TRAILING_SL" {
+                if let (Some(offset_raw), Some(anchor_raw)) =
+                    (order.trailing_offset_e4, order.trail_anchor_e4)
+                {
+                    match side {
+                        Side::Buy if last_raw < anchor_raw => {
+                            order.trail_anchor_e4 = Some(last_raw);
+                            order.trigger_price_e4 = Some(last_raw.saturating_add(offset_raw));
+                        }
+                        Side::Sell if last_raw > anchor_raw => {
+                            order.trail_anchor_e4 = Some(last_raw);
+                            order.trigger_price_e4 =
+                                Some(last_raw.saturating_sub(offset_raw).max(1));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let triggered = match order.order_type.as_str() {
+                "LIMIT" => true,
+                "SL" | "SL-M" | "TRAILING_SL" => match order.trigger_price_e4 {
+                    Some(trig) => match side {
+                        Side::Buy => last_raw >= trig,
+                        Side::Sell => last_raw <= trig,
+                    },
+                    None => false,
+                },
+                _ => false,
+            };
+
+            if !triggered {
+                keep.push(order);
+                continue;
+            }
+
+            // Fail closed if kill switch is latched on a risk-increasing trigger.
+            let tok = InstrumentToken(order.instrument_token);
+            let cur_pos = self.ledger.position(tok).qty;
+            let delta = if matches!(side, Side::Buy) {
+                order.remaining_qty
+            } else {
+                -order.remaining_qty
+            };
+            let new_pos = cur_pos.saturating_add(delta);
+            let risk_increasing = new_pos.unsigned_abs() > cur_pos.unsigned_abs()
+                || (cur_pos != 0 && new_pos != 0 && cur_pos.signum() != new_pos.signum());
+            if self.risk.is_kill_switch_tripped() && risk_increasing {
+                let _ = self.wal.append_at(
+                    tick.ts_ns,
+                    &Event::OrderCancelled {
+                        client_order_id: order.client_order_id.clone(),
+                        reason: "DAILY_LOSS_KILL_SWITCH".to_owned(),
+                    },
+                );
+                self.push_risk_event(RiskFeedEvent {
+                    ts_ns: tick.ts_ns,
+                    client_order_id: order.client_order_id,
+                    symbol: order.symbol,
+                    verdict: "BLOCKED".to_owned(),
+                    rule: Some("DAILY_LOSS_KILL_SWITCH".to_owned()),
+                    reason: Some("resting order cancelled while kill switch latched".to_owned()),
+                    latency_ns: 0,
+                });
+                continue;
+            }
+
+            let exec_type = match order.order_type.as_str() {
+                "LIMIT" | "SL" => OrderType::Limit,
+                _ => OrderType::Market,
+            };
+            let Ok(exch) = th_kite::parse_exchange(&order.exchange) else {
+                continue;
+            };
+            let Ok(prod) = th_kite::parse_product(&order.product) else {
+                continue;
+            };
+            let intent = OrderIntent {
+                client_order_id: order.client_order_id.clone(),
+                exchange: exch,
+                symbol: order.symbol.clone(),
+                side,
+                order_type: exec_type,
+                product: prod,
+                qty: Qty::from_raw(order.remaining_qty),
+                limit_price: order.limit_price_e4.map(Price::from_raw),
+                trigger_price: order.trigger_price_e4.map(Price::from_raw),
+            };
+            let segment = infer_segment(&order.exchange, prod, &order.symbol);
+            let Ok(match_res) = self.matcher.match_order(tok, &intent, segment) else {
+                keep.push(order);
+                continue;
+            };
+            if let Some(fill_price) = match_res.avg_fill_price {
+                let _ = self.apply_paper_fill(
+                    tok,
+                    &order.order_id,
+                    &order.client_order_id,
+                    &order.symbol,
+                    side,
+                    match_res.filled_qty,
+                    fill_price,
+                    match_res.remaining_qty,
+                    match_res.slippage_raw,
+                    match_res.fees,
+                    match_res.is_partial(),
+                    tick.ts_ns,
+                    order.note.clone(),
+                );
+                order.remaining_qty = match_res.remaining_qty.raw();
+                if order.remaining_qty > 0 {
+                    keep.push(order);
+                }
+            } else {
+                keep.push(order);
+            }
+        }
+        self.open_orders = keep;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_paper_fill(
+        &mut self,
+        token: InstrumentToken,
+        order_id: &str,
+        cid: &str,
+        symbol: &str,
+        side: Side,
+        filled_qty: Qty,
+        fill_price: Price,
+        remaining_qty: Qty,
+        slippage_raw: i64,
+        fees: th_book::FeeBreakdown,
+        is_partial: bool,
+        ts_ns: u64,
+        note: Option<String>,
+    ) -> Result<(), String> {
+        let closed = self
+            .ledger
+            .apply_fill(token, side, filled_qty, fill_price, fees)
+            .map_err(|e| e.to_string())?;
+        if let Some(pnl) = closed {
+            self.risk.record_trade_outcome(pnl, ts_ns);
+        }
+        self.token_symbols.insert(token, symbol.to_owned());
+        self.symbol_tokens.insert(symbol.to_owned(), token);
+
+        let _ = self.wal.append_at(
+            ts_ns,
+            &Event::OrderFilled(FillEvent {
+                order_id: order_id.to_owned(),
+                client_order_id: cid.to_owned(),
+                fill_price,
+                fill_qty: filled_qty,
+                fee_paise: fees.total_paise,
+                is_partial,
+            }),
+        );
+
+        self.recent_fills.push_front(PaperFillRecord {
+            client_order_id: cid.to_owned(),
+            symbol: symbol.to_owned(),
+            side: side.as_str().to_owned(),
+            filled_qty: filled_qty.raw(),
+            remaining_qty: remaining_qty.raw(),
+            avg_fill_price_e4: fill_price.raw(),
+            slippage_raw,
+            fees_paise: fees.total_paise,
+            brokerage_paise: fees.brokerage_paise,
+            stt_paise: fees.stt_paise,
+            exchange_txn_paise: fees.exchange_txn_paise,
+            sebi_paise: fees.sebi_paise,
+            stamp_duty_paise: fees.stamp_duty_paise,
+            gst_paise: fees.gst_paise,
+            note,
+        });
+        while self.recent_fills.len() > MAX_RECENT_FILLS {
+            let _ = self.recent_fills.pop_back();
+        }
+        Ok(())
+    }
+
     fn record_latency(&mut self, ns: u64) {
         self.latencies_ns.push_back(ns);
         while self.latencies_ns.len() > MAX_LATENCY_SAMPLES {
@@ -485,6 +841,25 @@ impl EngineState {
             let _ = self.risk_feed.pop_back();
         }
     }
+}
+
+fn infer_segment(exchange: &str, product: Product, symbol: &str) -> Segment {
+    match (exchange.to_ascii_uppercase().as_str(), product) {
+        ("NFO" | "BFO", _) if symbol.ends_with("CE") || symbol.ends_with("PE") => {
+            Segment::FnoOptions
+        }
+        ("NFO" | "BFO", _) => Segment::FnoFutures,
+        (_, Product::Cnc) => Segment::EquityDelivery,
+        _ => Segment::EquityIntraday,
+    }
+}
+
+fn sanitize_note(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(MAX_ORDER_NOTE_CHARS).collect())
 }
 
 /// Scans an existing WAL file and returns `true` if the latest kill-switch marker is latched.

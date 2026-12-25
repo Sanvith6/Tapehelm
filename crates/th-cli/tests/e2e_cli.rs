@@ -548,3 +548,215 @@ async fn fix2_cli_usage_exit2_missing_kite_dhan_guard_live_symbols_and_mirror_re
     let _ = proxy.kill();
     let _ = proxy.wait();
 }
+
+#[tokio::test]
+async fn sprint5b_init_config_subcommand_help_and_watch_webhook_e2e() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("tapehelm.toml");
+
+    // 1. `tapehelm init` creates config, refuses overwrite without --force, overwrites with --force.
+    let init_out = Command::new(tapehelm_bin())
+        .args(["init", "--out", cfg_path.to_str().unwrap(), "--defaults"])
+        .output()
+        .unwrap();
+    assert!(init_out.status.success(), "init failed: {:?}", init_out);
+    assert!(cfg_path.is_file());
+
+    let refuse_overwrite = Command::new(tapehelm_bin())
+        .args(["init", "--out", cfg_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!refuse_overwrite.status.success());
+
+    let force_overwrite = Command::new(tapehelm_bin())
+        .args(["init", "--out", cfg_path.to_str().unwrap(), "--force"])
+        .output()
+        .unwrap();
+    assert!(force_overwrite.status.success());
+
+    // 2. Forbidden credential key rejected cleanly.
+    let bad_cfg = tmp.path().join("bad.toml");
+    std::fs::write(&bad_cfg, "totp = \"123456\"\n").unwrap();
+    let bad_out = Command::new(tapehelm_bin())
+        .args(["audit", "--config", bad_cfg.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success());
+    let bad_stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(
+        bad_stderr.contains("forbidden credential key"),
+        "unexpected stderr: {bad_stderr}"
+    );
+
+    // 3. Config loading applies `max_daily_loss_inr` to `audit --json`, and CLI overrides config.
+    let custom_cfg = tmp.path().join("custom.toml");
+    std::fs::write(&custom_cfg, "max_daily_loss_inr = 1500\n").unwrap();
+    let csv_fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("tests")
+        .join("fixtures")
+        .join("sample_console_tradebook.csv");
+    let audit_cfg = Command::new(tapehelm_bin())
+        .args([
+            "audit",
+            "--config",
+            custom_cfg.to_str().unwrap(),
+            "--csv",
+            csv_fixture.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(audit_cfg.status.success());
+    let audit_json: Value = serde_json::from_slice(&audit_cfg.stdout).unwrap();
+    let dlc = audit_json["counterfactuals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["rule"] == "DailyLossCap")
+        .unwrap();
+    assert_eq!(dlc["threshold"], "INR 1500");
+
+    let audit_cli_override = Command::new(tapehelm_bin())
+        .args([
+            "audit",
+            "--config",
+            custom_cfg.to_str().unwrap(),
+            "--max-daily-loss",
+            "5000",
+            "--csv",
+            csv_fixture.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(audit_cli_override.status.success());
+    let audit_ov_json: Value = serde_json::from_slice(&audit_cli_override.stdout).unwrap();
+    let dlc_ov = audit_ov_json["counterfactuals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["rule"] == "DailyLossCap")
+        .unwrap();
+    assert_eq!(dlc_ov["threshold"], "INR 5000");
+
+    // 4. Subcommand-specific `--help` & completions include `watch` and `init`.
+    let mcp_help = Command::new(tapehelm_bin())
+        .args(["mcp", "--help"])
+        .output()
+        .unwrap();
+    assert!(mcp_help.status.success());
+    let mcp_help_txt = String::from_utf8_lossy(&mcp_help.stdout);
+    assert!(mcp_help_txt.contains("tapehelm mcp serve"));
+    assert!(!mcp_help_txt.contains("tapehelm replay"));
+
+    let watch_help = Command::new(tapehelm_bin())
+        .args(["watch", "--help"])
+        .output()
+        .unwrap();
+    assert!(watch_help.status.success());
+    let watch_help_txt = String::from_utf8_lossy(&watch_help.stdout);
+    assert!(watch_help_txt.contains("READ-ONLY"));
+
+    let comp_ps = Command::new(tapehelm_bin())
+        .args(["completions", "powershell"])
+        .output()
+        .unwrap();
+    assert!(comp_ps.status.success());
+    let comp_txt = String::from_utf8_lossy(&comp_ps.stdout);
+    assert!(comp_txt.contains("'watch'"));
+    assert!(comp_txt.contains("'init'"));
+
+    // 5. Insecure non-loopback plain HTTP webhook is rejected fail-closed.
+    let insecure_watch = Command::new(tapehelm_bin())
+        .env("TAPEHELM_KITE_BIN", mock_kite_bin())
+        .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+        .args([
+            "watch",
+            "--once",
+            "--webhook",
+            "http://example.com/hook",
+            "--wal",
+            tmp.path().join("insecure.wal").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!insecure_watch.status.success());
+    assert!(String::from_utf8_lossy(&insecure_watch.stderr).contains("insecure webhook URL"));
+
+    // 6. `tapehelm watch --once --webhook http://127.0.0.1:<port>` delivers breach JSON and records WAL marker.
+    let captured: std::sync::Arc<std::sync::Mutex<Option<Value>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let cap_clone = std::sync::Arc::clone(&captured);
+    let webhook_app = axum::Router::new().route(
+        "/hook",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let slot = std::sync::Arc::clone(&cap_clone);
+            async move {
+                *slot.lock().unwrap() = Some(body);
+                axum::http::StatusCode::OK
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, webhook_app).await;
+    });
+
+    let watch_wal = tmp.path().join("watch.wal");
+    let mock_bin = mock_kite_bin();
+    let watch_wal_str = watch_wal.to_str().unwrap().to_owned();
+    let hook_url = format!("http://127.0.0.1:{port}/hook");
+    let watch_out = tokio::task::spawn_blocking(move || {
+        Command::new(tapehelm_bin())
+            .env("TAPEHELM_KITE_BIN", mock_bin)
+            .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+            .env("MOCK_KITE_POSITIONS_PNL", "-5000")
+            .args([
+                "watch",
+                "--once",
+                "--broker",
+                "kite",
+                "--max-daily-loss",
+                "3000",
+                "--webhook",
+                &hook_url,
+                "--wal",
+                &watch_wal_str,
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    srv.abort();
+
+    assert!(
+        watch_out.status.success(),
+        "watch failed: stderr={}",
+        String::from_utf8_lossy(&watch_out.stderr)
+    );
+    assert_ne!(watch_out.status.code(), Some(99));
+    let watch_json: Value = serde_json::from_slice(&watch_out.stdout).unwrap();
+    assert_eq!(watch_json["mode"], "READ_ONLY");
+    assert_eq!(watch_json["breached"], true);
+    assert_eq!(watch_json["pnl_paise"], -500_000);
+
+    let hook_body = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("webhook server did not receive breach payload");
+    assert_eq!(hook_body["tapehelm_alert"]["kind"], "DAILY_LOSS_BREACH");
+    assert_eq!(hook_body["tapehelm_alert"]["read_only"], true);
+    assert!(hook_body["content"].as_str().unwrap().contains("DAILY_LOSS_BREACH"));
+
+    let wal_rep = th_wal::replay_from_path(&watch_wal).unwrap();
+    assert!(wal_rep.records.iter().any(|r| matches!(
+        &r.event,
+        th_core::Event::SessionMarker { note } if note.starts_with("WATCH_ALERT:DAILY_LOSS:")
+    )));
+}

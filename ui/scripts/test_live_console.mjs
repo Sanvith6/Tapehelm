@@ -172,17 +172,60 @@ test('live embedded console serves assets, security headers, API contracts, and 
     assert.equal(typeof risk.kill_switch_tripped, 'boolean');
     assert.ok(Array.isArray(risk.events), 'expected events array on /api/risk/feed');
 
-    // 6. GET /api/audit (from --csv fixture)
+    // 6. GET /api/audit (from --csv fixture, includes dynamic max_daily_loss_paise)
     const auditResp = await fetch(`${srv.baseUrl}/api/audit`, { headers: authHeaders });
     assert.equal(auditResp.status, 200);
     const audit = await auditResp.json();
     assert.equal(audit.round_trip_count, 9);
+    assert.equal(audit.max_daily_loss_paise, 300000);
     assert.ok(Array.isArray(audit.round_trips) && audit.round_trips.length === 9);
     assert.equal(audit.revenge_trades, 2);
     assert.ok(Array.isArray(audit.counterfactuals) && audit.counterfactuals.length === 3);
 
-    // 7. POST /api/paper/order succeeds before kill switch
+    // 7. POST /api/paper/order (TRAILING_SL parks in open_orders, then cancel works)
     const orderSymbol = Object.keys(paper.symbol_tokens || {})[0] || 'NIFTY26DECCE';
+    const trailResp = await fetch(`${srv.baseUrl}/api/paper/order`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        exchange: 'NFO',
+        symbol: orderSymbol,
+        side: 'SELL',
+        order_type: 'TRAILING_SL',
+        product: 'NRML',
+        quantity: 1,
+        trailing_offset: '5.00',
+        note: 'protect breakout',
+        client_order_id: 'live-console-trail-1',
+      }),
+    });
+    assert.equal(trailResp.status, 200);
+    const trailBody = await trailResp.json();
+    assert.equal(trailBody.status, 'open');
+    assert.ok(trailBody.order_id, 'expected order_id on open TRAILING_SL order');
+
+    const paperWithOpen = await (
+      await fetch(`${srv.baseUrl}/api/paper`, { headers: authHeaders })
+    ).json();
+    assert.ok(Array.isArray(paperWithOpen.open_orders), 'expected open_orders array');
+    const foundOpen = paperWithOpen.open_orders.find((o) => o.order_id === trailBody.order_id);
+    assert.ok(foundOpen, 'resting TRAILING_SL order missing from /api/paper.open_orders');
+    assert.equal(foundOpen.note, 'protect breakout');
+
+    const cancelResp = await fetch(
+      `${srv.baseUrl}/api/paper/order/${encodeURIComponent(trailBody.order_id)}/cancel`,
+      { method: 'POST', headers: authHeaders },
+    );
+    assert.equal(cancelResp.status, 200);
+    const cancelBody = await cancelResp.json();
+    assert.equal(cancelBody.status, 'cancelled');
+
+    const paperAfterCancel = await (
+      await fetch(`${srv.baseUrl}/api/paper`, { headers: authHeaders })
+    ).json();
+    assert.equal(paperAfterCancel.open_orders.length, 0);
+
+    // 8. POST /api/paper/order (MARKET) succeeds before kill switch
     const orderResp = await fetch(`${srv.baseUrl}/api/paper/order`, {
       method: 'POST',
       headers: { ...authHeaders, 'Content-Type': 'application/json' },
@@ -193,6 +236,7 @@ test('live embedded console serves assets, security headers, API contracts, and 
         order_type: 'MARKET',
         product: 'NRML',
         quantity: 1,
+        note: 'entry thesis',
         client_order_id: 'live-console-test-1',
       }),
     });
@@ -205,7 +249,7 @@ test('live embedded console serves assets, security headers, API contracts, and 
     ).json();
     assert.ok(healthAfterOrder.wal_seq > initialWalSeq, 'WAL seq must advance after order');
 
-    // 8. POST /api/risk/kill-switch latches and blocks subsequent risk-increasing orders
+    // 9. POST /api/risk/kill-switch latches and blocks subsequent risk-increasing orders
     const ksResp = await fetch(`${srv.baseUrl}/api/risk/kill-switch`, {
       method: 'POST',
       headers: authHeaders,

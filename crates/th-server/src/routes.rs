@@ -1,10 +1,10 @@
 //! Axum router, authenticated API handlers, WebSocket stream, and embedded `ui/dist` assets.
 
 use crate::security::{apply_security_headers, check_host_and_origin, is_authorized};
-use crate::state::{AppState, PaperOrderParams};
+use crate::state::{AppState, ExtendedOrderMeta, PaperOrderParams};
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{header, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -13,7 +13,7 @@ use axum::{Json, Router};
 use rust_embed::Embed;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use th_audit::{from_kite_trade, parse_console_csv_str, run_audit, AuditConfig};
+use th_audit::{from_kite_trade, parse_console_csv_str, run_audit};
 use th_core::{OrderType, Price, Qty};
 use th_kite::{parse_product, parse_side, validate_param};
 
@@ -31,6 +31,7 @@ pub fn build_router_with_compat(state: AppState, compat_v1: Option<Router>) -> R
         .route("/health", get(api_health))
         .route("/paper", get(api_paper))
         .route("/paper/order", post(api_paper_order))
+        .route("/paper/order/:order_id/cancel", post(api_cancel_paper_order))
         .route("/risk/kill-switch", post(api_kill_switch))
         .route("/risk/feed", get(api_risk_feed))
         .route("/gex", get(api_gex))
@@ -232,6 +233,7 @@ async fn api_paper(State(state): State<AppState>) -> Response {
         "fees_paid_paise": guard.ledger.fees_paid_paise(),
         "equity_paise": guard.ledger.equity_paise(&guard.marks),
         "positions": positions,
+        "open_orders": guard.open_orders,
         "recent_fills": fills
     }))
     .into_response()
@@ -249,6 +251,9 @@ struct PaperOrderRequest {
     product: String,
     quantity: i64,
     limit_price: Option<String>,
+    trigger_price: Option<String>,
+    trailing_offset: Option<String>,
+    note: Option<String>,
     client_order_id: Option<String>,
 }
 
@@ -280,12 +285,29 @@ async fn api_paper_order(
     let Ok(qty) = Qty::new_positive(req.quantity) else {
         return (StatusCode::BAD_REQUEST, "quantity must be positive").into_response();
     };
-    let order_type = match req.order_type.trim().to_ascii_uppercase().as_str() {
+    let order_type_label = req.order_type.trim().to_ascii_uppercase();
+    let order_type = match order_type_label.as_str() {
         "MARKET" => OrderType::Market,
         "LIMIT" => OrderType::Limit,
+        "SL" => OrderType::Sl,
+        "SL-M" | "TRAILING_SL" => OrderType::Slm,
         _ => return (StatusCode::BAD_REQUEST, "unsupported order_type").into_response(),
     };
     let limit_price = match req.limit_price.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => match Price::from_decimal_str(raw) {
+            Ok(p) => Some(p),
+            Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        },
+        _ => None,
+    };
+    let trigger_price = match req.trigger_price.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => match Price::from_decimal_str(raw) {
+            Ok(p) => Some(p),
+            Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        },
+        _ => None,
+    };
+    let trailing_offset = match req.trailing_offset.as_deref() {
         Some(raw) if !raw.trim().is_empty() => match Price::from_decimal_str(raw) {
             Ok(p) => Some(p),
             Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -304,16 +326,24 @@ async fn api_paper_order(
             )
                 .into_response();
         }
-        guard.submit_paper_order(PaperOrderParams {
-            symbol: req.symbol,
-            exchange: req.exchange,
-            side,
-            order_type,
-            product,
-            qty,
-            limit_price,
-            client_order_id: req.client_order_id,
-        })
+        guard.submit_extended_paper_order(
+            PaperOrderParams {
+                symbol: req.symbol,
+                exchange: req.exchange,
+                side,
+                order_type,
+                product,
+                qty,
+                limit_price,
+                client_order_id: req.client_order_id,
+            },
+            ExtendedOrderMeta {
+                order_type_label: Some(order_type_label),
+                trigger_price,
+                trailing_offset,
+                note: req.note,
+            },
+        )
     };
 
     match result {
@@ -324,6 +354,42 @@ async fn api_paper_order(
             Json(val).into_response()
         }
         Err(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+    }
+}
+
+async fn api_cancel_paper_order(
+    State(state): State<AppState>,
+    Path(order_id): Path<String>,
+) -> Response {
+    if validate_param("order_id", &order_id).is_err() {
+        return (StatusCode::BAD_REQUEST, "invalid order_id").into_response();
+    }
+    let res = {
+        let Ok(mut guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        if guard.read_only_mirror {
+            return (
+                StatusCode::FORBIDDEN,
+                "connect mode is a read-only WAL mirror in v0.1.0; cancel orders on the remote daemon",
+            )
+                .into_response();
+        }
+        guard.cancel_open_order(&order_id)
+    };
+    match res {
+        Ok(cancelled) => {
+            let payload = json!({
+                "status": "cancelled",
+                "order_id": cancelled.order_id,
+                "client_order_id": cancelled.client_order_id
+            });
+            let _ = state
+                .events_tx
+                .send(json!({ "type": "PaperUpdate", "data": payload }).to_string());
+            Json(payload).into_response()
+        }
+        Err(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
     }
 }
 
@@ -398,14 +464,14 @@ async fn api_gex(State(state): State<AppState>) -> Response {
 }
 
 async fn api_audit(State(state): State<AppState>) -> Response {
-    let kite = {
+    let (kite, audit_cfg) = {
         let Ok(guard) = state.engine.lock() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
         };
         if let Some(ref cached) = guard.cached_audit {
-            return Json(cached.clone()).into_response();
+            return audit_json_response(cached, guard.audit_config.max_daily_loss_paise);
         }
-        guard.kite.clone()
+        (guard.kite.clone(), guard.audit_config)
     };
     let res = tokio::task::spawn_blocking(move || {
         let trades = kite.list_trades().map_err(|e| e.to_string())?;
@@ -415,7 +481,7 @@ async fn api_audit(State(state): State<AppState>) -> Response {
                 fills.push(f);
             }
         }
-        Ok::<_, String>(run_audit(&fills, AuditConfig::default()))
+        Ok::<_, String>(run_audit(&fills, audit_cfg))
     })
     .await
     .map_err(|e| e.to_string())
@@ -423,10 +489,13 @@ async fn api_audit(State(state): State<AppState>) -> Response {
 
     match res {
         Ok(report) => {
-            if let Ok(mut guard) = state.engine.lock() {
+            let max_loss = if let Ok(mut guard) = state.engine.lock() {
                 guard.cached_audit = Some(report.clone());
-            }
-            Json(report).into_response()
+                guard.audit_config.max_daily_loss_paise
+            } else {
+                audit_cfg.max_daily_loss_paise
+            };
+            audit_json_response(&report, max_loss)
         }
         Err(msg) => (StatusCode::BAD_GATEWAY, msg).into_response(),
     }
@@ -437,11 +506,31 @@ async fn api_audit_csv(State(state): State<AppState>, body: String) -> Response 
         Ok(f) => f,
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
-    let report = run_audit(&fills, AuditConfig::default());
+    let audit_cfg = state
+        .engine
+        .lock()
+        .map(|g| g.audit_config)
+        .unwrap_or_default();
+    let report = run_audit(&fills, audit_cfg);
     if let Ok(mut guard) = state.engine.lock() {
         guard.cached_audit = Some(report.clone());
     }
-    Json(report).into_response()
+    audit_json_response(&report, audit_cfg.max_daily_loss_paise)
+}
+
+fn audit_json_response(report: &th_audit::AuditReport, max_daily_loss_paise: i64) -> Response {
+    match serde_json::to_value(report) {
+        Ok(mut val) => {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "max_daily_loss_paise".to_owned(),
+                    Value::from(max_daily_loss_paise),
+                );
+            }
+            Json(val).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }
 
 async fn ws_stream(State(state): State<AppState>, ws: WebSocketUpgrade) -> Response {

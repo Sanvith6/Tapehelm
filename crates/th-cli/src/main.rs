@@ -1,5 +1,8 @@
 //! `tapehelm` single-binary CLI entrypoint for Phase 1.
 
+mod config;
+mod watch;
+
 use serde_json::json;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -74,7 +77,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
+    if args.is_empty() || matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         print_usage();
         return ExitCode::SUCCESS;
     }
@@ -86,22 +89,33 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let res = match args.first().map(String::as_str) {
-        Some("doctor") => cmd_doctor(&args[1..]),
-        Some("audit") => cmd_audit(&args[1..]),
-        Some("replay") => cmd_replay(&args[1..]),
-        Some("record") => cmd_record(&args[1..]),
-        Some("archive") => cmd_archive(&args[1..]),
-        Some("up") => cmd_up(&args[1..]),
-        Some("daemon") => cmd_daemon(&args[1..]),
-        Some("connect") => cmd_connect(&args[1..]),
-        Some("completions") => cmd_completions(&args[1..]),
-        Some("mcp") => cmd_mcp(&args[1..]),
-        Some(other) => {
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    if rest.iter().any(|a| a == "--help" || a == "-h") {
+        if print_subcommand_usage(sub) {
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("error: unknown subcommand '{sub}' (run `tapehelm --help` for usage)");
+        return ExitCode::from(2);
+    }
+
+    let res = match sub {
+        "doctor" => cmd_doctor(rest),
+        "audit" => cmd_audit(rest),
+        "replay" => cmd_replay(rest),
+        "record" => cmd_record(rest),
+        "archive" => cmd_archive(rest),
+        "up" => cmd_up(rest),
+        "daemon" => cmd_daemon(rest),
+        "connect" => cmd_connect(rest),
+        "watch" => cmd_watch(rest),
+        "init" => cmd_init(rest),
+        "completions" => cmd_completions(rest),
+        "mcp" => cmd_mcp(rest),
+        other => {
             eprintln!("error: unknown subcommand '{other}' (run `tapehelm --help` for usage)");
             return ExitCode::from(2);
         }
-        None => Ok(()),
     };
 
     match res {
@@ -118,19 +132,89 @@ fn print_usage() {
         "tapehelm v{} — Deterministic Trading OS\n\
          Usage:\n\
            tapehelm --version | -V | version\n\
+           tapehelm init [--out <path>] [--defaults] [--force]\n\
            tapehelm doctor [--broker kite|dhan] [--json]\n\
-           tapehelm audit [--csv <path>]... [--max-daily-loss <inr>] [--max-trades-per-day <n>] [--cutoff-hhmm <HH:MM>] [--json]\n\
+           tapehelm audit [--config <path>] [--csv <path>]... [--max-daily-loss <inr>] [--max-trades-per-day <n>] [--cutoff-hhmm <HH:MM>] [--json]\n\
            tapehelm replay --chaos <expiry-gamma-spike|rate-limit-429-storm|ws-blackout-partial-race|all> [--ticks <n>] [--seed <u64>] [--json]\n\
            tapehelm record --symbols <EXCHANGE:SYMBOL,...> [--max-ticks <N>] [--out-dir <path>] [--wal <path>]\n\
-           tapehelm archive --underlying <NIFTY|BANKNIFTY> [--expiry <YYYY-MM-DD>] [--strikes <N>] [--candles-token <T> --from <ts> --to <ts>] [--out-dir <path>]\n\
-           tapehelm up [--port <7700>] [--broker kite] [--mode paper-only|read-only] [--symbols <EXCH:SYM,...>] [--underlying <NIFTY>] [--csv <path>] [--demo-replay] [--compat openalgo-v1] [--compat-apikey <key>] [--wal <path>]\n\
+           tapehelm archive --underlying <NIFTY|BANKNIFTY|SENSEX|BANKEX> [--expiry <YYYY-MM-DD>] [--strikes <N>] [--candles-token <T> --from <ts> --to <ts>] [--out-dir <path>]\n\
+           tapehelm up [--config <path>] [--port <7700>] [--broker kite] [--mode paper-only|read-only] [--symbols <EXCH:SYM,...>] [--underlying <NIFTY>] [--max-daily-loss <inr>] [--csv <path>] [--demo-replay] [--compat openalgo-v1] [--compat-apikey <key>] [--wal <path>]\n\
            tapehelm daemon [--bind 127.0.0.1:7700] [--broker kite] [--mode paper-only|read-only] [--compat openalgo-v1] [--compat-apikey <key>] [--demo-replay] [--wal <path>]\n\
            tapehelm connect --remote <url> --token <hex> [--port 7701] [--mirror-wal <path>]\n\
+           tapehelm watch [--config <path>] [--broker kite|dhan] [--max-daily-loss <inr>] [--max-qty-jump <pct>] [--poll-secs <n>] [--webhook <https-url>] [--wal <path>] [--once] [--json]\n\
            tapehelm completions <bash|zsh|fish|powershell>\n\
            tapehelm mcp serve [--mode read-only|paper-only]\n\
-           tapehelm mcp config",
+           tapehelm mcp config\n\
+         Run `tapehelm <subcommand> --help` for subcommand-specific options.",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn print_subcommand_usage(sub: &str) -> bool {
+    let text = match sub {
+        "init" => {
+            "Usage: tapehelm init [--out <path>] [--defaults] [--force]\n\
+             Writes a well-commented non-secret tapehelm.toml config file.\n\
+             Flags:\n\
+               --out <path>   Destination path (default: ./tapehelm.toml)\n\
+               --defaults     Write default values non-interactively\n\
+               --force        Overwrite an existing file\n"
+        }
+        "doctor" => {
+            "Usage: tapehelm doctor [--broker kite|dhan] [--json]\n\
+             Checks broker CLI/API health and authentication state (read-only).\n\
+             Flags:\n\
+               --broker <name>  Broker adapter: kite or dhan (default: kite)\n\
+               --json           Emit machine-readable JSON\n"
+        }
+        "audit" => {
+            "Usage: tapehelm audit [--config <path>] [--csv <path>]... [--max-daily-loss <inr>] [--max-trades-per-day <n>] [--cutoff-hhmm <HH:MM>] [--json]\n\
+             Runs read-only FIFO trade forensics, post-April 2026 fee attribution, revenge detection, and counterfactual rules.\n"
+        }
+        "replay" => {
+            "Usage: tapehelm replay --chaos <expiry-gamma-spike|rate-limit-429-storm|ws-blackout-partial-race|all> [--ticks <n>] [--seed <u64>] [--json]\n\
+             Runs deterministic offline L2 chaos replays and verifies SHA-256 state digests.\n"
+        }
+        "record" => {
+            "Usage: tapehelm record --symbols <EXCHANGE:SYMBOL,...> [--max-ticks <N>] [--out-dir <path>] [--wal <path>]\n\
+             Streams live ticks read-only into WAL and daily Zstd Parquet partitions.\n"
+        }
+        "archive" => {
+            "Usage: tapehelm archive --underlying <NIFTY|BANKNIFTY|SENSEX|BANKEX> [--expiry <YYYY-MM-DD>] [--strikes <N>] [--candles-token <T> --from <ts> --to <ts>] [--out-dir <path>]\n\
+             Archives option-chain OI + Greeks/GEX and optional candles to Zstd Parquet.\n"
+        }
+        "up" => {
+            "Usage: tapehelm up [--config <path>] [--port <7700>] [--broker kite] [--mode paper-only|read-only] [--symbols <EXCH:SYM,...>] [--underlying <NIFTY>] [--max-daily-loss <inr>] [--csv <path>] [--demo-replay] [--compat openalgo-v1] [--compat-apikey <key>] [--wal <path>]\n\
+             Starts the localhost-only authenticated Tapehelm console (embedded obsidian UI).\n\
+             Config precedence: CLI flags > env vars > tapehelm.toml > safe defaults (PAPER_ONLY, 127.0.0.1).\n"
+        }
+        "daemon" => {
+            "Usage: tapehelm daemon [--bind 127.0.0.1:7700] [--broker kite] [--mode paper-only|read-only] [--compat openalgo-v1] [--compat-apikey <key>] [--demo-replay] [--wal <path>]\n\
+             Runs the headless encrypted AEAD RPC daemon for split VPS/desktop operation.\n"
+        }
+        "connect" => {
+            "Usage: tapehelm connect --remote <url> --token <hex> [--port 7701] [--mirror-wal <path>]\n\
+             Connects a read-only local console mirror to a remote `tapehelm daemon` over AEAD RPC.\n"
+        }
+        "watch" => {
+            "Usage: tapehelm watch [--config <path>] [--broker kite|dhan] [--max-daily-loss <inr>] [--max-qty-jump <pct>] [--poll-secs <n>] [--webhook <https-url>] [--wal <path>] [--once] [--json]\n\
+             Passive 100% READ-ONLY live account P&L and revenge lot-jump guardian.\n\
+             NEVER places, modifies, or cancels broker orders. Webhooks require https:// (except localhost/127.0.0.1).\n"
+        }
+        "mcp" => {
+            "Usage:\n\
+               tapehelm mcp serve [--mode read-only|paper-only]\n\
+               tapehelm mcp config\n\
+             Runs the fail-closed stdio JSON-RPC 2.0 MCP server or prints client config snippets.\n"
+        }
+        "completions" => {
+            "Usage: tapehelm completions <bash|zsh|fish|powershell>\n\
+             Prints shell completion script to stdout.\n"
+        }
+        _ => return false,
+    };
+    print!("{text}");
+    true
 }
 
 fn cmd_doctor(args: &[String]) -> Result<(), String> {
@@ -197,16 +281,16 @@ fn cmd_completions(args: &[String]) -> Result<(), String> {
         .ok_or_else(|| "expected shell: bash|zsh|fish|powershell".to_owned())?;
     let script = match shell.as_str() {
         "bash" => {
-            "_tapehelm_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n  COMPREPLY=( $(compgen -W \"version doctor audit replay record archive up daemon connect mcp completions\" -- \"$cur\") )\n}\ncomplete -F _tapehelm_completions tapehelm"
+            "_tapehelm_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n  COMPREPLY=( $(compgen -W \"version init doctor audit replay record archive up daemon connect watch mcp completions --config --help --version --broker --mode --max-daily-loss --webhook --once --json\" -- \"$cur\") )\n}\ncomplete -F _tapehelm_completions tapehelm"
         }
         "zsh" => {
-            "#compdef tapehelm\n_tapehelm() {\n  local -a cmds\n  cmds=(version doctor audit replay record archive up daemon connect mcp completions)\n  _describe 'command' cmds\n}\ncompdef _tapehelm tapehelm"
+            "#compdef tapehelm\n_tapehelm() {\n  local -a cmds\n  cmds=(version init doctor audit replay record archive up daemon connect watch mcp completions)\n  _describe 'command' cmds\n}\ncompdef _tapehelm tapehelm"
         }
         "fish" => {
-            "complete -c tapehelm -f -a \"version doctor audit replay record archive up daemon connect mcp completions\""
+            "complete -c tapehelm -f -a \"version init doctor audit replay record archive up daemon connect watch mcp completions\"\ncomplete -c tapehelm -l config -d 'Config file path'\ncomplete -c tapehelm -l max-daily-loss -d 'Daily loss cap in INR'\ncomplete -c tapehelm -l webhook -d 'HTTPS alert webhook URL'\ncomplete -c tapehelm -l once -d 'Run single watch poll'\ncomplete -c tapehelm -l json -d 'JSON output'"
         }
         "powershell" | "pwsh" => {
-            "Register-ArgumentCompleter -Native -CommandName tapehelm -ScriptBlock {\n  param($wordToComplete)\n  @('version','doctor','audit','replay','record','archive','up','daemon','connect','mcp','completions') | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n}"
+            "Register-ArgumentCompleter -Native -CommandName tapehelm -ScriptBlock {\n  param($wordToComplete)\n  @('version','init','doctor','audit','replay','record','archive','up','daemon','connect','watch','mcp','completions','--config','--broker','--mode','--max-daily-loss','--webhook','--once','--json','--help') | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n}"
         }
         other => return Err(format!("unsupported shell '{other}' (use bash|zsh|fish|powershell)")),
     };
@@ -214,24 +298,185 @@ fn cmd_completions(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_audit(args: &[String]) -> Result<(), String> {
-    let mut csv_paths: Vec<PathBuf> = Vec::new();
-    let mut cfg = AuditConfig::default();
-    let mut json_mode = false;
-
+fn cmd_init(args: &[String]) -> Result<(), String> {
+    let mut out_path = PathBuf::from("tapehelm.toml");
+    let mut force = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--out" => {
+                out_path = PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "missing path after --out".to_owned())?,
+                );
+                i += 1;
+            }
+            "--defaults" => {}
+            "--force" => force = true,
+            other => return Err(format!("unknown init flag '{other}'")),
+        }
+        i += 1;
+    }
+    if out_path.exists() && !force {
+        return Err(format!(
+            "refusing to overwrite existing {} (pass --force to overwrite)",
+            out_path.display()
+        ));
+    }
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    std::fs::write(&out_path, config::default_config_template()).map_err(|e| e.to_string())?;
+    println!("Wrote default config to {}", out_path.display());
+    Ok(())
+}
+
+fn extract_config_flag(args: &[String]) -> Result<(Option<PathBuf>, Vec<String>), String> {
+    let mut cfg_path: Option<PathBuf> = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--config" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| "missing path after --config".to_owned())?;
+            cfg_path = Some(PathBuf::from(val));
+            i += 2;
+            continue;
+        }
+        rest.push(args[i].clone());
+        i += 1;
+    }
+    Ok((cfg_path, rest))
+}
+
+fn cmd_watch(args: &[String]) -> Result<(), String> {
+    let (explicit_cfg, rest) = extract_config_flag(args)?;
+    let (file_cfg, _) = config::load_config(explicit_cfg.as_deref())?;
+
+    // Precedence: CLI > env > tapehelm.toml > safe defaults.
+    let mut broker = std::env::var("TAPEHELM_BROKER")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or(file_cfg.broker)
+        .unwrap_or_else(|| "kite".to_owned())
+        .to_ascii_lowercase();
+    let mut max_daily_loss_inr = std::env::var("TAPEHELM_MAX_DAILY_LOSS_INR")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .or(file_cfg.max_daily_loss_inr)
+        .unwrap_or(3_000);
+    let mut max_qty_jump_pct: u64 = 50;
+    let mut poll_secs: u64 = file_cfg.poll_secs.unwrap_or(5);
+    let mut webhook_url: Option<String> = std::env::var("TAPEHELM_WEBHOOK_URL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or(file_cfg.webhook_url);
+    let mut wal_path: Option<PathBuf> = None;
+    let mut once = false;
+    let mut json_mode = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--broker" => {
+                broker = rest
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value after --broker".to_owned())?
+                    .to_ascii_lowercase();
+                i += 1;
+            }
+            "--max-daily-loss" => {
+                let val = rest
+                    .get(i + 1)
+                    .ok_or_else(|| "missing INR value after --max-daily-loss".to_owned())?;
+                max_daily_loss_inr = val
+                    .parse::<i64>()
+                    .map_err(|_| format!("invalid --max-daily-loss '{val}'"))?;
+                i += 1;
+            }
+            "--max-qty-jump" => {
+                let val = rest
+                    .get(i + 1)
+                    .ok_or_else(|| "missing pct value after --max-qty-jump".to_owned())?;
+                max_qty_jump_pct = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --max-qty-jump '{val}'"))?;
+                i += 1;
+            }
+            "--poll-secs" => {
+                let val = rest
+                    .get(i + 1)
+                    .ok_or_else(|| "missing seconds after --poll-secs".to_owned())?;
+                poll_secs = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --poll-secs '{val}'"))?;
+                i += 1;
+            }
+            "--webhook" => {
+                webhook_url = Some(
+                    rest.get(i + 1)
+                        .ok_or_else(|| "missing URL after --webhook".to_owned())?
+                        .clone(),
+                );
+                i += 1;
+            }
+            "--wal" => {
+                wal_path = Some(PathBuf::from(
+                    rest.get(i + 1)
+                        .ok_or_else(|| "missing path after --wal".to_owned())?,
+                ));
+                i += 1;
+            }
+            "--once" => once = true,
+            "--json" => json_mode = true,
+            other => return Err(format!("unknown watch flag '{other}'")),
+        }
+        i += 1;
+    }
+
+    if max_daily_loss_inr <= 0 {
+        return Err("--max-daily-loss must be > 0".to_owned());
+    }
+
+    let wal_file = wal_path.unwrap_or_else(|| Warehouse::default_path().join("watch_alerts.wal"));
+    watch::run_watch(watch::WatchOptions {
+        broker,
+        max_daily_loss_paise: max_daily_loss_inr.saturating_mul(100),
+        max_qty_jump_pct,
+        poll_secs: poll_secs.max(1),
+        webhook_url,
+        wal_path: wal_file,
+        once,
+        json_mode,
+    })
+}
+
+fn cmd_audit(args: &[String]) -> Result<(), String> {
+    let (explicit_cfg, rest) = extract_config_flag(args)?;
+    let (file_cfg, _) = config::load_config(explicit_cfg.as_deref())?;
+    let mut csv_paths: Vec<PathBuf> = Vec::new();
+    let mut cfg = AuditConfig::default();
+    if let Some(loss_inr) = file_cfg.max_daily_loss_inr {
+        cfg.max_daily_loss_paise = loss_inr.saturating_mul(100);
+    }
+    let mut json_mode = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
             "--json" => json_mode = true,
             "--csv" => {
-                let val = args
+                let val = rest
                     .get(i + 1)
                     .ok_or_else(|| "missing path after --csv".to_owned())?;
                 csv_paths.push(PathBuf::from(val));
                 i += 1;
             }
             "--max-daily-loss" => {
-                let val = args
+                let val = rest
                     .get(i + 1)
                     .ok_or_else(|| "missing INR value after --max-daily-loss".to_owned())?;
                 let inr: i64 = val
@@ -241,7 +486,7 @@ fn cmd_audit(args: &[String]) -> Result<(), String> {
                 i += 1;
             }
             "--max-trades-per-day" => {
-                let val = args
+                let val = rest
                     .get(i + 1)
                     .ok_or_else(|| "missing count after --max-trades-per-day".to_owned())?;
                 cfg.max_trades_per_day = val
@@ -250,7 +495,7 @@ fn cmd_audit(args: &[String]) -> Result<(), String> {
                 i += 1;
             }
             "--cutoff-hhmm" => {
-                let val = args
+                let val = rest
                     .get(i + 1)
                     .ok_or_else(|| "missing HH:MM after --cutoff-hhmm".to_owned())?;
                 cfg.cutoff_minutes_of_day = parse_hhmm(val)?;
@@ -762,29 +1007,66 @@ fn cmd_archive(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_up(args: &[String]) -> Result<(), String> {
-    let mut port: u16 = 7700;
-    let mut broker = String::from("kite");
-    let mut mode = ExecutionMode::PaperOnly;
-    let mut underlying = String::from("NIFTY");
+    let (explicit_cfg, rest) = extract_config_flag(args)?;
+    let (file_cfg, loaded_cfg_path) = config::load_config(explicit_cfg.as_deref())?;
+    if let Some(p) = loaded_cfg_path {
+        eprintln!("loaded config: {}", p.display());
+    }
+
+    // Precedence: CLI flags > env vars > tapehelm.toml > safe defaults.
+    let mut port: u16 = std::env::var("TAPEHELM_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .or(file_cfg.port)
+        .unwrap_or(7700);
+    let mut broker = std::env::var("TAPEHELM_BROKER")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or(file_cfg.broker)
+        .unwrap_or_else(|| "kite".to_owned())
+        .to_ascii_lowercase();
+    let mode_str = std::env::var("TAPEHELM_MODE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or(file_cfg.mode)
+        .unwrap_or_else(|| "paper-only".to_owned());
+    let mut mode = match mode_str.as_str() {
+        "read-only" => ExecutionMode::ReadOnly,
+        "paper-only" => ExecutionMode::PaperOnly,
+        other => return Err(format!("unsupported mode '{other}' (use read-only|paper-only)")),
+    };
+    let mut underlying = std::env::var("TAPEHELM_UNDERLYING")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or(file_cfg.underlying)
+        .unwrap_or_else(|| "NIFTY".to_owned());
+    let mut max_daily_loss_inr: i64 = std::env::var("TAPEHELM_MAX_DAILY_LOSS_INR")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .or(file_cfg.max_daily_loss_inr)
+        .unwrap_or(3_000);
+    let max_order_value_inr = file_cfg.max_order_value_inr;
+    let max_symbol_exposure_inr = file_cfg.max_symbol_exposure_inr;
     let mut csv_path: Option<PathBuf> = None;
     let mut wal_path: Option<PathBuf> = None;
-    let mut symbols: Vec<String> = Vec::new();
+    let mut symbols: Vec<String> = file_cfg.symbols.unwrap_or_default();
     let mut demo_replay = false;
-    let mut compat: Option<String> = None;
+    let mut compat: Option<String> = file_cfg.compat;
     let mut compat_apikey: Option<String> = None;
 
+    let mut symbols_cli_override = false;
     let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    while i < rest.len() {
+        match rest[i].as_str() {
             "--port" => {
-                let val = args
+                let val = rest
                     .get(i + 1)
                     .ok_or_else(|| "missing port after --port".to_owned())?;
                 port = val.parse().map_err(|_| format!("invalid --port '{val}'"))?;
                 i += 1;
             }
             "--broker" => {
-                broker = args
+                broker = rest
                     .get(i + 1)
                     .ok_or_else(|| "missing value after --broker".to_owned())?
                     .to_ascii_lowercase();
@@ -794,7 +1076,7 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
                 i += 1;
             }
             "--mode" => {
-                let val = args
+                let val = rest
                     .get(i + 1)
                     .ok_or_else(|| "missing value after --mode".to_owned())?;
                 mode = match val.as_str() {
@@ -809,14 +1091,27 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
                 i += 1;
             }
             "--underlying" => {
-                underlying = args
+                underlying = rest
                     .get(i + 1)
                     .ok_or_else(|| "missing value after --underlying".to_owned())?
                     .clone();
                 i += 1;
             }
+            "--max-daily-loss" => {
+                let val = rest
+                    .get(i + 1)
+                    .ok_or_else(|| "missing INR value after --max-daily-loss".to_owned())?;
+                max_daily_loss_inr = val
+                    .parse::<i64>()
+                    .map_err(|_| format!("invalid --max-daily-loss '{val}'"))?;
+                i += 1;
+            }
             "--symbols" => {
-                let raw = args
+                if !symbols_cli_override {
+                    symbols.clear();
+                    symbols_cli_override = true;
+                }
+                let raw = rest
                     .get(i + 1)
                     .ok_or_else(|| "missing symbols after --symbols".to_owned())?;
                 for s in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -826,14 +1121,14 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
             }
             "--csv" => {
                 csv_path = Some(PathBuf::from(
-                    args.get(i + 1)
+                    rest.get(i + 1)
                         .ok_or_else(|| "missing path after --csv".to_owned())?,
                 ));
                 i += 1;
             }
             "--wal" => {
                 wal_path = Some(PathBuf::from(
-                    args.get(i + 1)
+                    rest.get(i + 1)
                         .ok_or_else(|| "missing path after --wal".to_owned())?,
                 ));
                 i += 1;
@@ -841,7 +1136,7 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
             "--demo-replay" => demo_replay = true,
             "--compat" => {
                 compat = Some(
-                    args.get(i + 1)
+                    rest.get(i + 1)
                         .ok_or_else(|| "missing value after --compat".to_owned())?
                         .clone(),
                 );
@@ -849,7 +1144,7 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
             }
             "--compat-apikey" => {
                 compat_apikey = Some(
-                    args.get(i + 1)
+                    rest.get(i + 1)
                         .ok_or_else(|| "missing key after --compat-apikey".to_owned())?
                         .clone(),
                 );
@@ -878,10 +1173,27 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
     let kite_bin = kite.bin_path().clone();
     let use_demo = demo_replay || symbols.is_empty();
     let mut engine = EngineState::new(mode, kite, wal, Warehouse::new(&wh_root), underlying);
+    let was_latched = engine.risk.is_kill_switch_tripped();
+    let mut risk_cfg = RiskConfig {
+        mode,
+        max_daily_loss_paise: max_daily_loss_inr.max(1).saturating_mul(100),
+        ..Default::default()
+    };
+    if let Some(ov) = max_order_value_inr {
+        risk_cfg.max_order_value_paise = ov.saturating_mul(100);
+    }
+    if let Some(se) = max_symbol_exposure_inr {
+        risk_cfg.max_symbol_exposure_paise = se.saturating_mul(100);
+    }
+    engine.risk = RiskKernel::new(risk_cfg);
+    if was_latched {
+        engine.risk.trigger_manual_kill_switch();
+    }
+    engine.audit_config.max_daily_loss_paise = max_daily_loss_inr.max(1).saturating_mul(100);
 
     if let Some(path) = csv_path {
         let fills = parse_console_csv(&path).map_err(|e| e.to_string())?;
-        engine.cached_audit = Some(run_audit(&fills, AuditConfig::default()));
+        engine.cached_audit = Some(run_audit(&fills, engine.audit_config));
     }
 
     // Seed initial tick immediately only in demo mode so L2 view is populated on first paint.

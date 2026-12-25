@@ -302,24 +302,30 @@ pub fn run_cli_with_options(args: &[String], opts: RunOptions) -> CliOutput {
                 "open_positions": 1
             })
         )),
-        ["portfolio", "positions"] => CliOutput::ok(format!(
-            "{}\n",
-            json!({
-                "net": [
-                    {
-                        "tradingsymbol": "NIFTY26DECFUT",
-                        "exchange": "NFO",
-                        "instrument_token": 13500162,
-                        "product": "NRML",
-                        "quantity": 25,
-                        "average_price": 24500,
-                        "last_price": 24540,
-                        "pnl": 1000
-                    }
-                ],
-                "day": []
-            })
-        )),
+        ["portfolio", "positions"] => {
+            let pnl_inr: i64 = std::env::var("MOCK_KITE_POSITIONS_PNL")
+                .ok()
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(1000);
+            CliOutput::ok(format!(
+                "{}\n",
+                json!({
+                    "net": [
+                        {
+                            "tradingsymbol": "NIFTY26DECFUT",
+                            "exchange": "NFO",
+                            "instrument_token": 13500162,
+                            "product": "NRML",
+                            "quantity": 25,
+                            "average_price": 24500,
+                            "last_price": 24540,
+                            "pnl": pnl_inr
+                        }
+                    ],
+                    "day": []
+                })
+            ))
+        }
         ["user", "margins"] => CliOutput::ok(format!(
             "{}\n",
             json!({
