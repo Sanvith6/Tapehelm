@@ -12,6 +12,8 @@ members = [
     "crates/th-mcp",
     "crates/th-store",
     "crates/th-compat",
+    "crates/th-dhan",
+    "crates/th-sync",
     "crates/th-server",
     "crates/th-cli",
 ]
@@ -44,12 +46,17 @@ th-audit = { path = "crates/th-audit" }
 th-mcp = { path = "crates/th-mcp" }
 th-store = { path = "crates/th-store" }
 th-compat = { path = "crates/th-compat" }
+th-dhan = { path = "crates/th-dhan" }
+th-sync = { path = "crates/th-sync" }
 th-server = { path = "crates/th-server" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 crc32fast = "1"
 sha2 = "0.10"
+hkdf = "0.12"
+chacha20poly1305 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "blocking"] }
 tempfile = "3"
 arrow-array = "53"
 arrow-schema = "53"

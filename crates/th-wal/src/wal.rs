@@ -48,6 +48,7 @@ pub struct ReplayResult {
 /// Append-only binary Write-Ahead Log writer with configurable [`SyncPolicy`]
 /// and rolling SHA-256 replay digest.
 pub struct WalWriter {
+    path: std::path::PathBuf,
     writer: BufWriter<File>,
     sync_policy: SyncPolicy,
     unsynced_frames: usize,
@@ -101,6 +102,7 @@ impl WalWriter {
 
         Ok((
             Self {
+                path: path.as_ref().to_path_buf(),
                 writer: BufWriter::with_capacity(256 * 1024, file),
                 sync_policy,
                 unsynced_frames: 0,
@@ -152,6 +154,12 @@ impl WalWriter {
         Ok(())
     }
 
+    /// Returns the filesystem path of this WAL file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Returns the next `seq_id` that will be assigned.
     #[must_use]
     pub const fn next_seq_id(&self) -> u64 {
@@ -163,6 +171,77 @@ impl WalWriter {
     pub fn current_hash(&self) -> [u8; 32] {
         self.hasher.clone().finalize().into()
     }
+}
+
+/// Reads up to `max_frames` verified raw binary WAL frames with `seq_id > after_seq_id`
+/// directly from `path`, returning `(tip_seq_id, raw_frames)`.
+pub fn read_raw_frames_after(
+    path: impl AsRef<Path>,
+    after_seq_id: u64,
+    max_frames: usize,
+) -> Result<(u64, Vec<Vec<u8>>), WalError> {
+    let file = File::open(path.as_ref())?;
+    let file_len = file.metadata()?.len();
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+
+    let mut offset: u64 = 0;
+    let mut expected_seq: u64 = 1;
+    let mut tip_seq_id: u64 = 0;
+    let mut hdr_buf = [0u8; HEADER_LEN];
+    let mut crc_buf = [0u8; TRAILER_LEN];
+    let mut payload = Vec::with_capacity(512);
+    let mut out = Vec::new();
+
+    while offset < file_len {
+        let remaining = file_len - offset;
+        if remaining < HEADER_LEN as u64 {
+            return Err(WalError::TruncatedFrame {
+                offset,
+                remaining: remaining as usize,
+            });
+        }
+        reader.read_exact(&mut hdr_buf)?;
+        let hdr = decode_header(&hdr_buf);
+        validate_header(&hdr, offset, expected_seq)?;
+
+        let payload_len = hdr.payload_len as usize;
+        let frame_size = (HEADER_LEN + payload_len + TRAILER_LEN) as u64;
+        if remaining < frame_size {
+            return Err(WalError::TruncatedFrame {
+                offset,
+                remaining: remaining as usize,
+            });
+        }
+        payload.resize(payload_len, 0);
+        reader.read_exact(&mut payload)?;
+        reader.read_exact(&mut crc_buf)?;
+
+        let stored_crc = decode_crc32(&crc_buf);
+        let actual_crc = frame_crc32(&hdr_buf, &payload);
+        if actual_crc != stored_crc {
+            return Err(WalError::MidStreamCorruption {
+                offset,
+                seq_id: Some(hdr.seq_id),
+                reason: format!(
+                    "crc32 mismatch: expected {stored_crc:#010x}, got {actual_crc:#010x}"
+                ),
+            });
+        }
+
+        tip_seq_id = hdr.seq_id;
+        if hdr.seq_id > after_seq_id && out.len() < max_frames {
+            let mut raw = Vec::with_capacity(HEADER_LEN + payload_len + TRAILER_LEN);
+            raw.extend_from_slice(&hdr_buf);
+            raw.extend_from_slice(&payload);
+            raw.extend_from_slice(&crc_buf);
+            out.push(raw);
+        }
+
+        offset += frame_size;
+        expected_seq = expected_seq.saturating_add(1);
+    }
+
+    Ok((tip_seq_id, out))
 }
 
 /// Strictly replays an entire WAL file into memory, returning both decoded records

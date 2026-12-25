@@ -17,6 +17,7 @@ th-risk.workspace = true
 th-kite.workspace = true
 th-audit.workspace = true
 th-store.workspace = true
+th-sync.workspace = true
 axum.workspace = true
 tokio.workspace = true
 rust-embed.workspace = true

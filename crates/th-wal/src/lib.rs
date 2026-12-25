@@ -11,6 +11,6 @@ pub use frame::{
     KIND_RISK_EVALUATED, KIND_SESSION_MARKER, KIND_TICK, MAX_PAYLOAD_LEN, TRAILER_LEN,
 };
 pub use wal::{
-    hash_to_hex, replay_from_path, replay_stream, RecoveryReport, ReplayResult, SyncPolicy,
-    WalWriter,
+    hash_to_hex, read_raw_frames_after, replay_from_path, replay_stream, RecoveryReport,
+    ReplayResult, SyncPolicy, WalWriter,
 };

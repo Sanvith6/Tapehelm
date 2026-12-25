@@ -1,10 +1,13 @@
-//! `th-server`: Localhost-only authenticated Axum server embedding the Tapehelm console.
+//! `th-server`: Localhost-only authenticated Axum server embedding the Tapehelm console
+//! and headless AEAD RPC router for split VPS/desktop operation.
 
 pub mod routes;
+pub mod rpc;
 pub mod security;
 pub mod state;
 
 pub use routes::{build_router, build_router_with_compat};
+pub use rpc::{build_daemon_router, RpcState};
 pub use security::{
     apply_security_headers, check_host_and_origin, constant_time_eq, generate_session_token,
     is_authorized, is_localhost_host, is_localhost_origin, ServerError,
