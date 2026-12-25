@@ -57,6 +57,9 @@ jobs:
       - name: Clippy (all targets, deny warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Pre-build mock-kite test fixture
+        run: cargo build -p th-mock-kite --bin mock-kite
+
       - name: Workspace tests (including 10k-op differential fuzz regression)
         run: cargo test --workspace
 

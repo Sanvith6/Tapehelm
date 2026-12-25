@@ -398,7 +398,14 @@ mod tests {
             assert_eq!(r1.final_state_hash, r2.final_state_hash);
             assert_eq!(f1, f2);
             assert!(f1 >= 1);
-            assert!(r1.p99_ns < 250_000, "p99_ns={} >= 250_000", r1.p99_ns);
+            // Enforce the strict 250us latency budget in release builds; debug builds on
+            // shared CI runners are unoptimized (`opt-level = 0`) and need headroom.
+            let max_p99_ns = if cfg!(debug_assertions) {
+                10_000_000
+            } else {
+                250_000
+            };
+            assert!(r1.p99_ns < max_p99_ns, "p99_ns={} >= {max_p99_ns}", r1.p99_ns);
         }
     }
 }
