@@ -27,17 +27,17 @@
 
 Indian retail systematic traders face two bad defaults: Python monoliths that suffer GIL and SQLite jitter while simulating fills at naive mid-prices without realistic statutory charges, and thin CLI/MCP wrappers that let scripts or AI agents accidentally dispatch live `--confirm` orders with no hard pre-trade risk kernel.
 
-**Tapehelm** replaces both with a single **`13.27 MB`** Apache-2.0 Rust binary built around Zerodha `kite-cli` v0.2.9/v0.2.10+ and DhanHQ API v2: fixed-point integer math (zero floats on the hot path), 5-level L2 depth slippage, post-April 2026 NSE/Zerodha statutory fees, a 26-byte CRC32 Write-Ahead Log, an embedded obsidian monochrome console, and a fail-closed AI risk kernel that physically blocks live mutations in safe modes.
+**Tapehelm** replaces both with a single **`16.94 MB`** Apache-2.0 Rust binary built around Zerodha `kite-cli` v0.2.9/v0.2.10+ and DhanHQ API v2: fixed-point integer math (zero floats on the hot path), 5-level L2 depth slippage with resting Limit/SL/Trailing-SL orders, post-April 2026 NSE/Zerodha statutory fees, a 26-byte CRC32 Write-Ahead Log, an embedded obsidian monochrome console, and a fail-closed AI risk kernel that physically blocks live mutations in safe modes.
 
-| Capability | Python Monoliths (e.g. OpenAlgo) | Raw CLI / MCP Wrappers | Tapehelm (`v0.1.0`) |
+| Capability | Python Monoliths (e.g. OpenAlgo) | Raw CLI / MCP Wrappers | Tapehelm (`v0.2.0`) |
 | --- | --- | --- | --- |
-| Isolated order hot-path `p99` | ~5–50 ms (GIL + ORM) | Network-bound | **`2.5–4.0 μs`** (`SyncPolicy::Never`) |
+| Isolated order hot-path `p99` | ~5–50 ms (GIL + ORM) | Network-bound | **`2.5–6.2 μs`** (`SyncPolicy::Never`) |
 | Price & P&L arithmetic | IEEE-754 `float` | Pass-through | Fixed-point `Price(i64)` (`0 paise` drift) |
-| Paper fill realism | LTP / mid-price | None | 5-level L2 depth walking + post-April 2026 statutory fees |
+| Paper fill realism | LTP / mid-price | None | 5-level L2 depth + resting Limit/SL/Trailing-SL + post-April 2026 fees |
 | AI / MCP safety model | Prompt discipline | Thin CLI forwarding | Fail-closed `READ_ONLY`/`PAPER_ONLY`, hard `--confirm` block |
 | Crash & replay integrity | SQLite WAL | None | 26-byte CRC32 binary WAL + SHA-256 parity (`494–679 MiB/s`) |
-| Historical warehouse | SQLite / CSV | None | Pure-Rust Zstd Parquet (DuckDB / Polars queryable) |
-| Deployment | Python venv + deps | Runtime scripts | Single `13.27 MB` binary w/ embedded obsidian UI |
+| Historical warehouse | SQLite / CSV | None | Pure-Rust Zstd Parquet + deterministic `replay --parquet` |
+| Deployment | Python venv + deps | Runtime scripts | Single `16.94 MB` binary w/ embedded obsidian UI & pure-Rust TLS |
 | License | Often GPL / AGPL | Varies | **Apache-2.0** |
 
 ---
@@ -108,13 +108,15 @@ NoLateEntries    14:30 IST    7/2       -Rs 8326.81      Rs 1864.41
 
 </details>
 
-### 2. 100,000-Tick Chaos Replay
+### 2. 100,000-Tick Chaos & Parquet Time-Machine Replay
 
 ```sh
 tapehelm replay --chaos all --ticks 100000
+tapehelm record --broker dhan --symbols NSE:RELIANCE --out data/
+tapehelm replay --parquet data/
 ```
 
-Runs `expiry-gamma-spike`, `rate-limit-429-storm`, and `ws-blackout-partial-race` (100k ticks each) in ~51–54 ms per scenario with deterministic SHA-256 state hashes.
+Runs `expiry-gamma-spike`, `rate-limit-429-storm`, and `ws-blackout-partial-race` (100k ticks each) in ~64–68 ms per scenario with deterministic SHA-256 state hashes, or replays any recorded Zstd Parquet file/partition directory byte-for-byte.
 
 ### 3. Local Obsidian Console & Opt-In OpenAlgo v1 Shim
 
@@ -133,25 +135,30 @@ tapehelm mcp config
 tapehelm mcp serve --mode paper-only
 ```
 
-### 5. Headless Split Mode (Encrypted ChaCha20-Poly1305 RPC + WAL Mirror)
+### 5. Headless Split Mode (Encrypted ChaCha20-Poly1305 RPC + Pure-Rust TLS)
 
 ```sh
-# On VPS (binds AEAD RPC at /rpc/v1/sync)
-tapehelm daemon --bind 127.0.0.1:7700 --broker kite --demo-replay
+# On VPS (pure-Rust rustls TLS + Protocol v2 AEAD RPC at /rpc/v1/sync)
+tapehelm daemon --bind 0.0.0.0:7700 --broker kite --tls-cert cert.pem --tls-key key.pem --demo-replay
 
-# On local desktop (read-only WAL mirror UI strictly on 127.0.0.1:7701)
-tapehelm connect --remote http://127.0.0.1:7700 --token <hex-token>
+# On local desktop (encrypted remote write-forwarding by default; add --read-only for mirror-only 403 mode)
+tapehelm connect --remote https://vps.example:7700 --token <hex-token>
 ```
 
-### 6. Python Strategy SDK (`abi3-py310`)
+### 6. Persistent Config (`tapehelm.toml`), Passive Guardian & Python SDK (`abi3-py310`)
 
 ```sh
+# Generate a safe commented config (rejects forbidden secret keys) & run read-only P&L guardian
+tapehelm init
+tapehelm watch --max-daily-loss 3000 --webhook https://hooks.example/alert
+
+# Python SDK (including Parquet Time-Machine replay)
 uv venv .venv
 PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 uvx maturin develop --manifest-path crates/th-py/Cargo.toml
 python examples/python/vwap_reclaim_strategy.py
 ```
 
-*(Shell completions: `tapehelm completions <bash|zsh|fish|powershell>` · Version: `tapehelm --version`)*
+*(Subcommand help: `tapehelm <subcommand> --help` · Shell completions: `tapehelm completions <bash|zsh|fish|powershell>` · Version: `tapehelm --version`)*
 
 ---
 
@@ -161,34 +168,28 @@ Measured on Windows x86_64 (`rustc 1.99.1`, `--release`, single-machine snapshot
 
 | Metric | Measured Result |
 | --- | --- |
-| Isolated order-only `p99` (`SyncPolicy::Never`, 10k consecutive orders) | **`2.5–4.0 μs`** (`p50 = 1.0–1.4 μs`) |
-| Tick-only ingestion (100k L2 ticks) | **`1.48–1.97M ticks/s`** (`p99 = 0.4–1.1 μs`) |
+| Isolated order-only `p99` (`SyncPolicy::Never`, 10k consecutive orders) | **`2.5–6.2 μs`** (`p50 = 1.0–1.4 μs`) |
+| Tick-only ingestion (100k L2 ticks) | **`1.09–1.97M ticks/s`** (`p99 = 0.4–1.1 μs`) |
 | Cold WAL replay (100k frames / `27.4 MB`, CRC32 + SHA-256) | **`494–679 MiB/s`** (`38.47–52.86 ms`) |
-| Differential fuzz endurance (`1,000,000 × 2` ops, `seed=2026`) | **`0 paise` drift** · `9.20s` · `sha256` match |
-| 15s concurrent soak (8 HTTP clients + OpenAlgo + 4 WS + hostile probes) | **`39,553` HTTP reqs**, **`0` `5xx`**, **`100,968` WS frames**, `relatch=true` |
+| Differential fuzz endurance (`1,000,000 × 2` ops, `seed=2026`, resting OMS) | **`0 paise` drift** · `25,592` resting orders · `sha256` match |
+| 15s concurrent soak (8 HTTP clients + OpenAlgo + 4 WS + hostile probes) | **`56,278` HTTP reqs**, **`0` `5xx`**, **`141,100` WS frames**, `relatch=true` |
 | Dual-process `daemon` + `connect` burst (200 RPCs + mid-stream kill/restart) | **`314 / 314` frames**, byte-identical WAL SHA-256 |
-| Automated tests | **`93` total verified** (`83` Rust + `5` UI + `3` Python SDK + `2` release soak) |
-| Safety invariants & binary footprint | **`0` Rust `unsafe`** · **`0` hot-path floats** · **`13.27 MB`** single binary |
+| Automated tests (`scripts/verify_all.ps1 -Full`) | **`112` total (`14/14` gates)** (`98` Rust + `7` UI + `1` live console + `4` Python + `2` soak) |
+| Safety invariants & binary footprint | **`0` Rust `unsafe`** · **`0` hot-path floats** · **`16.94 MB`** single binary |
 
-> **Pre-`v0.1.0` fuzzer catch:** Before tagging `v0.1.0`, `diff_fuzz` caught a real **2-paisa accounting drift** caused by rounding `mark * qty` and `avg_entry_price * qty` independently after multi-level sub-paisa VWAP fills. Switching `PaperLedger` to exact signed integer `cost_basis_paise` eliminated the drift completely (**`0 paise` across 2,000,000 fuzzed ops**). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+> **Pre-`v0.1.0` fuzzer catch:** Our differential fuzzer caught a real **2-paisa accounting drift** caused by rounding `mark * qty` and `avg_entry_price * qty` independently after multi-level sub-paisa VWAP fills. Switching `PaperLedger` to exact signed integer `cost_basis_paise` eliminated the drift completely (**`0 paise` across 1M×2 fuzzed ops including resting `Limit`/`SL`/`SL-M`/`TrailingSL` modify & cancel**). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ---
 
-## Honest `v0.1.0` Scope & `v0.2.0` Roadmap
+## What Shipped in `v0.2.0`
 
-### `v0.1.0` Boundaries
-- **`tapehelm connect`:** Operates as a **read-only encrypted WAL mirror** in the local UI (local order/kill-switch writes return `403`). Encrypted `/rpc/v1/sync` accepts remote RPCs directly.
-- **`--broker dhan`:** Live on `tapehelm doctor` and verified in `th-dhan`; `up` and `daemon` explicitly reject `--broker dhan` in `v0.1.0` and use `--broker kite`.
-- **OpenAlgo `cancelorder` / `cancelallorder`:** Instant-fill market-shim no-ops (no resting limit order book in `v0.1.0`).
-- **Reverse proxy guidance:** When running `daemon --bind 0.0.0.0 --compat openalgo-v1`, place it behind a TLS reverse proxy or WireGuard tunnel so OpenAlgo body `apikey` values never traverse plaintext HTTP.
-
-### `v0.2.0` Roadmap (Contributions Welcome)
-- [ ] Full order & kill-switch write forwarding in `tapehelm connect` UI proxy
-- [ ] Direct DhanHQ v2 streaming & console adapter on `up` / `daemon`
-- [ ] Resting limit order book (supporting real OpenAlgo `cancelorder` / `cancelallorder`)
-- [ ] Multi-symbol L2 selector & dynamic counterfactual threshold curves in `ui/`
-- [ ] Add `cargo-audit` to `.github/workflows/ci.yml`
-- [ ] Subcommand-aware `--help` and full flag shell completions
+- **Real OpenAlgo v1 Resting OMS (`th-compat` + `th-book`):** `LIMIT`, `SL`, `SL-M`, and `TRAILING_SL` resting orders with real `modifyorder`, `cancelorder` (`404` on unknown ID), `cancelallorder`, and `orderbook` states (`open`, `trigger pending`, `complete`, `cancelled`).
+- **4-Broker Auto-Detect CSV Audit & Exercised Options STT (`th-audit` + `th-book`):** Auto-detects Zerodha Console, Dhan, Fyers, and Upstox CSVs; applies post-April 1, 2026 **`0.15%` exercised options STT** (`FnoOptionsExercise`).
+- **Parquet Time-Machine Replay (`th-store` + `th-cli` + `th-py`):** Deterministic `tapehelm replay --parquet <file-or-dir>` and Python `ReplayRunner.run_parquet()`.
+- **Encrypted Remote Write-Forwarding (`th-sync` + `th-server` + `th-cli`):** `tapehelm connect` forwards order, modify, cancel, and kill-switch actions over AEAD `/rpc/v1/sync` by default (opt into mirror-only `403` mode with `--read-only`).
+- **Live DhanHQ v2 Read-Only Feed (`th-dhan` + `th-cli`):** `--broker dhan` live polling feed on `up --symbols` and `record` (strictly `READ_ONLY`/`PAPER_ONLY`, `0` live `POST /orders`).
+- **Production VPS Hardening (`th-sync` Protocol v2 + Pure-Rust TLS):** 64-bit `session_id` with per-session HKDF-SHA256 subkeys, true LRU session eviction, `tokio-rustls` (`ring`, zero OpenSSL) via `--tls-cert`/`--tls-key`, and fail-closed non-loopback `--compat openalgo-v1` guard.
+- **Persistent Config, Guardian & UI (`th-cli` + `ui/`):** `tapehelm.toml` (zero-float, rejects secret keys), `tapehelm init`, subcommand `--help`, passive read-only `tapehelm watch`, multi-symbol L2 switcher, 120-tick LTP/VWAP sparkline, and dynamic counterfactual audit curve.
 
 ---
 

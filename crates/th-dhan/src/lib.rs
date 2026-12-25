@@ -2,6 +2,10 @@
 //!
 //! Secrets (`DHAN_ACCESS_TOKEN`) are never logged, serialized, or written to disk.
 
+pub mod stream;
+
+pub use stream::{parse_dhan_depth_payload, DhanStreamHandle, DhanStreamKiller};
+
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -235,7 +239,7 @@ impl DhanAdapter {
         })
     }
 
-    fn get_json(&self, path: &str, bucket: DhanBucket) -> Result<Value, DhanError> {
+    pub(crate) fn get_json(&self, path: &str, bucket: DhanBucket) -> Result<Value, DhanError> {
         if let Ok(mut p) = self.pacer.lock() {
             p.acquire(bucket);
         }

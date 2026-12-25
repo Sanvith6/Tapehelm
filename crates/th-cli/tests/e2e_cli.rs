@@ -74,7 +74,7 @@ fn cli_version_completions_doctor_audit_replay_record_and_archive() {
     for flag in ["--version", "-V"] {
         let out = Command::new(&bin).arg(flag).output().unwrap();
         assert_eq!(out.status.code(), Some(0));
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tapehelm 0.1.0");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tapehelm 0.2.0");
     }
 
     // completions for all 4 shells
@@ -426,19 +426,14 @@ async fn fix2_cli_usage_exit2_missing_kite_dhan_guard_live_symbols_and_mirror_re
         "expected actionable guidance, got: {miss_err}"
     );
 
-    // 3. `--broker dhan` rejected honestly on `up` and `daemon`.
-    for sub in ["up", "daemon"] {
-        let out = Command::new(&bin)
-            .args([sub, "--broker", "dhan"])
-            .output()
-            .unwrap();
-        assert_ne!(out.status.code(), Some(0), "sub={sub}");
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            err.contains("deferred to v0.2"),
-            "sub={sub} unexpected stderr: {err}"
-        );
-    }
+    // 3. `--broker dhan --symbols ...` fails closed cleanly when DHAN_ACCESS_TOKEN is unset.
+    let dhan_missing = Command::new(&bin)
+        .env_remove("DHAN_ACCESS_TOKEN")
+        .args(["up", "--broker", "dhan", "--symbols", "NSE:INFY"])
+        .output()
+        .unwrap();
+    assert_ne!(dhan_missing.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&dhan_missing.stderr).contains("DHAN_ACCESS_TOKEN"));
 
     // 4. `up --symbols NSE:INFY` (no --demo-replay) spawns live StreamHandle ticks.
     let up_wal = tmp.path().join("up_live.wal");
@@ -490,12 +485,13 @@ async fn fix2_cli_usage_exit2_missing_kite_dhan_guard_live_symbols_and_mirror_re
     let _ = up_child.wait();
     assert!(got_live_tick, "`up --symbols NSE:INFY` did not ingest live ticks");
 
-    // 5. `connect` operates as read-only WAL mirror and rejects local order/kill-switch mutations.
+    // 5. `connect --read-only` operates as read-only WAL mirror and rejects local mutations with 403.
     let mirror_wal = tmp.path().join("mirror_ro.wal");
     let mut proxy = Command::new(&bin)
         .env("TAPEHELM_KITE_BIN", &mk)
         .args([
             "connect",
+            "--read-only",
             "--remote",
             "http://127.0.0.1:1",
             "--token",
@@ -534,7 +530,7 @@ async fn fix2_cli_usage_exit2_missing_kite_dhan_guard_live_symbols_and_mirror_re
         .await
         .unwrap();
     assert_eq!(ord_resp.status().as_u16(), 403);
-    assert!(ord_resp.text().await.unwrap().contains("read-only WAL mirror"));
+    assert!(ord_resp.text().await.unwrap().contains("connect --read-only"));
 
     let ks_resp = client
         .post(format!("{p_base}/api/risk/kill-switch"))
@@ -543,7 +539,7 @@ async fn fix2_cli_usage_exit2_missing_kite_dhan_guard_live_symbols_and_mirror_re
         .await
         .unwrap();
     assert_eq!(ks_resp.status().as_u16(), 403);
-    assert!(ks_resp.text().await.unwrap().contains("read-only WAL mirror"));
+    assert!(ks_resp.text().await.unwrap().contains("connect --read-only"));
 
     let _ = proxy.kill();
     let _ = proxy.wait();
@@ -759,4 +755,248 @@ async fn sprint5b_init_config_subcommand_help_and_watch_webhook_e2e() {
         &r.event,
         th_core::Event::SessionMarker { note } if note.starts_with("WATCH_ALERT:DAILY_LOSS:")
     )));
+}
+
+#[tokio::test]
+async fn sprint5c_parquet_replay_connect_write_forwarding_and_dhan_live_feed() {
+    let tmp = TempDir::new().unwrap();
+    let bin = tapehelm_bin();
+    let mk = mock_kite_bin();
+
+    // 1. `record` -> `replay --parquet` twice yields byte-identical SHA-256.
+    let rec_dir = tmp.path().join("wh");
+    let rec_out = Command::new(&bin)
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .env("MOCK_KITE_STREAM_COUNT", "12")
+        .args([
+            "record",
+            "--symbols",
+            "NSE:INFY",
+            "--max-ticks",
+            "12",
+            "--out-dir",
+            rec_dir.to_str().unwrap(),
+            "--wal",
+            tmp.path().join("rec.wal").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(rec_out.status.success(), "record failed: {}", String::from_utf8_lossy(&rec_out.stderr));
+
+    let ticks_dir = rec_dir.join("ticks");
+    let r1 = Command::new(&bin)
+        .args(["replay", "--parquet", ticks_dir.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    let r2 = Command::new(&bin)
+        .args(["replay", "--parquet", ticks_dir.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(r1.status.success() && r2.status.success());
+    let j1: Value = serde_json::from_slice(&r1.stdout).unwrap();
+    let j2: Value = serde_json::from_slice(&r2.stdout).unwrap();
+    assert_eq!(j1["ticks"], 12);
+    assert_eq!(j1["sha256"], j2["sha256"]);
+
+    // 2. `connect` write-forwarding: place, cancel, and kill-switch forward to `daemon` & mirror back.
+    let daemon_wal = tmp.path().join("daemon_v2.wal");
+    let mirror_wal = tmp.path().join("mirror_v2.wal");
+    let mut daemon = Command::new(&bin)
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .args([
+            "daemon",
+            "--bind",
+            "127.0.0.1:0",
+            "--broker",
+            "kite",
+            "--mode",
+            "paper-only",
+            "--wal",
+            daemon_wal.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut d_out = BufReader::new(daemon.stdout.take().unwrap());
+    let (mut d_url, mut d_tok) = (String::new(), String::new());
+    for _ in 0..5 {
+        let mut line = String::new();
+        if d_out.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        if let Some(u) = line.split_whitespace().find(|w| w.starts_with("http://127.0.0.1:")) {
+            d_url = u.to_owned();
+        }
+        if let Some(t) = line.trim().strip_prefix("token=") {
+            d_tok = t.to_owned();
+            break;
+        }
+    }
+    assert!(!d_url.is_empty() && !d_tok.is_empty());
+
+    let mut proxy = Command::new(&bin)
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .args([
+            "connect",
+            "--remote",
+            &d_url,
+            "--token",
+            &d_tok,
+            "--port",
+            "0",
+            "--mirror-wal",
+            mirror_wal.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut p_out = BufReader::new(proxy.stdout.take().unwrap());
+    let mut p_line = String::new();
+    p_out.read_line(&mut p_line).unwrap();
+    let p_url = p_line
+        .split_whitespace()
+        .find(|w| w.starts_with("http://127.0.0.1:"))
+        .expect("missing connect url")
+        .to_owned();
+    let (p_base, p_tok) = p_url.split_once("/#token=").unwrap();
+
+    let client = reqwest::Client::new();
+    // Wait briefly for initial tick sync so resting LIMIT order has book liquidity on daemon.
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+
+    // Place resting LIMIT order through connect -> remote daemon.
+    let place = client
+        .post(format!("{p_base}/api/paper/order"))
+        .header("Authorization", format!("Bearer {p_tok}"))
+        .json(&json!({
+            "exchange": "NFO",
+            "symbol": "NIFTY26DECCE",
+            "side": "BUY",
+            "order_type": "LIMIT",
+            "product": "NRML",
+            "quantity": 2,
+            "limit_price": "10.00",
+            "client_order_id": "fwd-lim-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(place.status().as_u16(), 200);
+    let pv: Value = place.json().await.unwrap();
+    assert_eq!(pv["status"], "open");
+
+    // Cancel through connect -> remote daemon.
+    let can = client
+        .post(format!("{p_base}/api/paper/order/fwd-lim-1/cancel"))
+        .header("Authorization", format!("Bearer {p_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(can.status().as_u16(), 200);
+    let cv: Value = can.json().await.unwrap();
+    assert_eq!(cv["status"], "cancelled");
+
+    // Trip kill switch through connect -> remote daemon.
+    let ks = client
+        .post(format!("{p_base}/api/risk/kill-switch"))
+        .header("Authorization", format!("Bearer {p_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ks.status().as_u16(), 200);
+
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    let _ = proxy.kill();
+    let _ = proxy.wait();
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+
+    let d_rep = th_wal::replay_from_path(&daemon_wal).unwrap();
+    let m_rep = th_wal::replay_from_path(&mirror_wal).unwrap();
+    assert_eq!(m_rep.records.len(), d_rep.records.len());
+    assert_eq!(
+        th_wal::hash_to_hex(&m_rep.replay_hash),
+        th_wal::hash_to_hex(&d_rep.replay_hash)
+    );
+    assert!(d_rep.records.iter().any(|r| matches!(
+        &r.event,
+        th_core::Event::SessionMarker { note } if note == "KILL_SWITCH:LATCHED"
+    )));
+
+    // 3. Offline mock DhanHQ v2 server: `record --broker dhan` ingests live ticks, 0 POST /orders!
+    let post_orders = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let po_clone = std::sync::Arc::clone(&post_orders);
+    let dhan_mock = axum::Router::new()
+        .route(
+            "/marketfeed/quote",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "data": [{
+                        "security_id": 1333,
+                        "last_price": "1520.50",
+                        "last_quantity": 10,
+                        "volume": 5000,
+                        "oi": 1000,
+                        "depth": {
+                            "buy": [{ "price": "1520.00", "quantity": 50, "orders": 2 }],
+                            "sell": [{ "price": "1521.00", "quantity": 40, "orders": 2 }]
+                        }
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/orders",
+            axum::routing::post(move || {
+                po_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }
+            }),
+        );
+    let dl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dport = dl.local_addr().unwrap().port();
+    let dhan_srv = tokio::spawn(async move {
+        let _ = axum::serve(dl, dhan_mock).await;
+    });
+
+    let dhan_out_dir = tmp.path().join("dhan_wh");
+    let dhan_wal = tmp.path().join("dhan.wal");
+    let dhan_url = format!("http://127.0.0.1:{dport}");
+    let dhan_out_str = dhan_out_dir.to_str().unwrap().to_owned();
+    let dhan_wal_str = dhan_wal.to_str().unwrap().to_owned();
+    let bin_c = bin.clone();
+    let drec = tokio::task::spawn_blocking(move || {
+        Command::new(bin_c)
+            .env("TAPEHELM_DHAN_BASE_URL", dhan_url)
+            .env("DHAN_ACCESS_TOKEN", "offline-mock-jwt")
+            .args([
+                "record",
+                "--broker",
+                "dhan",
+                "--symbols",
+                "NSE_EQ:1333",
+                "--max-ticks",
+                "2",
+                "--out-dir",
+                &dhan_out_str,
+                "--wal",
+                &dhan_wal_str,
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    dhan_srv.abort();
+
+    assert!(
+        drec.status.success(),
+        "dhan record failed: stderr={}",
+        String::from_utf8_lossy(&drec.stderr)
+    );
+    assert_eq!(post_orders.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let d_ticks = th_store::read_ticks_parquet_path(dhan_out_dir.join("ticks")).unwrap();
+    assert_eq!(d_ticks.len(), 2);
+    assert_eq!(d_ticks[0].instrument_token.0, 1333);
 }

@@ -12,7 +12,7 @@ pub struct PaperOrderDto {
     pub symbol: String,
     /// Buy or sell side.
     pub side: Side,
-    /// Order type (`Market`/`Limit`).
+    /// Order type (`Market`/`Limit`/`Sl`/`Slm`).
     pub order_type: OrderType,
     /// Margin/settlement product.
     pub product: Product,
@@ -20,6 +20,18 @@ pub struct PaperOrderDto {
     pub qty: Qty,
     /// Optional limit price.
     pub limit_price: Option<Price>,
+    /// Optional trigger price (for `SL` / `SL-M` / `TRAILING_SL`).
+    #[serde(default)]
+    pub trigger_price: Option<Price>,
+    /// Optional trailing offset (for `TRAILING_SL`).
+    #[serde(default)]
+    pub trailing_offset: Option<Price>,
+    /// Optional explicit order type label (e.g., `"TRAILING_SL"`).
+    #[serde(default)]
+    pub order_type_label: Option<String>,
+    /// Optional operator thesis note.
+    #[serde(default)]
+    pub note: Option<String>,
     /// Optional idempotency key.
     pub client_order_id: Option<String>,
 }
@@ -38,6 +50,22 @@ pub enum SyncRequest {
     },
     /// Submit a paper order strictly to the remote headless `RiskKernel` + `L2Matcher`.
     SubmitPaperOrder(PaperOrderDto),
+    /// Cancel a resting paper order on the remote daemon.
+    CancelPaperOrder {
+        /// Order ID or client order ID.
+        order_id: String,
+    },
+    /// Modify a resting paper order on the remote daemon.
+    ModifyPaperOrder {
+        /// Order ID or client order ID.
+        order_id: String,
+        /// Optional replacement quantity.
+        qty: Option<i64>,
+        /// Optional replacement limit price in paise (`* 100` to `Price` raw `e4`).
+        limit_price_paise: Option<i64>,
+        /// Optional replacement trigger price in paise (`* 100` to `Price` raw `e4`).
+        trigger_price_paise: Option<i64>,
+    },
     /// Latch the remote daemon's manual kill switch immediately.
     TripKillSwitch,
 }
@@ -63,7 +91,7 @@ pub enum SyncResponse {
         /// Contiguous raw binary frames (`[0..30+N]`).
         raw_frames: Vec<Vec<u8>>,
     },
-    /// Result of `SubmitPaperOrder` or `TripKillSwitch`.
+    /// Result of order submission, cancellation, modification, or kill-switch trip.
     OrderResult {
         /// `true` if allowed by `RiskKernel`.
         verdict_allowed: bool,

@@ -32,6 +32,7 @@ pub fn build_router_with_compat(state: AppState, compat_v1: Option<Router>) -> R
         .route("/paper", get(api_paper))
         .route("/paper/order", post(api_paper_order))
         .route("/paper/order/:order_id/cancel", post(api_cancel_paper_order))
+        .route("/paper/order/:order_id/modify", post(api_modify_paper_order))
         .route("/risk/kill-switch", post(api_kill_switch))
         .route("/risk/feed", get(api_risk_feed))
         .route("/gex", get(api_gex))
@@ -315,35 +316,49 @@ async fn api_paper_order(
         _ => None,
     };
 
-    let result = {
-        let Ok(mut guard) = state.engine.lock() else {
+    let (params, meta) = (
+        PaperOrderParams {
+            symbol: req.symbol,
+            exchange: req.exchange,
+            side,
+            order_type,
+            product,
+            qty,
+            limit_price,
+            client_order_id: req.client_order_id,
+        },
+        ExtendedOrderMeta {
+            order_type_label: Some(order_type_label),
+            trigger_price,
+            trailing_offset,
+            note: req.note,
+        },
+    );
+
+    let forwarder = {
+        let Ok(guard) = state.engine.lock() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
         };
         if guard.read_only_mirror {
             return (
                 StatusCode::FORBIDDEN,
-                "connect mode is a read-only WAL mirror in v0.1.0; submit paper orders on the remote daemon",
+                "connect --read-only mirror rejects local order mutations; omit --read-only to forward to remote daemon",
             )
                 .into_response();
         }
-        guard.submit_extended_paper_order(
-            PaperOrderParams {
-                symbol: req.symbol,
-                exchange: req.exchange,
-                side,
-                order_type,
-                product,
-                qty,
-                limit_price,
-                client_order_id: req.client_order_id,
-            },
-            ExtendedOrderMeta {
-                order_type_label: Some(order_type_label),
-                trigger_price,
-                trailing_offset,
-                note: req.note,
-            },
-        )
+        guard.remote_forwarder.clone()
+    };
+
+    let result = if let Some(fwd) = forwarder {
+        tokio::task::spawn_blocking(move || fwd.submit_order(&params, &meta))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|inner| inner)
+    } else {
+        let Ok(mut guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        guard.submit_extended_paper_order(params, meta)
     };
 
     match result {
@@ -364,26 +379,39 @@ async fn api_cancel_paper_order(
     if validate_param("order_id", &order_id).is_err() {
         return (StatusCode::BAD_REQUEST, "invalid order_id").into_response();
     }
-    let res = {
-        let Ok(mut guard) = state.engine.lock() else {
+    let forwarder = {
+        let Ok(guard) = state.engine.lock() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
         };
         if guard.read_only_mirror {
             return (
                 StatusCode::FORBIDDEN,
-                "connect mode is a read-only WAL mirror in v0.1.0; cancel orders on the remote daemon",
+                "connect --read-only mirror rejects order cancellation; omit --read-only to forward to remote daemon",
             )
                 .into_response();
         }
-        guard.cancel_open_order(&order_id)
+        guard.remote_forwarder.clone()
     };
-    match res {
-        Ok(cancelled) => {
-            let payload = json!({
+    let res = if let Some(fwd) = forwarder {
+        let oid = order_id.clone();
+        tokio::task::spawn_blocking(move || fwd.cancel_order(&oid))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|inner| inner)
+    } else {
+        let Ok(mut guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        guard.cancel_open_order(&order_id).map(|cancelled| {
+            json!({
                 "status": "cancelled",
                 "order_id": cancelled.order_id,
                 "client_order_id": cancelled.client_order_id
-            });
+            })
+        })
+    };
+    match res {
+        Ok(payload) => {
             let _ = state
                 .events_tx
                 .send(json!({ "type": "PaperUpdate", "data": payload }).to_string());
@@ -393,18 +421,105 @@ async fn api_cancel_paper_order(
     }
 }
 
-async fn api_kill_switch(State(state): State<AppState>) -> Response {
-    {
-        let Ok(mut guard) = state.engine.lock() else {
+#[derive(Debug, Deserialize)]
+struct ModifyOrderRequest {
+    quantity: Option<i64>,
+    limit_price: Option<String>,
+    trigger_price: Option<String>,
+}
+
+async fn api_modify_paper_order(
+    State(state): State<AppState>,
+    Path(order_id): Path<String>,
+    Json(req): Json<ModifyOrderRequest>,
+) -> Response {
+    if validate_param("order_id", &order_id).is_err() {
+        return (StatusCode::BAD_REQUEST, "invalid order_id").into_response();
+    }
+    let new_qty = match req.quantity {
+        Some(q) => match Qty::new_positive(q) {
+            Ok(v) => Some(v),
+            Err(_) => return (StatusCode::BAD_REQUEST, "quantity must be positive").into_response(),
+        },
+        None => None,
+    };
+    let new_limit = match req.limit_price.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => match Price::from_decimal_str(raw) {
+            Ok(p) => Some(p),
+            Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        },
+        _ => None,
+    };
+    let new_trigger = match req.trigger_price.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => match Price::from_decimal_str(raw) {
+            Ok(p) => Some(p),
+            Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        },
+        _ => None,
+    };
+    let forwarder = {
+        let Ok(guard) = state.engine.lock() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
         };
         if guard.read_only_mirror {
             return (
                 StatusCode::FORBIDDEN,
-                "connect mode is a read-only WAL mirror in v0.1.0; trip the kill switch on the remote daemon",
+                "connect --read-only mirror rejects order modification; omit --read-only to forward to remote daemon",
             )
                 .into_response();
         }
+        guard.remote_forwarder.clone()
+    };
+    let res = if let Some(fwd) = forwarder {
+        let oid = order_id.clone();
+        tokio::task::spawn_blocking(move || fwd.modify_order(&oid, new_qty, new_limit, new_trigger))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|inner| inner)
+    } else {
+        let Ok(mut guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        guard.modify_open_order(&order_id, new_qty, new_limit, new_trigger, None)
+    };
+    match res {
+        Ok(val) => {
+            let _ = state
+                .events_tx
+                .send(json!({ "type": "PaperUpdate", "data": val }).to_string());
+            Json(val).into_response()
+        }
+        Err(msg) if msg.contains("not found") => (StatusCode::NOT_FOUND, msg).into_response(),
+        Err(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+    }
+}
+
+async fn api_kill_switch(State(state): State<AppState>) -> Response {
+    let forwarder = {
+        let Ok(guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        if guard.read_only_mirror {
+            return (
+                StatusCode::FORBIDDEN,
+                "connect --read-only mirror rejects kill-switch mutation; omit --read-only to forward to remote daemon",
+            )
+                .into_response();
+        }
+        guard.remote_forwarder.clone()
+    };
+    if let Some(fwd) = forwarder {
+        let res = tokio::task::spawn_blocking(move || fwd.trip_kill_switch())
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|inner| inner);
+        if let Err(msg) = res {
+            return (StatusCode::BAD_GATEWAY, msg).into_response();
+        }
+    } else {
+        let Ok(mut guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
         if let Err(msg) = guard.trip_manual_kill_switch() {
             return (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response();
         }

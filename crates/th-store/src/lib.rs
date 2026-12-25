@@ -13,6 +13,6 @@ pub use greeks::{
     solve_iv, ChainGexReport, OptionGreeks, StrikeGexRow,
 };
 pub use warehouse::{
-    count_parquet_rows, read_candles_parquet, read_ticks_parquet, StoreError, Warehouse,
-    WarehouseStats,
+    count_parquet_rows, read_candles_parquet, read_ticks_parquet, read_ticks_parquet_path,
+    StoreError, Warehouse, WarehouseStats,
 };

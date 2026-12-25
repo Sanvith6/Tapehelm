@@ -74,6 +74,21 @@ class TapehelmSdkTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             runner.run_chaos("nonexistent-scenario", ticks=10, seed=1, strategy=RecordingStrategy())
 
+    def test_run_parquet_is_deterministic(self) -> None:
+        import tempfile
+
+        runner = tapehelm.ReplayRunner()
+        with tempfile.TemporaryDirectory() as td:
+            pq_path = runner.write_sample_parquet(td, ticks=40, seed=2026)
+            s1 = RecordingStrategy()
+            s2 = RecordingStrategy()
+            r1 = runner.run_parquet(pq_path, strategy=s1)
+            r2 = runner.run_parquet(pq_path, strategy=s2)
+            self.assertEqual(r1.ticks, 40)
+            self.assertEqual(r1.final_state_hash, r2.final_state_hash)
+            self.assertEqual(r1.fills, r2.fills)
+            self.assertEqual(r1.fills, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

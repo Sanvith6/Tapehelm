@@ -1,8 +1,8 @@
 //! Wire-exact OpenAlgo v1 Axum sub-router mounted at `/api/v1`.
 //!
-//! Every mutating endpoint (`placeorder`, `closeposition`) routes strictly through
-//! [`th_server::EngineState::submit_paper_order`] (`RiskKernel` -> `L2Matcher` ->
-//! `PaperLedger` -> `WalWriter`) and NEVER invokes live `kite --confirm`.
+//! Every mutating endpoint (`placeorder`, `modifyorder`, `cancelorder`, `cancelallorder`,
+//! `closeposition`) routes strictly through [`th_server::EngineState`] (`RiskKernel` ->
+//! `L2Matcher` -> `PaperLedger` -> `WalWriter`) and NEVER invokes live `kite --confirm`.
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use th_core::{OrderType, Price, Product, Qty, Side};
 use th_kite::{parse_product, parse_side, validate_param};
-use th_server::{constant_time_eq, AppState, PaperOrderParams};
+use th_server::{constant_time_eq, AppState, ExtendedOrderMeta, PaperOrderParams};
 
 /// Shared configuration for the OpenAlgo v1 compatibility shim.
 #[derive(Clone)]
@@ -38,6 +38,7 @@ pub fn build_openalgo_router(app: AppState, apikey: String) -> Router {
         .route("/ping", post(handle_ping))
         .route("/analyzer", post(handle_analyzer))
         .route("/placeorder", post(handle_placeorder))
+        .route("/modifyorder", post(handle_modifyorder))
         .route("/cancelorder", post(handle_cancelorder))
         .route("/cancelallorder", post(handle_cancelallorder))
         .route("/closeposition", post(handle_closeposition))
@@ -159,11 +160,11 @@ async fn handle_placeorder(State(state): State<CompatState>, Json(body): Json<Va
         .and_then(Value::as_str)
         .unwrap_or("MARKET")
         .to_ascii_uppercase();
-    let order_type = match pricetype.as_str() {
-        "MARKET" => OrderType::Market,
-        "LIMIT" => OrderType::Limit,
-        "SL" => OrderType::Sl,
-        "SL-M" | "SLM" => OrderType::Slm,
+    let (order_type, label) = match pricetype.as_str() {
+        "MARKET" => (OrderType::Market, "MARKET"),
+        "LIMIT" => (OrderType::Limit, "LIMIT"),
+        "SL" => (OrderType::Sl, "SL"),
+        "SL-M" | "SLM" => (OrderType::Slm, "SL-M"),
         _ => return err_json("invalid pricetype"),
     };
 
@@ -174,6 +175,14 @@ async fn handle_placeorder(State(state): State<CompatState>, Json(body): Json<Va
     };
 
     let limit_price = match body.get("price") {
+        Some(Value::Null) | None => None,
+        Some(v) => match parse_flex_price(v) {
+            Ok(p) if p.raw() > 0 => Some(p),
+            Ok(_) => None,
+            Err(e) => return err_json(&e),
+        },
+    };
+    let trigger_price = match body.get("trigger_price") {
         Some(Value::Null) | None => None,
         Some(v) => match parse_flex_price(v) {
             Ok(p) if p.raw() > 0 => Some(p),
@@ -196,18 +205,115 @@ async fn handle_placeorder(State(state): State<CompatState>, Json(body): Json<Va
         let Ok(mut guard) = state.app.engine.lock() else {
             return err_json("engine lock poisoned");
         };
-        guard.submit_paper_order(PaperOrderParams {
-            symbol: symbol.to_owned(),
-            exchange: exchange.to_owned(),
-            side,
-            order_type,
-            product,
-            qty,
-            limit_price,
-            client_order_id: Some(cid.clone()),
-        })
+        guard.submit_extended_paper_order(
+            PaperOrderParams {
+                symbol: symbol.to_owned(),
+                exchange: exchange.to_owned(),
+                side,
+                order_type,
+                product,
+                qty,
+                limit_price,
+                client_order_id: Some(cid.clone()),
+            },
+            ExtendedOrderMeta {
+                order_type_label: Some(label.to_owned()),
+                trigger_price,
+                trailing_offset: None,
+                note: body.get("note").and_then(Value::as_str).map(str::to_owned),
+            },
+        )
     };
 
+    match res {
+        Ok(val) => {
+            let _ = state
+                .app
+                .events_tx
+                .send(json!({ "type": "PaperUpdate", "data": val }).to_string());
+            let st = val["status"].as_str().unwrap_or("");
+            if st == "blocked" {
+                let rule = val["rule"].as_str().unwrap_or("RISK");
+                let reason = val["reason"].as_str().unwrap_or("blocked");
+                return Json(json!({
+                    "status": "error",
+                    "message": format!("BLOCKED [{rule}]: {reason}")
+                }))
+                .into_response();
+            }
+            let order_status = match st {
+                "open" if matches!(label, "SL" | "SL-M") => "trigger pending",
+                "open" | "partial" => "open",
+                _ => "complete",
+            };
+            Json(json!({
+                "status": "success",
+                "orderid": cid,
+                "mode": "analyze",
+                "order_status": order_status
+            }))
+            .into_response()
+        }
+        Err(msg) => err_json(&msg),
+    }
+}
+
+async fn handle_modifyorder(State(state): State<CompatState>, Json(body): Json<Value>) -> Response {
+    if let Err(r) = verify_apikey(&body, &state.apikey) {
+        return r;
+    }
+    let Some(orderid) = body
+        .get("orderid")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return err_json("missing orderid");
+    };
+    if let Some(sym) = body.get("symbol").and_then(Value::as_str) {
+        if validate_param("symbol", sym).is_err() {
+            return err_json("invalid symbol");
+        }
+    }
+    if let Some(exch) = body.get("exchange").and_then(Value::as_str) {
+        if validate_param("exchange", exch).is_err() {
+            return err_json("invalid exchange");
+        }
+    }
+    let new_qty = match body.get("quantity") {
+        Some(Value::Null) | None => None,
+        Some(v) => match parse_flex_qty(v) {
+            Ok(q) => Some(q),
+            Err(e) => return err_json(&e),
+        },
+    };
+    let new_limit = match body.get("price") {
+        Some(Value::Null) | None => None,
+        Some(v) => match parse_flex_price(v) {
+            Ok(p) if p.raw() > 0 => Some(p),
+            Ok(_) => None,
+            Err(e) => return err_json(&e),
+        },
+    };
+    let new_trigger = match body.get("trigger_price") {
+        Some(Value::Null) | None => None,
+        Some(v) => match parse_flex_price(v) {
+            Ok(p) if p.raw() > 0 => Some(p),
+            Ok(_) => None,
+            Err(e) => return err_json(&e),
+        },
+    };
+    let new_type = body
+        .get("pricetype")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+
+    let res = {
+        let Ok(mut guard) = state.app.engine.lock() else {
+            return err_json("engine lock poisoned");
+        };
+        guard.modify_open_order(orderid, new_qty, new_limit, new_trigger, new_type)
+    };
     match res {
         Ok(val) => {
             let _ = state
@@ -225,11 +331,20 @@ async fn handle_placeorder(State(state): State<CompatState>, Json(body): Json<Va
             }
             Json(json!({
                 "status": "success",
-                "orderid": cid,
+                "orderid": orderid,
+                "order_status": val["order_status"],
                 "mode": "analyze"
             }))
             .into_response()
         }
+        Err(msg) if msg.contains("not found") => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "status": "error",
+                "message": "Order not found"
+            })),
+        )
+            .into_response(),
         Err(msg) => err_json(&msg),
     }
 }
@@ -238,16 +353,42 @@ async fn handle_cancelorder(State(state): State<CompatState>, Json(body): Json<V
     if let Err(r) = verify_apikey(&body, &state.apikey) {
         return r;
     }
-    let orderid = body
+    let Some(orderid) = body
         .get("orderid")
         .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    Json(json!({
-        "status": "success",
-        "orderid": orderid,
-        "mode": "analyze"
-    }))
-    .into_response()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return err_json("missing orderid");
+    };
+    let res = {
+        let Ok(mut guard) = state.app.engine.lock() else {
+            return err_json("engine lock poisoned");
+        };
+        guard.cancel_open_order(orderid)
+    };
+    match res {
+        Ok(cancelled) => {
+            let _ = state.app.events_tx.send(
+                json!({ "type": "PaperUpdate", "cancelled": cancelled.client_order_id })
+                    .to_string(),
+            );
+            Json(json!({
+                "status": "success",
+                "orderid": orderid,
+                "order_status": "cancelled",
+                "mode": "analyze"
+            }))
+            .into_response()
+        }
+        Err(_) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "status": "error",
+                "message": "Order not found"
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn handle_cancelallorder(
@@ -257,10 +398,57 @@ async fn handle_cancelallorder(
     if let Err(r) = verify_apikey(&body, &state.apikey) {
         return r;
     }
+    let filter_strategy = body
+        .get("strategy")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| format!("oa_{s}_"));
+    let filter_symbol = body
+        .get("symbol")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+
+    let (canceled_orders, failed): (Vec<String>, Vec<Value>) = {
+        let Ok(mut guard) = state.app.engine.lock() else {
+            return err_json("engine lock poisoned");
+        };
+        let ids: Vec<String> = guard
+            .open_orders
+            .iter()
+            .filter(|o| {
+                let strat_ok = match filter_strategy.as_deref() {
+                    Some(p) => o.client_order_id.starts_with(p),
+                    None => true,
+                };
+                let sym_ok = match filter_symbol.as_deref() {
+                    Some(s) => o.symbol == s,
+                    None => true,
+                };
+                strat_ok && sym_ok
+            })
+            .map(|o| o.client_order_id.clone())
+            .collect();
+        let mut ok_ids = Vec::with_capacity(ids.len());
+        let mut errs = Vec::new();
+        for id in ids {
+            match guard.cancel_open_order(&id) {
+                Ok(c) => ok_ids.push(c.client_order_id),
+                Err(e) => errs.push(json!({ "orderid": id, "error": e })),
+            }
+        }
+        (ok_ids, errs)
+    };
+
+    let _ = state.app.events_tx.send(
+        json!({ "type": "PaperUpdate", "canceled_count": canceled_orders.len() }).to_string(),
+    );
+
     Json(json!({
         "status": "success",
-        "canceled_orders": [],
-        "failed_cancellations": [],
+        "canceled_count": canceled_orders.len(),
+        "canceled_orders": canceled_orders,
+        "failed_cancellations": failed,
         "mode": "analyze"
     }))
     .into_response()
@@ -354,20 +542,53 @@ async fn handle_orderbook(State(state): State<CompatState>, Json(body): Json<Val
     let Ok(guard) = state.app.engine.lock() else {
         return err_json("engine lock poisoned");
     };
-    let orders: Vec<Value> = guard
-        .recent_fills
-        .iter()
-        .map(|f| {
-            json!({
-                "orderid": f.client_order_id,
-                "symbol": f.symbol,
-                "action": f.side,
-                "quantity": f.filled_qty,
-                "price": Price::from_raw(f.avg_fill_price_e4).to_string(),
-                "order_status": "complete"
-            })
-        })
-        .collect();
+    let mut orders: Vec<Value> = Vec::with_capacity(
+        guard.open_orders.len() + guard.recent_fills.len() + guard.cancelled_orders.len(),
+    );
+    for o in &guard.open_orders {
+        let status = if matches!(o.order_type.as_str(), "SL" | "SL-M" | "TRAILING_SL") {
+            "trigger pending"
+        } else {
+            "open"
+        };
+        orders.push(json!({
+            "orderid": o.client_order_id,
+            "symbol": o.symbol,
+            "exchange": o.exchange,
+            "action": o.side,
+            "pricetype": o.order_type,
+            "product": o.product,
+            "quantity": o.qty,
+            "remaining_quantity": o.remaining_qty,
+            "price": o.limit_price_e4.map(|p| Price::from_raw(p).to_string()),
+            "trigger_price": o.trigger_price_e4.map(|p| Price::from_raw(p).to_string()),
+            "order_status": status
+        }));
+    }
+    for f in &guard.recent_fills {
+        orders.push(json!({
+            "orderid": f.client_order_id,
+            "symbol": f.symbol,
+            "action": f.side,
+            "quantity": f.filled_qty,
+            "price": Price::from_raw(f.avg_fill_price_e4).to_string(),
+            "order_status": "complete"
+        }));
+    }
+    for c in &guard.cancelled_orders {
+        orders.push(json!({
+            "orderid": c.client_order_id,
+            "symbol": c.symbol,
+            "exchange": c.exchange,
+            "action": c.side,
+            "pricetype": c.order_type,
+            "product": c.product,
+            "quantity": c.qty,
+            "price": c.limit_price_e4.map(|p| Price::from_raw(p).to_string()),
+            "trigger_price": c.trigger_price_e4.map(|p| Price::from_raw(p).to_string()),
+            "order_status": "cancelled"
+        }));
+    }
     Json(json!({
         "status": "success",
         "data": { "orders": orders }

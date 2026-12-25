@@ -6,9 +6,9 @@ use th_sync::{ReplayGuard, SyncCipher, SyncError, DIR_C2S, DIR_S2C};
 
 #[test]
 fn rejects_flipped_aad_direction_replay_and_wrong_key() {
-    let tx = SyncCipher::from_token("correct-shared-token-256", [0xAA, 0xBB, 0xCC]).unwrap();
-    let rx = SyncCipher::from_token("correct-shared-token-256", [0xAA, 0xBB, 0xCC]).unwrap();
-    let evil = SyncCipher::from_token("attacker-shared-token-256", [0xAA, 0xBB, 0xCC]).unwrap();
+    let tx = SyncCipher::from_token("correct-shared-token-256", [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0x02]).unwrap();
+    let rx = SyncCipher::from_token("correct-shared-token-256", [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0x02]).unwrap();
+    let evil = SyncCipher::from_token("attacker-shared-token-256", [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0x02]).unwrap();
     let mut guard = ReplayGuard::new();
 
     // Valid counter 10.

@@ -42,19 +42,19 @@ flowchart LR
 | `th-core` | Fixed-point `Price(i64)`, `Qty(i64)`, `Copy` 5-level `L2Tick`, `Event`, `Clock`, `BrokerAdapter` | No |
 | `th-wal` | Append-only binary WAL, CRC32 framing, `SIGKILL` tail recovery, `SyncPolicy`, SHA-256 hash, raw frame extractor | No |
 | `th-mock-kite` | Wire-compatible offline `kite-cli` v0.2.9 / v0.2.10 fake binary (`mock-kite`: `portfolio summary`, `--mtf`, `session_expired`, `SENSEX`/`BANKEX`), fault injection, exit `99` `--confirm` tripwire | No |
-| `th-book` | 5-level `L2Matcher`, post-April 2026 Zerodha/NSE statutory fee calculator (`i128`), `PaperLedger` | No |
+| `th-book` | 5-level `L2Matcher`, resting Limit/SL/SL-M/Trailing-SL book, post-April 2026 Zerodha/NSE fees (`i128`, incl. `FnoOptionsExercise` `0.15%` STT), `PaperLedger` | No |
 | `th-risk` | Synchronous fail-closed `RiskKernel` (mode lock, kill switch, idempotency, caps, anti-revenge, rate shaper) | No |
-| `th-chaos` | `SplitMix64` PRNG, 3 chaos scenarios, single-writer `Sequencer`, `Strategy` trait, `BarAggregator`, fuzz & latency benches | No |
+| `th-chaos` | `SplitMix64` PRNG, 3 chaos scenarios, single-writer `Sequencer`, `Strategy` trait, `BarAggregator`, fuzz (with resting OMS) & latency benches | No |
 | `th-kite` | Fail-closed `kite-cli` subprocess adapter, safe-mode arg guard, `StreamHandle` NDJSON supervisor, `KiteRatePacer` | No |
-| `th-audit` | Read-only Console CSV + live fill FIFO round-trip engine, tilt/revenge detector, 3 counterfactual simulators | No |
+| `th-audit` | Read-only auto-detect 4-broker CSV (`ZerodhaConsole`, `Dhan`, `Fyers`, `Upstox`) + live fill FIFO round-trip engine, tilt/revenge detector, 3 counterfactual simulators | No |
 | `th-mcp` | Safe stdio JSON-RPC 2.0 MCP server locked to `ReadOnly`/`PaperOnly` (8 tools + client config generator) | No |
-| `th-store` | Pure-Rust Zstd Parquet warehouse (`ticks/`, `candles_1m/`, `options_oi/`), fee calibrator, Black-Scholes Greeks/GEX | **`greeks.rs` only** |
-| `th-compat` | Wire-exact OpenAlgo v1 Axum sub-router (`/api/v1/*`) routed strictly to `EngineState` paper execution | No |
-| `th-dhan` | Direct DhanHQ v2 `BrokerAdapter` (`rustls-tls`, redacted `Debug`, `DhanRatePacer`, mutation lock) | No |
-| `th-sync` | HKDF-SHA256 + ChaCha20-Poly1305 AEAD RPC codec, `ReplayGuard`, and `WalMirror` | No |
-| `th-server` | Localhost-only authenticated Axum server, `rust-embed` UI, WebSocket stream, headless `/rpc/v1/sync` | No |
-| `th-cli` | Single-binary `tapehelm` CLI (`--version`/`-V`/`version`, `doctor`, `audit`, `replay`, `record`, `archive`, `up`, `daemon`, `connect`, `completions`, `mcp`) | No |
-| `th-py` *(excluded)* | PyO3 `0.23` `abi3-py310` Python Strategy SDK (`maturin` build) wrapping `th-chaos` & `th-audit` | No |
+| `th-store` | Pure-Rust Zstd Parquet warehouse (`ticks/`, `candles_1m/`, `options_oi/`), `read_ticks_parquet_path`, fee calibrator, Black-Scholes Greeks/GEX | **`greeks.rs` only** |
+| `th-compat` | Wire-exact OpenAlgo v1 Axum sub-router (`/api/v1/*`) with real resting OMS (`placeorder`, `modifyorder`, `cancelorder`, `cancelallorder`, `orderbook`) routed strictly to `EngineState` | No |
+| `th-dhan` | Direct DhanHQ v2 `BrokerAdapter` (`rustls-tls`, redacted `Debug`, `DhanRatePacer`, mutation lock) + supervised read-only `DhanStreamHandle` | No |
+| `th-sync` | Protocol v2 HKDF-SHA256 per-session subkeys (`64`-bit `session_id`) + ChaCha20-Poly1305 AEAD RPC codec, `SessionLruTable`, `ReplayGuard`, and `WalMirror` | No |
+| `th-server` | Localhost-only authenticated Axum server, `rust-embed` UI, WebSocket stream, `RemoteForwarder` proxy, pure-Rust `tokio-rustls` (`ring`) daemon TLS, headless `/rpc/v1/sync` | No |
+| `th-cli` | Single-binary `tapehelm` CLI (`--version`/`-V`/`version`, `init`, `doctor`, `audit`, `replay` incl. `--parquet`, `record`, `archive`, `watch`, `up`, `daemon`, `connect`, `completions`, `mcp`) | No |
+| `th-py` *(excluded)* | PyO3 `0.23` `abi3-py310` Python Strategy SDK (`maturin` build) wrapping `th-chaos`, `th-store` (`run_parquet`), & `th-audit` | No |
 
 ---
 
@@ -86,8 +86,9 @@ Transcendental math (`exp`, `ln`, `sqrt`) for Black-Scholes IV/Greeks and Dealer
 ### 4. OI Unit Convention (Kite Share Quantity)
 Zerodha Kite reports NFO `oi` in **share quantity** rather than lot count. `analyze_option_chain_gex()` defaults to `oi_is_quantity = true` (`contract_multiplier = 1`) so Net GEX is never double-multiplied by `lot_size`.
 
-### 5. `v0.1.0` Scope Boundaries
-- **`tapehelm connect`:** Operates as a **read-only encrypted WAL mirror** in the local UI (local `POST /api/paper/order` and `POST /api/risk/kill-switch` return `403`). Encrypted `/rpc/v1/sync` supports remote RPCs directly; UI write-forwarding is slated for `v0.2.0`.
-- **Multi-broker CLI wiring:** `--broker dhan` is live on `tapehelm doctor` and verified in `th-dhan`. Direct Dhan streaming/console execution on `up`/`daemon` is slated for `v0.2.0`; both commands explicitly reject `--broker dhan` in `v0.1.0` and use `--broker kite`.
-- **OpenAlgo v1 shim (`th-compat`):** `POST /api/v1/cancelorder` and `POST /api/v1/cancelallorder` are instant-fill market-shim no-ops because `v0.1.0` does not maintain a resting limit order book.
+### 5. `v0.2.0` Production Capabilities & Partitioning
+- **`tapehelm connect`:** Forwards local UI orders, modifies, cancels, and kill-switch trips over AEAD `/rpc/v1/sync` by default (pass `--read-only` to opt into mirror-only `403` mode).
+- **Multi-broker CLI wiring:** `--broker dhan` is live on `tapehelm doctor`, `tapehelm up --symbols`, and `tapehelm record` via supervised read-only `GET /marketfeed/quote` polling (`0` live `POST /orders`).
+- **OpenAlgo v1 resting OMS (`th-compat`):** Real `LIMIT`, `SL`, `SL-M`, and `TRAILING_SL` resting orders with live `modifyorder`, `cancelorder` (`404` on unknown ID), `cancelallorder`, and `orderbook` states.
 - **Unique Parquet partitions:** `record` and `archive` generate IST `YYYY-MM-DD` partition directories and unique `<prefix>_<HHMMSS>_<mmm>_<pid>_<seq>` identifiers so back-to-back runs never overwrite earlier captures.
+- **Pure-Rust TLS:** `tapehelm daemon --tls-cert <pem> --tls-key <pem>` serves HTTPS via `tokio-rustls` (`ring`, zero OpenSSL C dependencies).

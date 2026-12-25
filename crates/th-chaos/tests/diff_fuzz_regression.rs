@@ -36,12 +36,15 @@ fn run_once(ops: u64, seed: u64) -> ([u8; 32], u64, u64) {
     let mut mid: i64 = 1_500_000;
     let mut ts = 1_700_000_000_000_000_000_u64;
     let mut marks = std::collections::BTreeMap::new();
+    let mut resting: Vec<(Side, Price, i64)> = Vec::new();
+    let mut trig_seq = 0u64;
     let mut allowed = 0u64;
     let mut blocked = 0u64;
 
     for i in 0..ops {
         ts += 200_000_000;
-        if i == 0 || rng.next_range_u64(100) < 60 {
+        let roll = rng.next_range_u64(100);
+        if i == 0 || roll < 55 {
             mid = (mid + rng.next_range_i64(-3_000, 3_000)).max(20_000);
             let lvl = |p: i64, q: i64| DepthLevel {
                 price: Price::from_raw(p.max(100)),
@@ -60,6 +63,59 @@ fn run_once(ops: u64, seed: u64) -> ([u8; 32], u64, u64) {
             };
             marks.insert(tok, tick.last_price);
             seq.process_tick(tick).unwrap();
+
+            // Trigger any resting SL-M orders crossed by the new tick.
+            let mut keep = Vec::new();
+            for (rside, trig, rqty) in resting.drain(..) {
+                let hit = match rside {
+                    Side::Buy => mid >= trig.raw(),
+                    Side::Sell => mid <= trig.raw(),
+                };
+                if hit {
+                    trig_seq += 1;
+                    let intent = OrderIntent {
+                        client_order_id: format!("reg-trig-{trig_seq}"),
+                        exchange: Exchange::Nfo,
+                        symbol: "NIFTY26DECCE".to_owned(),
+                        side: rside,
+                        order_type: OrderType::Market,
+                        product: Product::Nrml,
+                        qty: Qty::from_raw(rqty),
+                        limit_price: None,
+                        trigger_price: Some(trig),
+                    };
+                    if let OrderOutcome::Matched(_) =
+                        seq.submit_order(tok, &intent, Segment::FnoOptions).unwrap()
+                    {
+                        allowed += 1;
+                    } else {
+                        blocked += 1;
+                    }
+                } else {
+                    keep.push((rside, trig, rqty));
+                }
+            }
+            resting = keep;
+        } else if roll < 68 && resting.len() < 8 {
+            // Park a resting SL-M order away from mid.
+            let rside = if rng.next_u64() & 1 == 0 {
+                Side::Buy
+            } else {
+                Side::Sell
+            };
+            let trig = Price::from_raw(match rside {
+                Side::Buy => mid + 4_000,
+                Side::Sell => (mid - 4_000).max(1_000),
+            });
+            resting.push((rside, trig, rng.next_range_i64(1, 10)));
+        } else if roll < 74 && !resting.is_empty() {
+            // Modify or cancel a resting order.
+            let idx = rng.next_range_u64(resting.len() as u64) as usize;
+            if rng.next_u64() & 1 == 0 {
+                let _ = resting.swap_remove(idx);
+            } else {
+                resting[idx].2 = rng.next_range_i64(1, 12);
+            }
         } else {
             let dup = !seen.is_empty() && rng.next_range_u64(5) == 0;
             let cid = if dup {

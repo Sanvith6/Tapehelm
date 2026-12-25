@@ -555,7 +555,7 @@ async fn daemon_and_connect_burst_200_rpc_and_restart_soak() {
     let mut proxy = spawn_connect();
 
     // Blast 200 encrypted SubmitPaperOrder + Ping frames.
-    let cipher = SyncCipher::from_token(&token, [0xA1, 0xB2, 0xC3]).unwrap();
+    let cipher = SyncCipher::from_token(&token, [0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x08]).unwrap();
     let mut rx_guard = ReplayGuard::new();
     let client = reqwest::Client::new();
     let mut ok_rpcs: u64 = 0;
@@ -572,6 +572,10 @@ async fn daemon_and_connect_burst_200_rpc_and_restart_soak() {
                 product: Product::Nrml,
                 qty: Qty::from_raw(1),
                 limit_price: None,
+                trigger_price: None,
+                trailing_offset: None,
+                order_type_label: None,
+                note: None,
                 client_order_id: Some(format!("burst-{i}")),
             })
         };

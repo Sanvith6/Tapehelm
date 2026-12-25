@@ -241,3 +241,148 @@ async fn openalgo_v1_injection_payloads_never_trigger_confirm_tripwire() {
         assert_eq!(body["status"], "error");
     }
 }
+
+#[tokio::test]
+async fn openalgo_v1_resting_oms_modify_cancel_cancelall_and_orderbook() {
+    let (state, _wal) = setup(ExecutionMode::PaperOnly);
+    let key = "oa-oms-key";
+    let app = build_router_with_compat(
+        state.clone(),
+        Some(build_openalgo_router(state.clone(), key.to_owned())),
+    );
+
+    // 1. Place non-crossing resting LIMIT buy -> order_status: "open".
+    let (c_lim, r_lim) = post_json(
+        app.clone(),
+        "/api/v1/placeorder",
+        json!({
+            "apikey": key,
+            "strategy": "swing",
+            "symbol": "INFY",
+            "action": "BUY",
+            "exchange": "NSE",
+            "pricetype": "LIMIT",
+            "product": "MIS",
+            "quantity": 5,
+            "price": 1500.00
+        }),
+    )
+    .await;
+    assert_eq!(c_lim, StatusCode::OK);
+    assert_eq!(r_lim["order_status"], "open");
+    let lim_id = r_lim["orderid"].as_str().unwrap().to_owned();
+
+    // 2. Place pending SL-M buy above LTP -> order_status: "trigger pending".
+    let (c_slm, r_slm) = post_json(
+        app.clone(),
+        "/api/v1/placeorder",
+        json!({
+            "apikey": key,
+            "strategy": "breakout",
+            "symbol": "INFY",
+            "action": "BUY",
+            "exchange": "NSE",
+            "pricetype": "SL-M",
+            "product": "MIS",
+            "quantity": 2,
+            "trigger_price": 1550.00
+        }),
+    )
+    .await;
+    assert_eq!(c_slm, StatusCode::OK);
+    assert_eq!(r_slm["order_status"], "trigger pending");
+    let slm_id = r_slm["orderid"].as_str().unwrap().to_owned();
+
+    // 3. Orderbook lists real open + trigger pending entries.
+    let (_, ob1) = post_json(app.clone(), "/api/v1/orderbook", json!({ "apikey": key })).await;
+    let orders1 = ob1["data"]["orders"].as_array().unwrap();
+    assert!(orders1
+        .iter()
+        .any(|o| o["orderid"] == lim_id && o["order_status"] == "open"));
+    assert!(orders1
+        .iter()
+        .any(|o| o["orderid"] == slm_id && o["order_status"] == "trigger pending"));
+
+    // 4. Modify LIMIT qty 5 -> 8 passes while kill switch is disarmed.
+    let (c_mod, r_mod) = post_json(
+        app.clone(),
+        "/api/v1/modifyorder",
+        json!({
+            "apikey": key,
+            "orderid": lim_id,
+            "symbol": "INFY",
+            "exchange": "NSE",
+            "action": "BUY",
+            "pricetype": "LIMIT",
+            "product": "MIS",
+            "quantity": 8,
+            "price": 1505.00
+        }),
+    )
+    .await;
+    assert_eq!(c_mod, StatusCode::OK);
+    assert_eq!(r_mod["status"], "success");
+
+    // 5. Latch kill switch -> size-increasing modifyorder MUST be rejected.
+    if let Ok(mut g) = state.engine.lock() {
+        g.risk.trigger_manual_kill_switch();
+    }
+    let (_, r_mod_blk) = post_json(
+        app.clone(),
+        "/api/v1/modifyorder",
+        json!({
+            "apikey": key,
+            "orderid": lim_id,
+            "quantity": 20,
+            "price": 1505.00
+        }),
+    )
+    .await;
+    assert_eq!(r_mod_blk["status"], "error");
+    assert!(r_mod_blk["message"]
+        .as_str()
+        .unwrap()
+        .contains("DAILY_LOSS_KILL_SWITCH"));
+
+    // 6. Real cancelorder removes lim_id; cancelling again returns 404.
+    let (c_can, r_can) = post_json(
+        app.clone(),
+        "/api/v1/cancelorder",
+        json!({ "apikey": key, "orderid": lim_id }),
+    )
+    .await;
+    assert_eq!(c_can, StatusCode::OK);
+    assert_eq!(r_can["order_status"], "cancelled");
+
+    let (c_404, r_404) = post_json(
+        app.clone(),
+        "/api/v1/cancelorder",
+        json!({ "apikey": key, "orderid": lim_id }),
+    )
+    .await;
+    assert_eq!(c_404, StatusCode::NOT_FOUND);
+    assert_eq!(r_404["status"], "error");
+    assert_eq!(r_404["message"], "Order not found");
+
+    // 7. Real cancelallorder cancels remaining pending SL-M and reports real count.
+    let (c_all, r_all) = post_json(
+        app.clone(),
+        "/api/v1/cancelallorder",
+        json!({ "apikey": key, "strategy": "breakout" }),
+    )
+    .await;
+    assert_eq!(c_all, StatusCode::OK);
+    assert_eq!(r_all["canceled_count"], 1);
+    assert_eq!(r_all["canceled_orders"][0], slm_id);
+
+    // 8. Orderbook reflects cancelled entries.
+    let (_, ob2) = post_json(app.clone(), "/api/v1/orderbook", json!({ "apikey": key })).await;
+    let orders2 = ob2["data"]["orders"].as_array().unwrap();
+    assert_eq!(
+        orders2
+            .iter()
+            .filter(|o| o["order_status"] == "cancelled")
+            .count(),
+        2
+    );
+}

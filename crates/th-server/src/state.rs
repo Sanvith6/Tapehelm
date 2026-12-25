@@ -132,13 +132,41 @@ pub struct ExtendedOrderMeta {
     pub note: Option<String>,
 }
 
+/// Callback interface installed in `tapehelm connect` (write-forwarding mode) to proxy
+/// local paper mutations over encrypted `/rpc/v1/sync` to the remote `tapehelm daemon`.
+pub trait RemoteForwarder: Send + Sync {
+    /// Forwards a `SubmitPaperOrder` RPC request and triggers an immediate WAL catch-up.
+    fn submit_order(
+        &self,
+        params: &PaperOrderParams,
+        meta: &ExtendedOrderMeta,
+    ) -> Result<serde_json::Value, String>;
+
+    /// Forwards a `CancelPaperOrder` RPC request and triggers an immediate WAL catch-up.
+    fn cancel_order(&self, order_id: &str) -> Result<serde_json::Value, String>;
+
+    /// Forwards a `ModifyPaperOrder` RPC request and triggers an immediate WAL catch-up.
+    fn modify_order(
+        &self,
+        order_id: &str,
+        qty: Option<Qty>,
+        limit_price: Option<Price>,
+        trigger_price: Option<Price>,
+    ) -> Result<serde_json::Value, String>;
+
+    /// Forwards a `TripKillSwitch` RPC request and triggers an immediate WAL catch-up.
+    fn trip_kill_switch(&self) -> Result<(), String>;
+}
+
 /// Shared mutable engine state protected by a standard mutex for fast synchronous access.
 pub struct EngineState {
     /// Runtime execution mode (`ReadOnly` or `PaperOnly`).
     pub mode: ExecutionMode,
-    /// When `true`, this instance is a read-only WAL mirror (`tapehelm connect`) and rejects
-    /// local order and kill-switch mutations with an explicit message.
+    /// When `true`, this instance is a read-only WAL mirror (`tapehelm connect --read-only`)
+    /// and rejects local order and kill-switch mutations with `403`.
     pub read_only_mirror: bool,
+    /// Optional encrypted RPC write-forwarder installed by default in `tapehelm connect`.
+    pub remote_forwarder: Option<Arc<dyn RemoteForwarder>>,
     /// Safe `kite-cli` subprocess adapter.
     pub kite: KiteAdapter,
     /// Pre-trade fail-closed risk kernel.
@@ -163,6 +191,8 @@ pub struct EngineState {
     pub symbol_tokens: BTreeMap<String, InstrumentToken>,
     /// Active resting paper orders (`LIMIT`, `SL`, `SL-M`, `TRAILING_SL`).
     pub open_orders: Vec<OpenPaperOrder>,
+    /// Recently cancelled paper orders (newest first, bounded to `MAX_RECENT_FILLS`).
+    pub cancelled_orders: VecDeque<OpenPaperOrder>,
     /// Recent paper fills (newest first).
     pub recent_fills: VecDeque<PaperFillRecord>,
     /// Bounded recent risk verdicts (newest first).
@@ -231,6 +261,7 @@ impl EngineState {
         Self {
             mode,
             read_only_mirror: false,
+            remote_forwarder: None,
             kite,
             risk,
             matcher: L2Matcher::new(),
@@ -243,6 +274,7 @@ impl EngineState {
             token_symbols: BTreeMap::new(),
             symbol_tokens: BTreeMap::new(),
             open_orders: Vec::new(),
+            cancelled_orders: VecDeque::new(),
             recent_fills: VecDeque::new(),
             risk_feed: VecDeque::new(),
             latencies_ns: VecDeque::new(),
@@ -287,12 +319,13 @@ impl EngineState {
         }
     }
 
-    /// Cancels a resting paper order by `order_id` and records `Event::OrderCancelled` in WAL.
+    /// Cancels a resting paper order by `order_id` or `client_order_id` and records
+    /// `Event::OrderCancelled` in WAL plus `cancelled_orders` for `orderbook` visibility.
     pub fn cancel_open_order(&mut self, order_id: &str) -> Result<OpenPaperOrder, String> {
         let idx = self
             .open_orders
             .iter()
-            .position(|o| o.order_id == order_id)
+            .position(|o| o.order_id == order_id || o.client_order_id == order_id)
             .ok_or_else(|| format!("open order '{order_id}' not found"))?;
         let removed = self.open_orders.remove(idx);
         let now_ns = self.clock.now_ns();
@@ -303,7 +336,153 @@ impl EngineState {
                 reason: "USER_CANCELLED".to_owned(),
             },
         );
+        self.cancelled_orders.push_front(removed.clone());
+        while self.cancelled_orders.len() > MAX_RECENT_FILLS {
+            let _ = self.cancelled_orders.pop_back();
+        }
         Ok(removed)
+    }
+
+    /// Modifies a resting paper order (`order_id` or `client_order_id`).
+    /// Re-evaluates through [`RiskKernel`] on any size-increasing edit and rejects
+    /// risk-increasing edits while the kill switch is latched or in `ReadOnly` mode.
+    pub fn modify_open_order(
+        &mut self,
+        order_id: &str,
+        new_qty: Option<Qty>,
+        new_limit_price: Option<Price>,
+        new_trigger_price: Option<Price>,
+        new_order_type: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        let idx = self
+            .open_orders
+            .iter()
+            .position(|o| o.order_id == order_id || o.client_order_id == order_id)
+            .ok_or_else(|| format!("open order '{order_id}' not found"))?;
+        let existing = self.open_orders[idx].clone();
+        let target_qty = new_qty.map_or(existing.qty, Qty::raw);
+        if target_qty <= 0 {
+            return Err("modified quantity must be positive".to_owned());
+        }
+        let target_type = new_order_type
+            .as_deref()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .unwrap_or_else(|| existing.order_type.clone());
+        let exec_type = match target_type.as_str() {
+            "LIMIT" => OrderType::Limit,
+            "SL" => OrderType::Sl,
+            "SL-M" | "SLM" => OrderType::Slm,
+            "MARKET" => OrderType::Market,
+            "TRAILING_SL" => OrderType::Slm,
+            other => return Err(format!("unsupported order_type '{other}'")),
+        };
+        let target_limit = new_limit_price.or_else(|| existing.limit_price_e4.map(Price::from_raw));
+        let target_trigger =
+            new_trigger_price.or_else(|| existing.trigger_price_e4.map(Price::from_raw));
+
+        let size_increasing = target_qty > existing.qty;
+        let now_ns = self.clock.now_ns();
+        let tok = InstrumentToken(existing.instrument_token);
+        let mark_price = self.marks.get(&tok).copied().unwrap_or(Price::ZERO);
+        let side = if existing.side == "BUY" {
+            Side::Buy
+        } else {
+            Side::Sell
+        };
+
+        // Re-validate size-increasing edits (and any ReadOnly/kill-switch block) via RiskKernel.
+        if size_increasing || self.mode == ExecutionMode::ReadOnly {
+            self.order_seq = self.order_seq.saturating_add(1);
+            let mod_cid = format!("{}#mod{}", existing.client_order_id, self.order_seq);
+            let exch = th_kite::parse_exchange(&existing.exchange).map_err(|e| e.to_string())?;
+            let prod = th_kite::parse_product(&existing.product).map_err(|e| e.to_string())?;
+            let intent = OrderIntent {
+                client_order_id: mod_cid.clone(),
+                exchange: exch,
+                symbol: existing.symbol.clone(),
+                side,
+                order_type: exec_type,
+                product: prod,
+                qty: Qty::from_raw(target_qty),
+                limit_price: target_limit,
+                trigger_price: target_trigger,
+            };
+            let mut sym_pos = BTreeMap::new();
+            for (ptok, pos) in self.ledger.positions() {
+                if let Some(s) = self.token_symbols.get(ptok) {
+                    sym_pos.insert(s.clone(), pos.qty);
+                }
+            }
+            let snapshot = PortfolioSnapshot {
+                realized_pnl_paise: self.ledger.realized_pnl_paise(),
+                unrealized_mtm_paise: self.ledger.unrealized_mtm_paise(&self.marks),
+                symbol_positions_qty: sym_pos,
+            };
+            let verdict = self.risk.evaluate(&intent, mark_price, &snapshot, now_ns);
+            if let RiskVerdict::Blocked { rule, reason } = verdict {
+                self.push_risk_event(RiskFeedEvent {
+                    ts_ns: now_ns,
+                    client_order_id: mod_cid,
+                    symbol: existing.symbol,
+                    verdict: "BLOCKED".to_owned(),
+                    rule: Some(rule.clone()),
+                    reason: Some(reason.clone()),
+                    latency_ns: 0,
+                });
+                return Ok(serde_json::json!({
+                    "status": "blocked",
+                    "order_id": existing.order_id,
+                    "client_order_id": existing.client_order_id,
+                    "rule": rule,
+                    "reason": reason
+                }));
+            }
+        }
+
+        let filled_so_far = existing.qty.saturating_sub(existing.remaining_qty);
+        let new_remaining = target_qty.saturating_sub(filled_so_far);
+        let entry = &mut self.open_orders[idx];
+        entry.qty = target_qty;
+        entry.remaining_qty = new_remaining;
+        entry.order_type = if target_type == "SLM" {
+            "SL-M".to_owned()
+        } else {
+            target_type
+        };
+        entry.limit_price_e4 = target_limit.map(Price::raw);
+        entry.trigger_price_e4 = target_trigger.map(Price::raw);
+
+        let updated = entry.clone();
+        if updated.remaining_qty <= 0 {
+            let _ = self.open_orders.remove(idx);
+        } else if let Some(tick) = self.matcher.latest_tick(tok).copied() {
+            self.evaluate_open_orders_on_tick(tick);
+        }
+        let still_open = self
+            .open_orders
+            .iter()
+            .any(|o| o.order_id == updated.order_id);
+        let order_status = if !still_open {
+            "complete"
+        } else if updated.order_type == "SL"
+            || updated.order_type == "SL-M"
+            || updated.order_type == "TRAILING_SL"
+        {
+            "trigger pending"
+        } else {
+            "open"
+        };
+
+        Ok(serde_json::json!({
+            "status": "modified",
+            "order_id": updated.order_id,
+            "client_order_id": updated.client_order_id,
+            "order_status": order_status,
+            "qty": updated.qty,
+            "remaining_qty": updated.remaining_qty,
+            "limit_price_e4": updated.limit_price_e4,
+            "trigger_price_e4": updated.trigger_price_e4
+        }))
     }
 
     /// Returns `(p50_ns, p95_ns, p99_ns)` from recorded latency samples.
@@ -701,6 +880,10 @@ impl EngineState {
                         reason: "DAILY_LOSS_KILL_SWITCH".to_owned(),
                     },
                 );
+                self.cancelled_orders.push_front(order.clone());
+                while self.cancelled_orders.len() > MAX_RECENT_FILLS {
+                    let _ = self.cancelled_orders.pop_back();
+                }
                 self.push_risk_event(RiskFeedEvent {
                     ts_ns: tick.ts_ns,
                     client_order_id: order.client_order_id,

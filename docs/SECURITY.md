@@ -26,12 +26,15 @@ Tapehelm is built fail-closed around one rule: **neither an AI agent, nor a migr
 - **Upload cap:** `POST /api/audit/csv` enforces a `10 MiB` body limit.
 - **Opt-in compatibility shim:** OpenAlgo v1 (`/api/v1/*`) returns `404` unless `--compat openalgo-v1` is explicitly passed, requires constant-time body `apikey` verification (`403` on mismatch), and routes strictly to paper execution.
 
-### 4. Headless Split-Mode Transport (`th-sync`)
-- **AEAD encryption:** Derives a 256-bit ChaCha20-Poly1305 key from the shared session token via HKDF-SHA256 (`salt = b"tapehelm-sync-v1"`, `info = b"aead-key"`).
-- **Wire frame:** `[direction: u8 (1=C2S, 2=S2C) | session_salt: [u8; 3] | counter: u64 LE | ciphertext_and_tag]`. The 12-byte prefix serves as both the AEAD nonce and associated data (AAD).
-- **Replay protection:** Server maintains per-`session_salt` `ReplayGuard`s rejecting out-of-order or replayed counters (`SyncError::ReplayDetected`). Failed decrypts never advance the replay watermark.
-- **Pure-Rust TLS:** `reqwest` uses `rustls-tls` (`default-features = false`), avoiding OpenSSL C vulnerabilities.
-- **Deployment guidance for `--compat openalgo-v1`:** `/rpc/v1/sync` is end-to-end AEAD-encrypted, but OpenAlgo v1 clients send `"apikey"` inside JSON request bodies. If running `daemon --bind 0.0.0.0 --compat openalgo-v1`, place it behind a TLS reverse proxy or WireGuard tunnel so OpenAlgo `apikey` values never traverse plaintext HTTP.
+- **Zero Credential Config Guard (`tapehelm.toml`):** The config loader rejects forbidden credential keys (`password`, `totp`, `api_secret`, `access_token`, `dhan_access_token`) and fails closed on parse errors or float values.
+- **Webhook Egress Guard (`tapehelm watch`):** Webhook URLs are restricted to `https://` or explicit loopback addresses (`http://127.0.0.1` / `http://localhost`).
+
+### 4. Headless Split-Mode Transport (`th-sync` Protocol v2 + Pure-Rust TLS)
+- **AEAD encryption & per-session subkeys:** Derives a per-session 256-bit ChaCha20-Poly1305 subkey from the shared session token via HKDF-SHA256 (`salt = b"tapehelm-sync-v2"`, `info = b"tapehelm-sync-v2" || session_id`).
+- **Wire frame (17-byte header):** `[direction: u8 (1=C2S, 2=S2C) | session_id: [u8; 8] | counter: u64 LE | ciphertext_and_tag]`. Nonce is `[direction, 0, 0, 0, counter_le]` (12 bytes), and the full 17-byte header is bound as associated data (AAD).
+- **Replay & DoS protection:** Server maintains a bounded **`SessionLruTable`** keyed by 64-bit `session_id` with true LRU eviction so floods of spoofed sessions cannot evict active sessions, and per-session `ReplayGuard`s rejecting out-of-order or replayed counters (`SyncError::ReplayDetected`). Failed decrypts never advance the replay watermark or LRU recency.
+- **Native pure-Rust TLS:** `tapehelm daemon --tls-cert <pem> --tls-key <pem>` serves HTTPS via `tokio-rustls` (`ring`, zero OpenSSL/C dependencies); `reqwest` also uses `rustls-tls` (`default-features = false`).
+- **Fail-closed non-loopback `--compat openalgo-v1` guard:** Binding `daemon` to a non-loopback address with `--compat openalgo-v1` is **hard-rejected** unless `--tls-cert`/`--tls-key` are supplied or `--allow-insecure-http` is explicitly passed, preventing plaintext transmission of OpenAlgo body `apikey` values.
 
 ### 5. Supply-Chain & Memory Safety
 - Workspace lints enforce `unsafe_code = "deny"`, `clippy::unwrap_used = "deny"`, `clippy::expect_used = "deny"`, and `clippy::panic = "deny"`.

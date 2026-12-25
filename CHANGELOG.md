@@ -3,6 +3,41 @@
 All notable changes to **Tapehelm** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-25
+
+Major feature and hardening release closing Phase 5 (`16.94 MB` single binary with pure-Rust TLS, `14/14` verification gates, `112` total automated tests).
+
+### Added
+- **Resting Order Book & Real OpenAlgo v1 OMS (`th-book`, `th-server`, `th-compat`):**
+  - Full resting order lifecycle (`MARKET`, `LIMIT`, `SL`, `SL-M`, `TRAILING_SL`) with order notes and `POST /api/paper/order/:order_id/cancel` and `POST /api/paper/order/:order_id/modify`.
+  - Real OpenAlgo v1 `placeorder` (`complete`/`open`/`trigger pending`), `modifyorder` (risk-revalidated against `RiskKernel` and `KILL_SWITCH:LATCHED`), `cancelorder` (`404` on unknown ID), `cancelallorder` (real count/IDs), and `orderbook`.
+  - Added `Segment::FnoOptionsExercise` applying post-April 1, 2026 **`0.15%` STT** on exercised ITM option settlement value (nearest-rupee integer rounding).
+- **4-Broker Auto-Detect Tradebook CSV Audit (`th-audit`):**
+  - Automatic header detection for `ZerodhaConsole`, `Dhan`, `Fyers`, and `Upstox` CSV formats with UTF-8 BOM safety, flexible Indian timestamp parsing, and `broker_format` in `AuditReport`.
+- **Parquet Time-Machine Replay (`th-store`, `th-cli`, `th-py`):**
+  - Added `read_ticks_parquet_path` (single file or sorted directory tree) and `tapehelm replay --parquet <file-or-dir>`.
+  - Exposed `ReplayRunner.run_parquet(path, strategy)` in the Python SDK with deterministic replay test coverage.
+- **Encrypted Remote Write-Forwarding (`th-sync`, `th-server`, `th-cli`):**
+  - Added `CancelPaperOrder` and `ModifyPaperOrder` RPC variants alongside `SubmitPaperOrder` and `TripKillSwitch`.
+  - `tapehelm connect` now forwards local UI orders, cancels, modifies, and kill-switch trips over encrypted `/rpc/v1/sync` by default (with `--read-only` opt-in for mirror-only `403` mode).
+- **Live DhanHQ v2 Read-Only Market Feed (`th-dhan`, `th-cli`):**
+  - Added supervised `DhanStreamHandle` / `DhanStreamKiller` polling strictly read-only `GET /marketfeed/quote` under `DhanRatePacer` (`0` live `POST /orders`), wired into `up --symbols` and `record`.
+- **Production VPS Hardening (`th-sync`, `th-server`, `th-cli`):**
+  - Upgraded `th-sync` to **Protocol v2** (`17`-byte header `[dir:1 | session_id:8 | counter:8]`, per-session HKDF-SHA256 subkey `info = b"tapehelm-sync-v2" || session_id`, and true `SessionLruTable` LRU eviction).
+  - Added pure-Rust `tokio-rustls` (`ring`, zero OpenSSL) TLS support on `daemon` (`--tls-cert` / `--tls-key`) and a fail-closed guard blocking non-loopback `--compat openalgo-v1` without TLS or explicit `--allow-insecure-http`.
+- **Persistent Config, Guardian & UI (`th-cli`, `ui/`):**
+  - Zero-float `tapehelm.toml` loader (fails closed on forbidden secret keys), `tapehelm init`, subcommand-aware `--help`, and passive read-only `tapehelm watch` with HTTPS/loopback webhook guard.
+  - Multi-symbol L2 selector, order-type/trigger/trailing-offset/note ticket controls, Open Orders table with one-click cancel, 120-tick monochrome SVG LTP/VWAP sparkline, and dynamic `audit.max_daily_loss_paise` curve.
+
+### Changed
+- Extended `diff_fuzz` to exercise resting `LIMIT`, `SL`, `SL-M`, `TRAILING_SL`, modify, and cancel paths (`0 paise` drift across 100k and 1M×2 runs).
+- Verified **`14/14`** gates in `scripts/verify_all.ps1 -Full` (`98` Rust workspace + `7` UI + `1` live console + `4` Python SDK + `2` release soak = `112` tests).
+
+### Fixed
+- Fixed `scripts/verify_all.ps1` PowerShell 5.1 single-failure `.Count` handling.
+- Fixed Upstox ISO-8601 `Trade Time` detection in `th-audit`.
+- Fixed MSRV 1.80 compatibility in `th-compat` (replaced `Option::is_none_or` with `match`).
+
 ## [0.1.0] - 2026-12-25
 
 Initial public release of **Tapehelm** — a single-binary (`13.27 MB`) Apache-2.0 Rust Deterministic Trading OS, 1000x L2 Chaos Engine, Counterfactual Trade Autopsy, and Fail-Closed AI Risk Kernel.

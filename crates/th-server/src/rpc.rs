@@ -1,7 +1,9 @@
-//! Headless encrypted RPC router (`POST /rpc/v1/sync`) for split VPS/desktop operation.
+//! Headless encrypted RPC router (`POST /rpc/v1/sync`, Protocol v2) with LRU session tracking
+//! and pure-Rust `tokio-rustls` TLS serving for split VPS/desktop operation.
 
 use crate::routes::host_origin_and_headers_middleware;
-use crate::state::{AppState, PaperOrderParams};
+use crate::security::ServerError;
+use crate::state::{AppState, ExtendedOrderMeta, PaperOrderParams};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, StatusCode};
@@ -9,28 +11,40 @@ use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
-use std::collections::BTreeMap;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as ConnBuilder;
+use hyper_util::service::TowerToHyperService;
+use std::fs::File;
+use std::io::BufReader;
+use std::net::IpAddr;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
+use th_core::{Price, Qty};
 use th_sync::{
-    ReplayGuard, SyncCipher, SyncRequest, SyncResponse, DIR_C2S, DIR_S2C, NONCE_HEADER_LEN,
+    ReplayGuard, SessionLruTable, SyncCipher, SyncRequest, SyncResponse, DIR_C2S, DIR_S2C,
+    FRAME_HEADER_LEN, SESSION_ID_LEN,
 };
 use th_wal::read_raw_frames_after;
+use tokio::net::TcpListener;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::TlsAcceptor;
 
 const MAX_RPC_BODY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_SESSIONS: usize = 128;
+/// Maximum resident encrypted RPC sessions before true LRU eviction activates.
+pub const MAX_SESSIONS: usize = 128;
 
-/// Shared state for the headless AEAD RPC endpoint.
+/// Shared state for the headless AEAD RPC endpoint (Protocol v2).
 #[derive(Clone)]
 pub struct RpcState {
     /// Underlying Tapehelm engine state.
     pub app: AppState,
     /// Broker label reported in `Pong` (`"kite"` or `"dhan"`).
     pub broker_label: String,
-    /// Per-`session_salt` replay guards preventing intra-session replay attacks
-    /// while allowing clean reconnects with a fresh random `session_salt`.
-    guards: Arc<Mutex<BTreeMap<[u8; 3], ReplayGuard>>>,
-    /// Monotonic server-to-client response counter per session.
-    tx_counters: Arc<Mutex<BTreeMap<[u8; 3], u64>>>,
+    /// Per-64-bit-`session_id` replay guards with true LRU eviction.
+    guards: Arc<Mutex<SessionLruTable<ReplayGuard>>>,
+    /// Monotonic server-to-client response counter per 64-bit `session_id` with true LRU eviction.
+    tx_counters: Arc<Mutex<SessionLruTable<u64>>>,
 }
 
 impl RpcState {
@@ -40,10 +54,106 @@ impl RpcState {
         Self {
             app,
             broker_label: broker_label.into(),
-            guards: Arc::new(Mutex::new(BTreeMap::new())),
-            tx_counters: Arc::new(Mutex::new(BTreeMap::new())),
+            guards: Arc::new(Mutex::new(SessionLruTable::new(MAX_SESSIONS))),
+            tx_counters: Arc::new(Mutex::new(SessionLruTable::new(MAX_SESSIONS))),
         }
     }
+}
+
+/// Returns `true` if `bind_addr` (`host:port`) targets a loopback interface only.
+#[must_use]
+pub fn is_loopback_bind(bind_addr: &str) -> bool {
+    let trimmed = bind_addr.trim();
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else if let Some((h, _)) = trimmed.rsplit_once(':') {
+        h
+    } else {
+        trimmed
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// Fails closed when a non-loopback `daemon` enables `--compat openalgo-v1` without TLS.
+pub fn validate_daemon_bind_security(
+    bind_addr: &str,
+    has_compat: bool,
+    has_tls: bool,
+    allow_insecure_http: bool,
+) -> Result<(), ServerError> {
+    if !is_loopback_bind(bind_addr) && has_compat && !has_tls && !allow_insecure_http {
+        return Err(ServerError::Io(
+            "refusing to bind non-loopback --compat openalgo-v1 over plaintext HTTP: pass --tls-cert and --tls-key (or --allow-insecure-http behind a TLS reverse proxy/WireGuard tunnel)".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Serves an Axum [`Router`] over native pure-Rust TLS (`tokio-rustls` + `rustls-pemfile`).
+pub async fn serve_tls(
+    listener: TcpListener,
+    router: Router,
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<(), ServerError> {
+    let cert_file = File::open(cert_path)
+        .map_err(|e| ServerError::Io(format!("failed to open TLS cert {}: {e}", cert_path.display())))?;
+    let mut cert_reader = BufReader::new(cert_file);
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| ServerError::Io(format!("invalid PEM certificate: {e}")))?;
+    if certs.is_empty() {
+        return Err(ServerError::Io("no certificates found in --tls-cert PEM".to_owned()));
+    }
+
+    let key_file = File::open(key_path)
+        .map_err(|e| ServerError::Io(format!("failed to open TLS key {}: {e}", key_path.display())))?;
+    let mut key_reader = BufReader::new(key_file);
+    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|e| ServerError::Io(format!("invalid PEM private key: {e}")))?
+        .ok_or_else(|| ServerError::Io("no private key found in --tls-key PEM".to_owned()))?;
+
+    #[allow(deprecated)]
+    let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+    let mut tls_cfg = ServerConfig::builder_with_provider(Arc::new(provider))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| ServerError::Io(format!("TLS protocol error: {e}")))?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|e| ServerError::Io(format!("TLS config error: {e}")))?;
+    tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+
+    loop {
+        let accepted = tokio::select! {
+            _ = &mut ctrl_c => break,
+            res = listener.accept() => res,
+        };
+        let Ok((stream, _peer)) = accepted else {
+            continue;
+        };
+        let acceptor_c = acceptor.clone();
+        let router_c = router.clone();
+        tokio::spawn(async move {
+            let Ok(tls_stream) = acceptor_c.accept(stream).await else {
+                return;
+            };
+            let io = TokioIo::new(tls_stream);
+            let svc = TowerToHyperService::new(router_c);
+            let _ = ConnBuilder::new(TokioExecutor::new())
+                .serve_connection(io, svc)
+                .await;
+        });
+    }
+    Ok(())
 }
 
 /// Builds the headless daemon router mounting `POST /rpc/v1/sync` (NO static browser UI)
@@ -63,11 +173,13 @@ pub fn build_daemon_router(rpc: RpcState, compat_v1: Option<Router>) -> Router {
 }
 
 async fn handle_rpc_sync(State(rpc): State<RpcState>, body: Bytes) -> Response {
-    if body.len() < NONCE_HEADER_LEN + 16 {
+    if body.len() < FRAME_HEADER_LEN + 16 {
         return (StatusCode::BAD_REQUEST, "frame too short").into_response();
     }
-    let session_salt: [u8; 3] = [body[1], body[2], body[3]];
-    let Ok(cipher) = SyncCipher::from_token(&rpc.app.token, session_salt) else {
+    let session_id: [u8; SESSION_ID_LEN] = [
+        body[1], body[2], body[3], body[4], body[5], body[6], body[7], body[8],
+    ];
+    let Ok(cipher) = SyncCipher::from_token(&rpc.app.token, session_id) else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "cipher init failed").into_response();
     };
 
@@ -75,12 +187,7 @@ async fn handle_rpc_sync(State(rpc): State<RpcState>, body: Bytes) -> Response {
         let Ok(mut guards) = rpc.guards.lock() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "guard lock poisoned").into_response();
         };
-        if guards.len() >= MAX_SESSIONS && !guards.contains_key(&session_salt) {
-            if let Some(first_key) = guards.keys().next().copied() {
-                guards.remove(&first_key);
-            }
-        }
-        let guard = guards.entry(session_salt).or_default();
+        let guard = guards.touch_or_insert(session_id);
         match cipher.open(DIR_C2S, &body, guard) {
             Ok(pt) => pt,
             Err(_) => return (StatusCode::FORBIDDEN, "AEAD auth or replay rejected").into_response(),
@@ -90,15 +197,20 @@ async fn handle_rpc_sync(State(rpc): State<RpcState>, body: Bytes) -> Response {
     let req: SyncRequest = match serde_json::from_slice(&plaintext) {
         Ok(r) => r,
         Err(e) => {
-            return seal_response(&cipher, &rpc, session_salt, &SyncResponse::Error {
-                code: 400,
-                message: format!("invalid request JSON: {e}"),
-            });
+            return seal_response(
+                &cipher,
+                &rpc,
+                session_id,
+                &SyncResponse::Error {
+                    code: 400,
+                    message: format!("invalid request JSON: {e}"),
+                },
+            );
         }
     };
 
     let resp = dispatch_sync_request(&rpc, req);
-    seal_response(&cipher, &rpc, session_salt, &resp)
+    seal_response(&cipher, &rpc, session_id, &resp)
 }
 
 fn dispatch_sync_request(rpc: &RpcState, req: SyncRequest) -> SyncResponse {
@@ -150,37 +262,87 @@ fn dispatch_sync_request(rpc: &RpcState, req: SyncRequest) -> SyncResponse {
                         message: "engine lock poisoned".to_owned(),
                     };
                 };
-                let outcome = guard.submit_paper_order(PaperOrderParams {
-                    symbol: dto.symbol,
-                    exchange: dto.exchange,
-                    side: dto.side,
-                    order_type: dto.order_type,
-                    product: dto.product,
-                    qty: dto.qty,
-                    limit_price: dto.limit_price,
-                    client_order_id: dto.client_order_id,
+                let outcome = guard.submit_extended_paper_order(
+                    PaperOrderParams {
+                        symbol: dto.symbol,
+                        exchange: dto.exchange,
+                        side: dto.side,
+                        order_type: dto.order_type,
+                        product: dto.product,
+                        qty: dto.qty,
+                        limit_price: dto.limit_price,
+                        client_order_id: dto.client_order_id,
+                    },
+                    ExtendedOrderMeta {
+                        order_type_label: dto.order_type_label,
+                        trigger_price: dto.trigger_price,
+                        trailing_offset: dto.trailing_offset,
+                        note: dto.note,
+                    },
+                );
+                let _ = guard.wal.flush_and_sync();
+                let tip = guard.wal.next_seq_id().saturating_sub(1);
+                (outcome, tip)
+            };
+            map_order_result(res)
+        }
+        SyncRequest::CancelPaperOrder { order_id } => {
+            let res = {
+                let Ok(mut guard) = rpc.app.engine.lock() else {
+                    return SyncResponse::Error {
+                        code: 500,
+                        message: "engine lock poisoned".to_owned(),
+                    };
+                };
+                let outcome = guard.cancel_open_order(&order_id).map(|c| {
+                    serde_json::json!({
+                        "status": "cancelled",
+                        "order_id": c.order_id,
+                        "client_order_id": c.client_order_id
+                    })
                 });
                 let _ = guard.wal.flush_and_sync();
                 let tip = guard.wal.next_seq_id().saturating_sub(1);
                 (outcome, tip)
             };
-            match res.0 {
-                Ok(val) => {
-                    let blocked = val["status"].as_str() == Some("blocked");
-                    SyncResponse::OrderResult {
-                        verdict_allowed: !blocked,
-                        rule: val["rule"].as_str().map(str::to_owned),
-                        message: val.to_string(),
-                        tip_seq_id: res.1,
+            map_order_result(res)
+        }
+        SyncRequest::ModifyPaperOrder {
+            order_id,
+            qty,
+            limit_price_paise,
+            trigger_price_paise,
+        } => {
+            let new_qty = match qty {
+                Some(q) => match Qty::new_positive(q) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        return SyncResponse::OrderResult {
+                            verdict_allowed: false,
+                            rule: Some("INVALID_QTY".to_owned()),
+                            message: e.to_string(),
+                            tip_seq_id: 0,
+                        };
                     }
-                }
-                Err(msg) => SyncResponse::OrderResult {
-                    verdict_allowed: false,
-                    rule: Some("ENGINE_ERROR".to_owned()),
-                    message: msg,
-                    tip_seq_id: res.1,
                 },
-            }
+                None => None,
+            };
+            let new_limit = limit_price_paise.map(|p| Price::from_raw(p.saturating_mul(100)));
+            let new_trigger = trigger_price_paise.map(|p| Price::from_raw(p.saturating_mul(100)));
+            let res = {
+                let Ok(mut guard) = rpc.app.engine.lock() else {
+                    return SyncResponse::Error {
+                        code: 500,
+                        message: "engine lock poisoned".to_owned(),
+                    };
+                };
+                let outcome =
+                    guard.modify_open_order(&order_id, new_qty, new_limit, new_trigger, None);
+                let _ = guard.wal.flush_and_sync();
+                let tip = guard.wal.next_seq_id().saturating_sub(1);
+                (outcome, tip)
+            };
+            map_order_result(res)
         }
         SyncRequest::TripKillSwitch => {
             let Ok(mut guard) = rpc.app.engine.lock() else {
@@ -206,10 +368,30 @@ fn dispatch_sync_request(rpc: &RpcState, req: SyncRequest) -> SyncResponse {
     }
 }
 
+fn map_order_result(res: (Result<serde_json::Value, String>, u64)) -> SyncResponse {
+    match res.0 {
+        Ok(val) => {
+            let blocked = val["status"].as_str() == Some("blocked");
+            SyncResponse::OrderResult {
+                verdict_allowed: !blocked,
+                rule: val["rule"].as_str().map(str::to_owned),
+                message: val.to_string(),
+                tip_seq_id: res.1,
+            }
+        }
+        Err(msg) => SyncResponse::OrderResult {
+            verdict_allowed: false,
+            rule: Some("ENGINE_ERROR".to_owned()),
+            message: msg,
+            tip_seq_id: res.1,
+        },
+    }
+}
+
 fn seal_response(
     cipher: &SyncCipher,
     rpc: &RpcState,
-    session_salt: [u8; 3],
+    session_id: [u8; SESSION_ID_LEN],
     resp: &SyncResponse,
 ) -> Response {
     let Ok(bytes) = serde_json::to_vec(resp) else {
@@ -219,7 +401,7 @@ fn seal_response(
         let Ok(mut map) = rpc.tx_counters.lock() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "counter lock poisoned").into_response();
         };
-        let entry = map.entry(session_salt).or_insert(0);
+        let entry = map.touch_or_insert(session_id);
         *entry = entry.saturating_add(1);
         *entry
     };

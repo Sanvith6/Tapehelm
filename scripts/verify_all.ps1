@@ -188,7 +188,7 @@ if ($Full) {
 
 Write-Host "`n================ VERIFICATION SCORECARD ================" -ForegroundColor Yellow
 $results | Format-Table -AutoSize
-$failed = ($results | Where-Object { $_.Status -eq 'FAIL' }).Count
+$failed = @($results | Where-Object { $_.Status -eq 'FAIL' }).Count
 if ($failed -gt 0) {
     Write-Host "OVERALL: FAIL ($failed gate(s) failed)" -ForegroundColor Red
     exit 1

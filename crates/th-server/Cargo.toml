@@ -19,7 +19,11 @@ th-audit.workspace = true
 th-store.workspace = true
 th-sync.workspace = true
 axum.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
+rustls-pemfile.workspace = true
 rust-embed.workspace = true
 mime_guess.workspace = true
 getrandom.workspace = true
@@ -29,5 +33,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tower = { version = "0.5", features = ["util"] }
+tower.workspace = true
 http-body-util = "0.1"
+rcgen = "0.13"
+reqwest.workspace = true

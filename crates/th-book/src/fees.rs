@@ -14,6 +14,8 @@ pub enum Segment {
     FnoFutures,
     /// Exchange-traded options (NFO/BFO, calculated on premium).
     FnoOptions,
+    /// Exercised ITM options (post-April 1, 2026: 0.15% STT on intrinsic/settlement value).
+    FnoOptionsExercise,
 }
 
 /// Errors produced by `th-book` fee math, matching, or ledger operations.
@@ -120,7 +122,7 @@ pub fn calculate_fees(
     // - Intraday / Futures: min(₹20, 0.03%)
     // - Options: flat ₹20 (2000 paise) per executed order
     let brokerage: i128 = match segment {
-        Segment::EquityDelivery => 0,
+        Segment::EquityDelivery | Segment::FnoOptionsExercise => 0,
         Segment::EquityIntraday | Segment::FnoFutures => {
             round_half_up_div(mul(turnover_paise, 3)?, 10_000)?.min(2_000)
         }
@@ -132,13 +134,16 @@ pub fn calculate_fees(
     // - Intraday: 0.025% sell
     // - Futures:  0.05% sell (post-April 2026)
     // - Options:  0.15% sell on premium (post-April 2026)
+    // - Exercised Options: 0.15% on settlement value (post-April 2026)
     let stt_raw: i128 = match (segment, side) {
         (Segment::EquityDelivery, _) => round_half_up_div(turnover_paise, 1_000)?,
         (Segment::EquityIntraday, Side::Sell) => {
             round_half_up_div(mul(turnover_paise, 25)?, 100_000)?
         }
         (Segment::FnoFutures, Side::Sell) => round_half_up_div(mul(turnover_paise, 5)?, 10_000)?,
-        (Segment::FnoOptions, Side::Sell) => round_half_up_div(mul(turnover_paise, 15)?, 10_000)?,
+        (Segment::FnoOptions, Side::Sell) | (Segment::FnoOptionsExercise, _) => {
+            round_half_up_div(mul(turnover_paise, 15)?, 10_000)?
+        }
         (_, Side::Buy) => 0,
     };
     let stt: i128 = if stt_raw > 0 {
@@ -154,22 +159,23 @@ pub fn calculate_fees(
     let txn_num: i128 = match segment {
         Segment::EquityDelivery | Segment::EquityIntraday => 307,
         Segment::FnoFutures => 183,
-        Segment::FnoOptions => 3_553,
+        Segment::FnoOptions | Segment::FnoOptionsExercise => 3_553,
     };
     let exchange_txn = round_half_up_div(mul(turnover_paise, txn_num)?, 10_000_000)?;
 
     // SEBI Charges (both sides): 0.0001% (₹10 / crore) = 1 / 1_000_000
     let sebi = round_half_up_div(turnover_paise, 1_000_000)?;
 
-    // Stamp Duty (buy side only):
+    // Stamp Duty (buy side only; 0 on exercised options):
     // - Delivery: 0.015% = 15 / 100_000
     // - Intraday / Options: 0.003% = 3 / 100_000
     // - Futures: 0.002% = 2 / 100_000
-    let stamp_duty: i128 = if matches!(side, Side::Buy) {
+    let stamp_duty: i128 = if matches!(side, Side::Buy) && segment != Segment::FnoOptionsExercise {
         let num = match segment {
             Segment::EquityDelivery => 15,
             Segment::EquityIntraday | Segment::FnoOptions => 3,
             Segment::FnoFutures => 2,
+            Segment::FnoOptionsExercise => 0,
         };
         round_half_up_div(mul(turnover_paise, num)?, 100_000)?
     } else {
@@ -273,5 +279,29 @@ mod tests {
         assert_eq!(mis_sell.brokerage_paise, 2_000);
         assert_eq!(mis_sell.stt_paise, 5_000);
         assert_eq!(mis_sell.stamp_duty_paise, 0);
+    }
+
+    #[test]
+    fn post_april_2026_exercised_options_stt() {
+        // Exercised ITM option settlement value = ₹1,00,000 = 10_000_000 paise.
+        // Post-April 2026: STT 0.15% = ₹150 = 15_000 paise (nearest rupee), 0 brokerage, 0 stamp.
+        let ex = calculate_fees(Segment::FnoOptionsExercise, Side::Sell, 10_000_000).unwrap();
+        assert_eq!(ex.brokerage_paise, 0);
+        assert_eq!(ex.stt_paise, 15_000);
+        assert_eq!(ex.exchange_txn_paise, 3_553);
+        assert_eq!(ex.sebi_paise, 10);
+        assert_eq!(ex.stamp_duty_paise, 0);
+        // GST = 18% of (0 + 10 + 3_553) = 641.34 -> 641 paise.
+        assert_eq!(ex.gst_paise, 641);
+        assert_eq!(ex.total_paise, 15_000 + 3_553 + 10 + 641);
+
+        // Rounding boundary: turnover = ₹333.34 (33_334 paise) -> 0.15% = 50.001 paise -> ₹1 (100 paise).
+        let ex_up = calculate_fees(Segment::FnoOptionsExercise, Side::Buy, 33_334).unwrap();
+        assert_eq!(ex_up.stt_paise, 100);
+        assert_eq!(ex_up.stamp_duty_paise, 0);
+
+        // Rounding boundary: turnover = ₹326.00 (32_600 paise) -> 0.15% = 48.9 -> 49 paise -> ₹0.
+        let ex_dn = calculate_fees(Segment::FnoOptionsExercise, Side::Sell, 32_600).unwrap();
+        assert_eq!(ex_dn.stt_paise, 0);
     }
 }

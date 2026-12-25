@@ -12,6 +12,7 @@ use th_core::{
     SimulatedClock,
 };
 use th_risk::{RiskConfig, RiskKernel};
+use th_store::{read_ticks_parquet_path, Warehouse};
 use th_wal::{hash_to_hex, SyncPolicy, WalWriter};
 
 const START_NS: u64 = 1_700_000_000_000_000_000;
@@ -422,6 +423,98 @@ impl ReplayRunner {
             p50_ns: rep.p50_ns,
             p99_ns: rep.p99_ns,
         })
+    }
+
+    /// Replays a single Parquet file or partition directory through the deterministic `Sequencer`.
+    #[pyo3(signature = (path, strategy))]
+    pub fn run_parquet(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        strategy: &Bound<'_, PyAny>,
+    ) -> PyResult<PyRunReport> {
+        let ticks = read_ticks_parquet_path(path)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let tmp = NamedTempFile::new().map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let (wal, _) = WalWriter::open_or_recover_with_policy(tmp.path(), SyncPolicy::Never)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let risk = RiskKernel::new(RiskConfig {
+            max_orders_per_sec: 100,
+            max_order_value_paise: 100_000_000,
+            max_symbol_exposure_paise: 200_000_000,
+            ..Default::default()
+        });
+        let start_ts = ticks.first().map_or(START_NS, |t| t.ts_ns);
+        let mut seq = Sequencer::new(
+            SimulatedClock::new(start_ts),
+            risk,
+            L2Matcher::new(),
+            PaperLedger::new(self.starting_cash_paise),
+            wal,
+        );
+        let steps: Vec<ChaosStep> = ticks.into_iter().map(ChaosStep::Tick).collect();
+        let _ = py;
+        let mut bridge = PyStrategyBridge { obj: strategy };
+        let rep = seq
+            .run_chaos_with_strategy(&steps, Segment::FnoOptions, &mut bridge)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+
+        Ok(PyRunReport {
+            ticks: rep.ticks,
+            bars: rep.bars,
+            orders_submitted: rep.orders_submitted,
+            orders_allowed: rep.orders_allowed,
+            orders_blocked: rep.orders_blocked,
+            fills: rep.fills,
+            net_pnl_paise: rep.net_pnl_paise,
+            fees_paise: rep.fees_paise,
+            final_state_hash: hash_to_hex(&rep.final_state_hash),
+            p50_ns: rep.p50_ns,
+            p99_ns: rep.p99_ns,
+        })
+    }
+
+    /// Writes deterministic synthetic ticks to a Zstd Parquet partition (helper for tests/demos).
+    #[pyo3(signature = (out_dir, ticks=50, seed=42))]
+    pub fn write_sample_parquet(
+        &self,
+        out_dir: &str,
+        ticks: u64,
+        seed: u64,
+    ) -> PyResult<String> {
+        let mut rng = SplitMix64::new(seed);
+        let mut mid_raw: i64 = 1_500_000;
+        let mut ts = START_NS;
+        let mut batch = Vec::with_capacity(ticks as usize);
+        for j in 0..ticks {
+            mid_raw = (mid_raw + rng.next_range_i64(-2_000, 2_000)).max(10_000);
+            ts = ts.saturating_add(1_000_000_000);
+            let bid = DepthLevel {
+                price: Price::from_raw(mid_raw - 500),
+                quantity: Qty::from_raw(150),
+                orders: 3,
+            };
+            let ask = DepthLevel {
+                price: Price::from_raw(mid_raw + 500),
+                quantity: Qty::from_raw(150),
+                orders: 3,
+            };
+            batch.push(L2Tick {
+                instrument_token: DEFAULT_TOKEN,
+                ts_ns: ts,
+                last_price: Price::from_raw(mid_raw),
+                last_qty: Qty::from_raw(5),
+                volume: 50_000 + j,
+                oi: 10_000,
+                bids: [bid; 5],
+                asks: [ask; 5],
+            });
+        }
+        let wh = Warehouse::new(out_dir);
+        let (path, _) = wh
+            .write_ticks("2026-12-25", "sample", &batch)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(path.to_string_lossy().into_owned())
     }
 }
 

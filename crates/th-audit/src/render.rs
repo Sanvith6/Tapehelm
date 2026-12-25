@@ -31,6 +31,9 @@ pub fn render_ascii_report(report: &AuditReport) -> String {
     out.push_str("============================================================\n");
     out.push_str("TAPEHELM 60-SECOND COUNTERFACTUAL TRADE AUTOPSY (READ-ONLY)\n");
     out.push_str("============================================================\n");
+    if let Some(fmt) = report.broker_format {
+        out.push_str(&format!("Format:         {}\n", fmt.as_str()));
+    }
     out.push_str(&format!(
         "Fills: {} | Round-Trips: {} | Open Lots: {}\n",
         report.total_fills, report.round_trip_count, report.open_lots_remaining

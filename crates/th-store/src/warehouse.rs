@@ -257,6 +257,53 @@ impl Warehouse {
     }
 }
 
+/// Reads archived `L2Tick` rows from either a single `.parquet` file or a directory tree
+/// containing `.parquet` partition files (sorted deterministically by relative path, then stably
+/// sorted by `(ts_ns, instrument_token, volume)`).
+pub fn read_ticks_parquet_path(path: impl AsRef<Path>) -> Result<Vec<L2Tick>, StoreError> {
+    let p = path.as_ref();
+    if p.is_file() {
+        let mut ticks = read_ticks_parquet(p)?;
+        ticks.sort_by_key(|t| (t.ts_ns, t.instrument_token.0, t.volume));
+        return Ok(ticks);
+    }
+    if !p.is_dir() {
+        return Err(StoreError::Io(format!(
+            "parquet path does not exist: {}",
+            p.display()
+        )));
+    }
+    let mut files = Vec::new();
+    collect_parquet_files(p, &mut files)?;
+    files.sort();
+    if files.is_empty() {
+        return Err(StoreError::Io(format!(
+            "no .parquet files found under {}",
+            p.display()
+        )));
+    }
+    let mut out = Vec::new();
+    for f in files {
+        out.extend(read_ticks_parquet(&f)?);
+    }
+    out.sort_by_key(|t| (t.ts_ns, t.instrument_token.0, t.volume));
+    Ok(out)
+}
+
+fn collect_parquet_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), StoreError> {
+    let entries = fs::read_dir(dir).map_err(|e| StoreError::Io(e.to_string()))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| StoreError::Io(e.to_string()))?;
+        let p = entry.path();
+        if p.is_dir() {
+            collect_parquet_files(&p, out)?;
+        } else if p.extension().and_then(|e| e.to_str()) == Some("parquet") {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
 /// Reads archived `L2Tick` rows back from a Parquet file written by [`Warehouse::write_ticks`].
 pub fn read_ticks_parquet(path: impl AsRef<Path>) -> Result<Vec<L2Tick>, StoreError> {
     let file = File::open(path.as_ref()).map_err(|e| StoreError::Io(e.to_string()))?;
@@ -576,5 +623,14 @@ mod tests {
         assert_eq!(stats.candle_files, 1);
         assert_eq!(stats.options_files, 1);
         assert!(stats.total_bytes > 0);
+
+        // Multi-partition directory read sorts deterministically by timestamp.
+        let mut t2 = tick;
+        t2.ts_ns = tick.ts_ns + 1_000;
+        let _ = wh.write_ticks("2026-12-25", "r2", &[t2]).unwrap();
+        let all = read_ticks_parquet_path(dir.path().join("ticks")).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].ts_ns, tick.ts_ns);
+        assert_eq!(all[1].ts_ns, t2.ts_ns);
     }
 }

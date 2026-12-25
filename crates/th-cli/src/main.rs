@@ -1,32 +1,31 @@
 //! `tapehelm` single-binary CLI entrypoint for Phase 1.
 
 mod config;
+mod remote;
 mod watch;
 
 use serde_json::json;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
-use th_audit::{from_kite_trade, parse_console_csv, render_ascii_report, run_audit, AuditConfig};
+use th_audit::{from_kite_trade, parse_console_csv, parse_tradebook_csv, render_ascii_report, run_audit, AuditConfig, BrokerCsvFormat};
 use th_book::{L2Matcher, PaperLedger};
 use th_chaos::{ChaosScenario, ChaosStep, Sequencer, SplitMix64, DEFAULT_TOKEN};
 use th_core::{BrokerAdapter, DepthLevel, Event, ExecutionMode, L2Tick, Price, Qty, SimulatedClock};
-use th_dhan::DhanAdapter;
+use th_dhan::{DhanAdapter, DhanStreamHandle, DhanStreamKiller};
 use th_kite::{session_nudge_message, KiteAdapter, KiteRatePacer, SessionState, StreamHandle};
 use th_mcp::{render_mcp_configs, McpServer};
 use th_risk::{RiskConfig, RiskKernel};
 use th_compat::build_openalgo_router;
 use th_server::{
     bind_localhost, build_daemon_router, build_router_with_compat, generate_session_token,
-    AppState, EngineState, RpcState,
+    serve_tls, validate_daemon_bind_security, AppState, EngineState, RpcState,
 };
-use th_store::{analyze_option_chain_gex, Warehouse};
-use th_sync::{ReplayGuard, SyncCipher, SyncRequest, SyncResponse, WalMirror, DIR_C2S, DIR_S2C};
-use th_wal::{decode_event_payload, decode_header, hash_to_hex, SyncPolicy, WalWriter, HEADER_LEN, TRAILER_LEN};
+use th_store::{analyze_option_chain_gex, read_ticks_parquet_path, Warehouse};
+use th_wal::{hash_to_hex, SyncPolicy, WalWriter};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use th_server::KILL_SWITCH_LATCHED_MARKER;
 use tokio::sync::broadcast;
 
 const START_NS: u64 = 1_700_000_000_000_000_000;
@@ -135,12 +134,12 @@ fn print_usage() {
            tapehelm init [--out <path>] [--defaults] [--force]\n\
            tapehelm doctor [--broker kite|dhan] [--json]\n\
            tapehelm audit [--config <path>] [--csv <path>]... [--max-daily-loss <inr>] [--max-trades-per-day <n>] [--cutoff-hhmm <HH:MM>] [--json]\n\
-           tapehelm replay --chaos <expiry-gamma-spike|rate-limit-429-storm|ws-blackout-partial-race|all> [--ticks <n>] [--seed <u64>] [--json]\n\
-           tapehelm record --symbols <EXCHANGE:SYMBOL,...> [--max-ticks <N>] [--out-dir <path>] [--wal <path>]\n\
+           tapehelm replay [--chaos <expiry-gamma-spike|rate-limit-429-storm|ws-blackout-partial-race|all> | --parquet <file-or-dir>] [--ticks <n>] [--seed <u64>] [--max-daily-loss <inr>] [--json]\n\
+           tapehelm record --symbols <EXCHANGE:SYMBOL,...> [--broker kite|dhan] [--max-ticks <N>] [--out-dir <path>] [--wal <path>]\n\
            tapehelm archive --underlying <NIFTY|BANKNIFTY|SENSEX|BANKEX> [--expiry <YYYY-MM-DD>] [--strikes <N>] [--candles-token <T> --from <ts> --to <ts>] [--out-dir <path>]\n\
-           tapehelm up [--config <path>] [--port <7700>] [--broker kite] [--mode paper-only|read-only] [--symbols <EXCH:SYM,...>] [--underlying <NIFTY>] [--max-daily-loss <inr>] [--csv <path>] [--demo-replay] [--compat openalgo-v1] [--compat-apikey <key>] [--wal <path>]\n\
-           tapehelm daemon [--bind 127.0.0.1:7700] [--broker kite] [--mode paper-only|read-only] [--compat openalgo-v1] [--compat-apikey <key>] [--demo-replay] [--wal <path>]\n\
-           tapehelm connect --remote <url> --token <hex> [--port 7701] [--mirror-wal <path>]\n\
+           tapehelm up [--config <path>] [--port <7700>] [--broker kite|dhan] [--mode paper-only|read-only] [--symbols <EXCH:SYM,...>] [--underlying <NIFTY>] [--max-daily-loss <inr>] [--csv <path>] [--demo-replay] [--compat openalgo-v1] [--compat-apikey <key>] [--wal <path>]\n\
+           tapehelm daemon [--bind 127.0.0.1:7700] [--broker kite|dhan] [--mode paper-only|read-only] [--tls-cert <pem> --tls-key <pem>] [--allow-insecure-http] [--compat openalgo-v1] [--compat-apikey <key>] [--demo-replay] [--wal <path>]\n\
+           tapehelm connect --remote <url> --token <hex> [--port 7701] [--mirror-wal <path>] [--read-only]\n\
            tapehelm watch [--config <path>] [--broker kite|dhan] [--max-daily-loss <inr>] [--max-qty-jump <pct>] [--poll-secs <n>] [--webhook <https-url>] [--wal <path>] [--once] [--json]\n\
            tapehelm completions <bash|zsh|fish|powershell>\n\
            tapehelm mcp serve [--mode read-only|paper-only]\n\
@@ -172,29 +171,29 @@ fn print_subcommand_usage(sub: &str) -> bool {
              Runs read-only FIFO trade forensics, post-April 2026 fee attribution, revenge detection, and counterfactual rules.\n"
         }
         "replay" => {
-            "Usage: tapehelm replay --chaos <expiry-gamma-spike|rate-limit-429-storm|ws-blackout-partial-race|all> [--ticks <n>] [--seed <u64>] [--json]\n\
-             Runs deterministic offline L2 chaos replays and verifies SHA-256 state digests.\n"
+            "Usage: tapehelm replay [--chaos <expiry-gamma-spike|rate-limit-429-storm|ws-blackout-partial-race|all> | --parquet <file-or-dir>] [--ticks <n>] [--seed <u64>] [--max-daily-loss <inr>] [--json]\n\
+             Runs deterministic offline L2 chaos or Parquet Time-Machine replays and verifies SHA-256 state digests.\n"
         }
         "record" => {
-            "Usage: tapehelm record --symbols <EXCHANGE:SYMBOL,...> [--max-ticks <N>] [--out-dir <path>] [--wal <path>]\n\
-             Streams live ticks read-only into WAL and daily Zstd Parquet partitions.\n"
+            "Usage: tapehelm record --symbols <EXCHANGE:SYMBOL,...> [--broker kite|dhan] [--max-ticks <N>] [--out-dir <path>] [--wal <path>]\n\
+             Streams live ticks strictly read-only into WAL and daily Zstd Parquet partitions.\n"
         }
         "archive" => {
             "Usage: tapehelm archive --underlying <NIFTY|BANKNIFTY|SENSEX|BANKEX> [--expiry <YYYY-MM-DD>] [--strikes <N>] [--candles-token <T> --from <ts> --to <ts>] [--out-dir <path>]\n\
              Archives option-chain OI + Greeks/GEX and optional candles to Zstd Parquet.\n"
         }
         "up" => {
-            "Usage: tapehelm up [--config <path>] [--port <7700>] [--broker kite] [--mode paper-only|read-only] [--symbols <EXCH:SYM,...>] [--underlying <NIFTY>] [--max-daily-loss <inr>] [--csv <path>] [--demo-replay] [--compat openalgo-v1] [--compat-apikey <key>] [--wal <path>]\n\
+            "Usage: tapehelm up [--config <path>] [--port <7700>] [--broker kite|dhan] [--mode paper-only|read-only] [--symbols <EXCH:SYM,...>] [--underlying <NIFTY>] [--max-daily-loss <inr>] [--csv <path>] [--demo-replay] [--compat openalgo-v1] [--compat-apikey <key>] [--wal <path>]\n\
              Starts the localhost-only authenticated Tapehelm console (embedded obsidian UI).\n\
              Config precedence: CLI flags > env vars > tapehelm.toml > safe defaults (PAPER_ONLY, 127.0.0.1).\n"
         }
         "daemon" => {
-            "Usage: tapehelm daemon [--bind 127.0.0.1:7700] [--broker kite] [--mode paper-only|read-only] [--compat openalgo-v1] [--compat-apikey <key>] [--demo-replay] [--wal <path>]\n\
-             Runs the headless encrypted AEAD RPC daemon for split VPS/desktop operation.\n"
+            "Usage: tapehelm daemon [--bind 127.0.0.1:7700] [--broker kite|dhan] [--mode paper-only|read-only] [--tls-cert <pem> --tls-key <pem>] [--allow-insecure-http] [--compat openalgo-v1] [--compat-apikey <key>] [--demo-replay] [--wal <path>]\n\
+             Runs the headless encrypted AEAD v2 RPC daemon with optional pure-Rust TLS for split VPS/desktop operation.\n"
         }
         "connect" => {
-            "Usage: tapehelm connect --remote <url> --token <hex> [--port 7701] [--mirror-wal <path>]\n\
-             Connects a read-only local console mirror to a remote `tapehelm daemon` over AEAD RPC.\n"
+            "Usage: tapehelm connect --remote <url> --token <hex> [--port 7701] [--mirror-wal <path>] [--read-only]\n\
+             Connects a localhost console to a remote `tapehelm daemon` over AEAD v2 RPC (forwards paper orders/cancels/modifies/kill-switch by default; pass --read-only for mirror-only 403 mode).\n"
         }
         "watch" => {
             "Usage: tapehelm watch [--config <path>] [--broker kite|dhan] [--max-daily-loss <inr>] [--max-qty-jump <pct>] [--poll-secs <n>] [--webhook <https-url>] [--wal <path>] [--once] [--json]\n\
@@ -507,6 +506,7 @@ fn cmd_audit(args: &[String]) -> Result<(), String> {
     }
 
     let mut fills = Vec::new();
+    let mut detected_format: Option<BrokerCsvFormat> = None;
     if csv_paths.is_empty() {
         let kite = KiteAdapter::from_env(ExecutionMode::ReadOnly);
         let trades = kite.list_trades().map_err(|e| e.to_string())?;
@@ -515,12 +515,16 @@ fn cmd_audit(args: &[String]) -> Result<(), String> {
         }
     } else {
         for path in &csv_paths {
-            let parsed = parse_console_csv(path).map_err(|e| e.to_string())?;
+            let (fmt, parsed) = parse_tradebook_csv(path).map_err(|e| e.to_string())?;
+            if detected_format.is_none() {
+                detected_format = Some(fmt);
+            }
             fills.extend(parsed);
         }
     }
 
-    let report = run_audit(&fills, cfg);
+    let mut report = run_audit(&fills, cfg);
+    report.broker_format = detected_format;
     if json_mode {
         let s = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
         println!("{s}");
@@ -548,6 +552,8 @@ fn parse_hhmm(raw: &str) -> Result<u16, String> {
 
 fn cmd_replay(args: &[String]) -> Result<(), String> {
     let mut chaos = String::from("all");
+    let mut parquet_path: Option<PathBuf> = None;
+    let mut max_daily_loss_inr: i64 = 3_000;
     let mut target_ticks: Option<u64> = None;
     let mut seed: u64 = 20_260_401;
     let mut json_mode = false;
@@ -556,6 +562,22 @@ fn cmd_replay(args: &[String]) -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json_mode = true,
+            "--parquet" => {
+                parquet_path = Some(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "missing path after --parquet".to_owned())?,
+                ));
+                i += 1;
+            }
+            "--max-daily-loss" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing INR value after --max-daily-loss".to_owned())?;
+                max_daily_loss_inr = val
+                    .parse::<i64>()
+                    .map_err(|_| format!("invalid --max-daily-loss '{val}'"))?;
+                i += 1;
+            }
             "--chaos" => {
                 let val = args
                     .get(i + 1)
@@ -585,6 +607,74 @@ fn cmd_replay(args: &[String]) -> Result<(), String> {
             other => return Err(format!("unknown replay flag '{other}'")),
         }
         i += 1;
+    }
+
+    if let Some(pq) = parquet_path {
+        let ticks = read_ticks_parquet_path(&pq).map_err(|e| e.to_string())?;
+        let wal_path = std::env::temp_dir().join(format!(
+            "tapehelm_parquet_replay_{}_{}.wal",
+            std::process::id(),
+            RUN_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&wal_path);
+        let (wal, _) = WalWriter::open_or_recover_with_policy(&wal_path, SyncPolicy::Never)
+            .map_err(|e| e.to_string())?;
+        let risk = RiskKernel::new(RiskConfig {
+            max_daily_loss_paise: max_daily_loss_inr.max(1).saturating_mul(100),
+            max_orders_per_sec: 100,
+            max_order_value_paise: 100_000_000,
+            max_symbol_exposure_paise: 200_000_000,
+            ..Default::default()
+        });
+        let start_ts = ticks.first().map_or(START_NS, |t| t.ts_ns);
+        let mut seq = Sequencer::new(
+            SimulatedClock::new(start_ts),
+            risk,
+            L2Matcher::new(),
+            PaperLedger::new(100_000_000),
+            wal,
+        );
+        let mut marks = std::collections::BTreeMap::new();
+        let t0 = Instant::now();
+        for tick in &ticks {
+            marks.insert(tick.instrument_token, tick.last_price);
+            seq.process_tick(*tick).map_err(|e| e.to_string())?;
+        }
+        seq.flush_and_sync().map_err(|e| e.to_string())?;
+        let elapsed_us = t0.elapsed().as_micros();
+        let stats = seq.stats();
+        let equity_paise = seq.ledger().equity_paise(&marks);
+        let fees_paise = seq.ledger().fees_paid_paise();
+        let hash_hex = hash_to_hex(&seq.final_state_hash());
+        let _ = std::fs::remove_file(&wal_path);
+
+        if json_mode {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "source": pq.display().to_string(),
+                    "ticks": stats.ticks_processed,
+                    "fills": stats.fills_executed,
+                    "fees_paise": fees_paise,
+                    "equity_paise": equity_paise,
+                    "elapsed_us": elapsed_us,
+                    "sha256": hash_hex
+                }))
+                .map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "[parquet] source={} ticks={} fills={} fees_paise={} equity_paise={} elapsed_ms={}.{:02} sha256={hash_hex}",
+                pq.display(),
+                stats.ticks_processed,
+                stats.fills_executed,
+                fees_paise,
+                equity_paise,
+                elapsed_us / 1_000,
+                (elapsed_us % 1_000) / 10
+            );
+        }
+        return Ok(());
     }
 
     let scenarios: Vec<(&str, ChaosScenario)> = match chaos.as_str() {
@@ -770,6 +860,7 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
 
 fn cmd_record(args: &[String]) -> Result<(), String> {
     let mut symbols: Vec<String> = Vec::new();
+    let mut broker = String::from("kite");
     let mut max_ticks: u64 = 25;
     let mut out_dir = Warehouse::default_path();
     let mut wal_path: Option<PathBuf> = None;
@@ -777,6 +868,16 @@ fn cmd_record(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--broker" => {
+                broker = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value after --broker".to_owned())?
+                    .to_ascii_lowercase();
+                if broker != "kite" && broker != "dhan" {
+                    return Err(format!("unsupported --broker '{broker}' (use kite|dhan)"));
+                }
+                i += 1;
+            }
             "--symbols" => {
                 let raw = args
                     .get(i + 1)
@@ -818,7 +919,6 @@ fn cmd_record(args: &[String]) -> Result<(), String> {
         return Err("record requires --symbols <EXCHANGE:SYMBOL,...>".to_owned());
     }
 
-    let kite = KiteAdapter::from_env(ExecutionMode::ReadOnly);
     let wal_file = wal_path.unwrap_or_else(|| out_dir.join("record.wal"));
     if let Some(parent) = wal_file.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -826,28 +926,47 @@ fn cmd_record(args: &[String]) -> Result<(), String> {
     let (mut wal, _) = WalWriter::open_or_recover_with_policy(&wal_file, SyncPolicy::EveryNFrames(64))
         .map_err(|e| e.to_string())?;
 
-    let mut stream = StreamHandle::spawn(
-        kite.bin_path().clone(),
-        ExecutionMode::ReadOnly,
-        &symbols,
-        1_024,
-    )
-    .map_err(|e| e.to_string())?;
-
     let mut captured: Vec<L2Tick> = Vec::with_capacity(max_ticks as usize);
-    while (captured.len() as u64) < max_ticks {
-        match stream.recv_tick() {
-            Some(tick) => {
-                wal.append_at(tick.ts_ns, &Event::Tick(tick))
-                    .map_err(|e| e.to_string())?;
-                captured.push(tick);
+    let (dropped, sess) = if broker == "dhan" {
+        let dhan = DhanAdapter::from_env(ExecutionMode::ReadOnly).map_err(|e| e.to_string())?;
+        let mut stream = DhanStreamHandle::spawn(dhan, &symbols, 1_024).map_err(|e| e.to_string())?;
+        while (captured.len() as u64) < max_ticks {
+            match stream.recv_tick() {
+                Some(tick) => {
+                    wal.append_at(tick.ts_ns, &Event::Tick(tick))
+                        .map_err(|e| e.to_string())?;
+                    captured.push(tick);
+                }
+                None => break,
             }
-            None => break,
         }
-    }
-    let dropped = stream.dropped_ticks();
-    let sess = stream.session_state();
-    stream.stop();
+        let d = stream.dropped_ticks();
+        stream.stop();
+        (d, SessionState::Active)
+    } else {
+        let kite = KiteAdapter::from_env(ExecutionMode::ReadOnly);
+        let mut stream = StreamHandle::spawn(
+            kite.bin_path().clone(),
+            ExecutionMode::ReadOnly,
+            &symbols,
+            1_024,
+        )
+        .map_err(|e| e.to_string())?;
+        while (captured.len() as u64) < max_ticks {
+            match stream.recv_tick() {
+                Some(tick) => {
+                    wal.append_at(tick.ts_ns, &Event::Tick(tick))
+                        .map_err(|e| e.to_string())?;
+                    captured.push(tick);
+                }
+                None => break,
+            }
+        }
+        let d = stream.dropped_ticks();
+        let s = stream.session_state();
+        stream.stop();
+        (d, s)
+    };
 
     wal.flush_and_sync().map_err(|e| e.to_string())?;
     let wal_hash = hash_to_hex(&wal.current_hash());
@@ -1155,13 +1274,6 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    if broker == "dhan" {
-        return Err(
-            "direct Dhan live/paper `up` wiring is deferred to v0.2. Use `--broker kite` for `up` (or `tapehelm doctor --broker dhan` to verify DhanHQ credentials)."
-                .to_owned(),
-        );
-    }
-
     let wh_root = Warehouse::default_path();
     let wal_file = wal_path.unwrap_or_else(|| wh_root.join("live_console.wal"));
     if let Some(parent) = wal_file.parent() {
@@ -1213,9 +1325,15 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
         engine.ingest_tick(Some("NIFTY26DECCE"), *first);
     }
 
-    // When streaming real `--symbols`, spawn StreamHandle upfront so missing `kite` fails fast.
-    let mut live_stream: Option<(StreamHandle, std::collections::BTreeMap<u32, String>)> =
-        if !use_demo {
+    // Spawn live stream upfront (strictly READ_ONLY feed; never invokes --confirm or POST /orders).
+    let mut live_kite_stream: Option<(StreamHandle, std::collections::BTreeMap<u32, String>)> = None;
+    let mut live_dhan_stream: Option<DhanStreamHandle> = None;
+    if !use_demo {
+        if broker == "dhan" {
+            let dhan = DhanAdapter::from_env(ExecutionMode::ReadOnly).map_err(|e| e.to_string())?;
+            live_dhan_stream =
+                Some(DhanStreamHandle::spawn(dhan, &symbols, 1_024).map_err(|e| e.to_string())?);
+        } else {
             let mut token_names = std::collections::BTreeMap::new();
             for sym in &symbols {
                 if let Ok(resolved) = engine.kite.market_resolve(sym) {
@@ -1224,10 +1342,9 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
             }
             let handle = StreamHandle::spawn(kite_bin, ExecutionMode::ReadOnly, &symbols, 1_024)
                 .map_err(|e| e.to_string())?;
-            Some((handle, token_names))
-        } else {
-            None
-        };
+            live_kite_stream = Some((handle, token_names));
+        }
+    }
 
     let token = generate_session_token().map_err(|e| e.to_string())?;
     let (events_tx, _) = broadcast::channel(256);
@@ -1251,6 +1368,7 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
 
         let stop_stream_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut stream_killer: Option<th_kite::StreamKiller> = None;
+        let mut dhan_killer: Option<DhanStreamKiller> = None;
         let mut stream_thread: Option<std::thread::JoinHandle<()>> = None;
         if use_demo && !demo_ticks.is_empty() {
             let eng = Arc::clone(&shared_engine);
@@ -1275,7 +1393,34 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
                     );
                 }
             });
-        } else if let Some((mut handle, token_names)) = live_stream.take() {
+        } else if let Some(mut handle) = live_dhan_stream.take() {
+            dhan_killer = Some(handle.kill_handle());
+            let eng = Arc::clone(&shared_engine);
+            let tx = events_tx.clone();
+            let stop_c = Arc::clone(&stop_stream_flag);
+            let fallback_sym = symbols.first().cloned();
+            stream_thread = Some(std::thread::spawn(move || {
+                while !stop_c.load(Ordering::Relaxed) {
+                    match handle.recv_tick() {
+                        Some(tick) => {
+                            if let Ok(mut g) = eng.lock() {
+                                g.ingest_tick(fallback_sym.as_deref(), tick);
+                            }
+                            let _ = tx.send(
+                                json!({
+                                    "type": "Tick",
+                                    "token": tick.instrument_token.0,
+                                    "last_price_e4": tick.last_price.raw()
+                                })
+                                .to_string(),
+                            );
+                        }
+                        None => break,
+                    }
+                }
+                handle.stop();
+            }));
+        } else if let Some((mut handle, token_names)) = live_kite_stream.take() {
             stream_killer = Some(handle.kill_handle());
             let eng = Arc::clone(&shared_engine);
             let tx = events_tx.clone();
@@ -1327,8 +1472,10 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
 
         stop_stream_flag.store(true, Ordering::Relaxed);
-        // Kill the child subprocess first so stdout closes and unblocks recv_tick() before join().
         if let Some(killer) = stream_killer.take() {
+            killer.stop();
+        }
+        if let Some(killer) = dhan_killer.take() {
             killer.stop();
         }
         if let Some(jh) = stream_thread {
@@ -1348,6 +1495,9 @@ fn cmd_daemon(args: &[String]) -> Result<(), String> {
     let mut compat: Option<String> = None;
     let mut compat_apikey: Option<String> = None;
     let mut wal_path: Option<PathBuf> = None;
+    let mut tls_cert: Option<PathBuf> = None;
+    let mut tls_key: Option<PathBuf> = None;
+    let mut allow_insecure_http = false;
     let mut demo_replay = false;
 
     let mut i = 0;
@@ -1381,6 +1531,21 @@ fn cmd_daemon(args: &[String]) -> Result<(), String> {
                 };
                 i += 1;
             }
+            "--tls-cert" => {
+                tls_cert = Some(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "missing PEM path after --tls-cert".to_owned())?,
+                ));
+                i += 1;
+            }
+            "--tls-key" => {
+                tls_key = Some(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "missing PEM path after --tls-key".to_owned())?,
+                ));
+                i += 1;
+            }
+            "--allow-insecure-http" => allow_insecure_http = true,
             "--compat" => {
                 compat = Some(
                     args.get(i + 1)
@@ -1410,12 +1575,16 @@ fn cmd_daemon(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    if broker == "dhan" {
-        return Err(
-            "direct Dhan daemon execution adapter is deferred to v0.2. Use `--broker kite` for `daemon` (or `tapehelm doctor --broker dhan` to verify DhanHQ credentials)."
-                .to_owned(),
-        );
+    if tls_cert.is_some() != tls_key.is_some() {
+        return Err("daemon TLS requires both --tls-cert and --tls-key".to_owned());
     }
+    validate_daemon_bind_security(
+        &bind_addr,
+        compat.is_some(),
+        tls_cert.is_some(),
+        allow_insecure_http,
+    )
+    .map_err(|e| e.to_string())?;
 
     let wh_root = Warehouse::default_path();
     let wal_file = wal_path.unwrap_or_else(|| wh_root.join("daemon.wal"));
@@ -1459,9 +1628,10 @@ fn cmd_daemon(args: &[String]) -> Result<(), String> {
             .await
             .map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
         let local = listener.local_addr().map_err(|e| e.to_string())?;
-        println!("TAPEHELM headless daemon listening on http://{local} (RPC: /rpc/v1/sync)");
+        let scheme = if tls_cert.is_some() { "https" } else { "http" };
+        println!("TAPEHELM headless daemon listening on {scheme}://{local} (RPC: /rpc/v1/sync)");
         println!("token={token}");
-        println!("connect: tapehelm connect --remote http://{local} --token {token}");
+        println!("connect: tapehelm connect --remote {scheme}://{local} --token {token}");
 
         if demo_replay && !demo_ticks.is_empty() {
             let eng = Arc::clone(&shared_engine);
@@ -1489,12 +1659,18 @@ fn cmd_daemon(args: &[String]) -> Result<(), String> {
         };
 
         let router = build_daemon_router(rpc_state, compat_router);
-        axum::serve(listener, router)
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
-            .await
-            .map_err(|e| e.to_string())?;
+        if let (Some(cert), Some(key)) = (tls_cert.as_deref(), tls_key.as_deref()) {
+            serve_tls(listener, router, cert, key)
+                .await
+                .map_err(|e| e.to_string())?;
+        } else {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+        }
 
         if let Ok(mut g) = shared_engine.lock() {
             let _ = g.wal.flush_and_sync();
@@ -1508,6 +1684,7 @@ fn cmd_connect(args: &[String]) -> Result<(), String> {
     let mut remote_token: Option<String> = None;
     let mut port: u16 = 7701;
     let mut mirror_wal: Option<PathBuf> = None;
+    let mut read_only = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -1543,6 +1720,7 @@ fn cmd_connect(args: &[String]) -> Result<(), String> {
                 ));
                 i += 1;
             }
+            "--read-only" => read_only = true,
             other => return Err(format!("unknown connect flag '{other}'")),
         }
         i += 1;
@@ -1567,137 +1745,39 @@ fn cmd_connect(args: &[String]) -> Result<(), String> {
         Warehouse::new(&wh_root),
         "NIFTY".to_owned(),
     );
-    engine.read_only_mirror = true;
+    engine.read_only_mirror = read_only;
 
     let local_ui_token = generate_session_token().map_err(|e| e.to_string())?;
     let (events_tx, _) = broadcast::channel(256);
     let shared_engine = Arc::new(Mutex::new(engine));
+    let sync_client = remote::RemoteSyncClient::connect(
+        &remote_url,
+        &shared_tok,
+        &mirror_path,
+        Arc::clone(&shared_engine),
+        events_tx.clone(),
+    )?;
+    if !read_only {
+        if let Ok(mut g) = shared_engine.lock() {
+            g.remote_forwarder = Some(Arc::new(sync_client.clone()));
+        }
+    }
     let app_state = AppState {
         engine: Arc::clone(&shared_engine),
         token: local_ui_token.clone(),
-        events_tx: events_tx.clone(),
+        events_tx,
     };
 
-    // Spawn background encrypted WAL catch-up thread syncing remote daemon -> mirror.wal.
-    let eng_sync = Arc::clone(&shared_engine);
-    let sync_url = format!("{remote_url}/rpc/v1/sync");
+    // Background encrypted WAL catch-up thread syncing remote daemon -> mirror.wal.
+    let sync_bg = sync_client;
     std::thread::spawn(move || {
-        let mut salt = [0u8; 3];
-        if let Err(e) = getrandom::getrandom(&mut salt) {
-            eprintln!("connect error: failed to generate sync salt: {e}");
-            return;
-        }
-        let cipher = match SyncCipher::from_token(&shared_tok, salt) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("connect error: failed to initialize AEAD cipher: {e}");
-                return;
-            }
-        };
-        let mut mirror = match WalMirror::open(&mirror_path) {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!(
-                    "connect error: failed to open mirror WAL '{}': {e}",
-                    mirror_path.display()
-                );
-                return;
-            }
-        };
-        let client = match reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("connect error: failed to build HTTP client: {e}");
-                return;
-            }
-        };
-        let mut tx_counter: u64 = 0;
-        let mut rx_guard = ReplayGuard::new();
         let mut backoff_ms: u64 = 500;
         let mut last_err: Option<String> = None;
         loop {
-            tx_counter = tx_counter.saturating_add(1);
-            let req = SyncRequest::CatchUp {
-                after_seq_id: mirror.last_seen_seq_id(),
-                max_frames: 256,
-            };
-            let step_res: Result<usize, String> = (|| {
-                let pt = serde_json::to_vec(&req).map_err(|e| format!("encode error: {e}"))?;
-                let frame = cipher
-                    .seal(DIR_C2S, tx_counter, &pt)
-                    .map_err(|e| format!("seal error: {e}"))?;
-                let resp = client
-                    .post(&sync_url)
-                    .header("Content-Type", "application/octet-stream")
-                    .body(frame)
-                    .send()
-                    .map_err(|e| format!("RPC transport error ({sync_url}): {e}"))?;
-                if !resp.status().is_success() {
-                    return Err(format!("RPC server returned HTTP {}", resp.status()));
-                }
-                let bytes = resp
-                    .bytes()
-                    .map_err(|e| format!("RPC read error: {e}"))?;
-                let dec = cipher
-                    .open(DIR_S2C, &bytes, &mut rx_guard)
-                    .map_err(|e| format!("AEAD verify/decrypt failed: {e}"))?;
-                match serde_json::from_slice::<SyncResponse>(&dec)
-                    .map_err(|e| format!("RPC decode error: {e}"))?
-                {
-                    SyncResponse::WalBatch { raw_frames, .. } => {
-                        let applied = mirror
-                            .apply_batch(&raw_frames)
-                            .map_err(|e| format!("mirror WAL apply failed: {e}"))?;
-                        if let Ok(mut g) = eng_sync.lock() {
-                            for raw in &raw_frames {
-                                if raw.len() >= HEADER_LEN + TRAILER_LEN {
-                                    if let Ok(hdr_arr) = raw[..HEADER_LEN].try_into() {
-                                        let hdr = decode_header(&hdr_arr);
-                                        let body_end = HEADER_LEN + hdr.payload_len as usize;
-                                        if body_end <= raw.len() {
-                                            match decode_event_payload(
-                                                hdr.kind,
-                                                &raw[HEADER_LEN..body_end],
-                                            ) {
-                                                Ok(Event::Tick(tick)) => {
-                                                    let existing_sym = g
-                                                        .token_symbols
-                                                        .get(&tick.instrument_token)
-                                                        .cloned();
-                                                    g.ingest_tick(existing_sym.as_deref(), tick);
-                                                }
-                                                Ok(Event::SessionMarker { note })
-                                                    if note == KILL_SWITCH_LATCHED_MARKER =>
-                                                {
-                                                    g.risk.trigger_manual_kill_switch();
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if applied > 0 {
-                            let _ = events_tx
-                                .send(json!({ "type": "Tick", "synced": applied }).to_string());
-                        }
-                        Ok(applied)
-                    }
-                    SyncResponse::Error { code, message } => {
-                        Err(format!("remote RPC error {code}: {message}"))
-                    }
-                    other => Err(format!("unexpected RPC response variant: {other:?}")),
-                }
-            })();
-
-            match step_res {
+            match sync_bg.catch_up_once() {
                 Ok(_) => {
                     if last_err.take().is_some() {
-                        eprintln!("connect sync recovered ({sync_url})");
+                        eprintln!("connect sync recovered ({remote_url})");
                     }
                     backoff_ms = 500;
                 }
@@ -1720,10 +1800,15 @@ fn cmd_connect(args: &[String]) -> Result<(), String> {
     rt.block_on(async move {
         let listener = bind_localhost(port).await.map_err(|e| e.to_string())?;
         let local_port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        println!(
-            "TAPEHELM read-only WAL mirror listening on http://127.0.0.1:{local_port}/#token={local_ui_token}"
-        );
-        println!("note: local orders and kill-switch mutations are disabled in connect mode (v0.1.0)");
+        if read_only {
+            println!(
+                "TAPEHELM read-only WAL mirror listening on http://127.0.0.1:{local_port}/#token={local_ui_token}"
+            );
+        } else {
+            println!(
+                "TAPEHELM connected console (write-forwarding enabled) listening on http://127.0.0.1:{local_port}/#token={local_ui_token}"
+            );
+        }
         let _ = std::io::Write::flush(&mut std::io::stdout());
         axum::serve(listener, build_router_with_compat(app_state, None))
             .with_graceful_shutdown(async {

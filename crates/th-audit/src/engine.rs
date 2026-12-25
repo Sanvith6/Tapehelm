@@ -1,7 +1,7 @@
 //! FIFO round-trip matching, post-April 2026 fee attribution, revenge detection,
 //! and counterfactual equity simulators (pure integer math).
 
-use crate::csv_io::AuditFill;
+use crate::csv_io::{resolve_segment_hint, AuditFill, BrokerCsvFormat};
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
 use th_book::{calculate_fees, notional_raw_to_paise, Segment};
@@ -103,6 +103,9 @@ pub struct CounterfactualResult {
 pub struct AuditReport {
     /// Total ingested execution fills.
     pub total_fills: u64,
+    /// Auto-detected broker CSV format, if imported from CSV.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker_format: Option<BrokerCsvFormat>,
     /// Total FIFO closed round-trips.
     pub round_trip_count: u64,
     /// Unmatched open lot quantities remaining at EOF.
@@ -355,6 +358,7 @@ pub fn run_audit(fills: &[AuditFill], config: AuditConfig) -> AuditReport {
 
     AuditReport {
         total_fills: fills.len() as u64,
+        broker_format: None,
         round_trip_count: count,
         open_lots_remaining,
         gross_pnl_paise: gross_total,
@@ -373,25 +377,7 @@ pub fn run_audit(fills: &[AuditFill], config: AuditConfig) -> AuditReport {
 }
 
 fn resolve_pair_segment(raw_segment: &str, exchange: &str, symbol: &str, same_day: bool) -> Segment {
-    let seg = raw_segment.trim().to_ascii_uppercase();
-    let sym = symbol.trim().to_ascii_uppercase();
-    let exch = exchange.trim().to_ascii_uppercase();
-    if seg == "OPT" || seg == "OPTIONS" {
-        return Segment::FnoOptions;
-    }
-    if seg == "FUT" || seg == "FUTURES" {
-        return Segment::FnoFutures;
-    }
-    if seg == "FO" || seg == "NFO" || seg == "BFO" || exch == "NFO" || exch == "BFO" {
-        if sym.ends_with("CE") || sym.ends_with("PE") {
-            return Segment::FnoOptions;
-        }
-        return Segment::FnoFutures;
-    }
-    if seg == "MIS" || same_day {
-        return Segment::EquityIntraday;
-    }
-    Segment::EquityDelivery
+    resolve_segment_hint(raw_segment, exchange, symbol, same_day)
 }
 
 fn sim_daily_loss_cap(rts: &[RoundTrip], actual: i64, max_loss_paise: i64) -> CounterfactualResult {

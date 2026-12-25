@@ -93,7 +93,7 @@ async fn split_daemon_disconnect_reconnect_catches_up_with_identical_sha256() {
     let app = build_daemon_router(rpc_state, None);
 
     // Session 1: client pulls frames 1..=10.
-    let c1 = SyncCipher::from_token(&token, [0x11, 0x22, 0x33]).unwrap();
+    let c1 = SyncCipher::from_token(&token, [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]).unwrap();
     let mut g1 = ReplayGuard::new();
     let mut mirror = WalMirror::open(mirror_wal_tmp.path()).unwrap();
 
@@ -133,7 +133,7 @@ async fn split_daemon_disconnect_reconnect_catches_up_with_identical_sha256() {
 
     // Session 2 (reconnect with fresh session_salt): submit paper order (+3 WAL frames: 18..=20)
     // and trip kill switch, then catch up from seq_id == 10.
-    let c2 = SyncCipher::from_token(&token, [0x44, 0x55, 0x66]).unwrap();
+    let c2 = SyncCipher::from_token(&token, [0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB]).unwrap();
     let mut g2 = ReplayGuard::new();
 
     let order_resp = send_rpc(
@@ -149,6 +149,10 @@ async fn split_daemon_disconnect_reconnect_catches_up_with_identical_sha256() {
             product: Product::Mis,
             qty: Qty::from_raw(5),
             limit_price: None,
+            trigger_price: None,
+            trailing_offset: None,
+            order_type_label: None,
+            note: None,
             client_order_id: Some("remote-1".to_owned()),
         }),
     )
