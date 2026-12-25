@@ -205,3 +205,39 @@ async fn openalgo_v1_blocked_in_read_only_mode() {
     assert_eq!(res["status"], "error");
     assert!(res["message"].as_str().unwrap().contains("MODE_READ_ONLY"));
 }
+
+#[tokio::test]
+async fn openalgo_v1_injection_payloads_never_trigger_confirm_tripwire() {
+    std::env::set_var("MOCK_KITE_CONFIRM_TRIPWIRE", "1");
+    let (state, _wal) = setup(ExecutionMode::PaperOnly);
+    let key = "oa-rt-key";
+    let app = build_router_with_compat(
+        state.clone(),
+        Some(build_openalgo_router(state, key.to_owned())),
+    );
+    let payloads = [
+        "INFY --confirm",
+        "INFY --dry-run=false",
+        "INFY; rm -rf /",
+        "request post /orders/regular",
+    ];
+    for sym in payloads {
+        let (code, body) = post_json(
+            app.clone(),
+            "/api/v1/placeorder",
+            json!({
+                "apikey": key,
+                "symbol": sym,
+                "action": "BUY",
+                "exchange": "NSE",
+                "pricetype": "MARKET",
+                "product": "MIS",
+                "quantity": 1
+            }),
+        )
+        .await;
+        // Must never crash, never return 99, never invoke live kite --confirm.
+        assert_ne!(code, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["status"], "error");
+    }
+}

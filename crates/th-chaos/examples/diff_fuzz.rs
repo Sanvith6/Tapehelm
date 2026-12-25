@@ -65,6 +65,8 @@ fn run_fuzz(ops: u64, seed: u64, tag: &str) -> Result<FuzzStats, Box<dyn std::er
 
     let mut rng = SplitMix64::new(seed);
     let mut stats = FuzzStats::default();
+    let max_disk_checks: u64 = 20;
+    let wal_check_stride: u64 = (ops / 10).max(1);
     let mut seen_ids: BTreeSet<String> = BTreeSet::new();
     let mut recent_ids: Vec<String> = Vec::new();
     let mut marks: BTreeMap<InstrumentToken, Price> = BTreeMap::new();
@@ -206,8 +208,11 @@ fn run_fuzz(ops: u64, seed: u64, tag: &str) -> Result<FuzzStats, Box<dyn std::er
             seq.process_tick(burst_tick)?;
             stats.ticks += 1;
         } else if roll < 97 {
-            // 4%: Simulated SIGKILL torn trailing WAL frame recovery (every ~200th hit to stay fast).
-            if rng.next_range_u64(250) == 0 {
+            // 4%: Simulated SIGKILL torn trailing WAL frame recovery (capped to avoid O(N^2) SSD thrashing on 1M+ ops).
+            if stats.crash_recoveries < max_disk_checks
+                && rng.next_range_u64(250) == 0
+                && (stats.ops % (wal_check_stride / 2).max(1) < 250 || ops <= 100_000)
+            {
                 seq.flush_and_sync()?;
                 let expected_hash = seq.final_state_hash();
                 let _ = expected_hash;
@@ -239,7 +244,10 @@ fn run_fuzz(ops: u64, seed: u64, tag: &str) -> Result<FuzzStats, Box<dyn std::er
                     stats.crash_recoveries += 1;
                 }
             }
-        } else if rng.next_range_u64(250) == 0 {
+        } else if stats.wal_verifications < 10
+            && rng.next_range_u64(250) == 0
+            && (stats.ops % wal_check_stride < 500 || ops <= 100_000)
+        {
             // 3%: Mid-run strict WAL replay hash parity check.
             seq.flush_and_sync()?;
             let _ = replay_from_path(&wal_path)?;

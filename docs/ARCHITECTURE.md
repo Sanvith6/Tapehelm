@@ -41,7 +41,7 @@ flowchart LR
 |---|---|---|
 | `th-core` | Fixed-point `Price(i64)`, `Qty(i64)`, `Copy` 5-level `L2Tick`, `Event`, `Clock`, `BrokerAdapter` | No |
 | `th-wal` | Append-only binary WAL, CRC32 framing, `SIGKILL` tail recovery, `SyncPolicy`, SHA-256 hash, raw frame extractor | No |
-| `th-mock-kite` | Wire-compatible offline `kite-cli` v0.2.9+ fake binary (`mock-kite`), fault injection, exit `99` `--confirm` tripwire | No |
+| `th-mock-kite` | Wire-compatible offline `kite-cli` v0.2.9 / v0.2.10 fake binary (`mock-kite`: `portfolio summary`, `--mtf`, `session_expired`, `SENSEX`/`BANKEX`), fault injection, exit `99` `--confirm` tripwire | No |
 | `th-book` | 5-level `L2Matcher`, post-April 2026 Zerodha/NSE statutory fee calculator (`i128`), `PaperLedger` | No |
 | `th-risk` | Synchronous fail-closed `RiskKernel` (mode lock, kill switch, idempotency, caps, anti-revenge, rate shaper) | No |
 | `th-chaos` | `SplitMix64` PRNG, 3 chaos scenarios, single-writer `Sequencer`, `Strategy` trait, `BarAggregator`, fuzz & latency benches | No |
@@ -53,7 +53,7 @@ flowchart LR
 | `th-dhan` | Direct DhanHQ v2 `BrokerAdapter` (`rustls-tls`, redacted `Debug`, `DhanRatePacer`, mutation lock) | No |
 | `th-sync` | HKDF-SHA256 + ChaCha20-Poly1305 AEAD RPC codec, `ReplayGuard`, and `WalMirror` | No |
 | `th-server` | Localhost-only authenticated Axum server, `rust-embed` UI, WebSocket stream, headless `/rpc/v1/sync` | No |
-| `th-cli` | Single-binary `tapehelm` CLI (`doctor`, `audit`, `replay`, `record`, `archive`, `up`, `daemon`, `connect`, `mcp`) | No |
+| `th-cli` | Single-binary `tapehelm` CLI (`--version`/`-V`/`version`, `doctor`, `audit`, `replay`, `record`, `archive`, `up`, `daemon`, `connect`, `completions`, `mcp`) | No |
 | `th-py` *(excluded)* | PyO3 `0.23` `abi3-py310` Python Strategy SDK (`maturin` build) wrapping `th-chaos` & `th-audit` | No |
 
 ---
@@ -85,3 +85,9 @@ Transcendental math (`exp`, `ln`, `sqrt`) for Black-Scholes IV/Greeks and Dealer
 
 ### 4. OI Unit Convention (Kite Share Quantity)
 Zerodha Kite reports NFO `oi` in **share quantity** rather than lot count. `analyze_option_chain_gex()` defaults to `oi_is_quantity = true` (`contract_multiplier = 1`) so Net GEX is never double-multiplied by `lot_size`.
+
+### 5. `v0.1.0` Scope Boundaries
+- **`tapehelm connect`:** Operates as a **read-only encrypted WAL mirror** in the local UI (local `POST /api/paper/order` and `POST /api/risk/kill-switch` return `403`). Encrypted `/rpc/v1/sync` supports remote RPCs directly; UI write-forwarding is slated for `v0.2.0`.
+- **Multi-broker CLI wiring:** `--broker dhan` is live on `tapehelm doctor` and verified in `th-dhan`. Direct Dhan streaming/console execution on `up`/`daemon` is slated for `v0.2.0`; both commands explicitly reject `--broker dhan` in `v0.1.0` and use `--broker kite`.
+- **OpenAlgo v1 shim (`th-compat`):** `POST /api/v1/cancelorder` and `POST /api/v1/cancelallorder` are instant-fill market-shim no-ops because `v0.1.0` does not maintain a resting limit order book.
+- **Unique Parquet partitions:** `record` and `archive` generate IST `YYYY-MM-DD` partition directories and unique `<prefix>_<HHMMSS>_<mmm>_<pid>_<seq>` identifiers so back-to-back runs never overwrite earlier captures.

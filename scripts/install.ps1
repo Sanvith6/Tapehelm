@@ -13,8 +13,21 @@ $InstallDir = if ($env:TAPEHELM_INSTALL_DIR) {
 }
 $Target = 'x86_64-pc-windows-msvc'
 
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+function Assert-HttpsUrl {
+    param([Parameter(Mandatory=$true)][string]$Url)
+    $parsed = [Uri]$Url
+    if ($parsed.Scheme -ne 'https') {
+        throw "Refusing non-HTTPS URL (downgrade blocked): $Url"
+    }
+}
+
+$ApiUrl = "https://api.github.com/repos/$Repo/releases/latest"
+Assert-HttpsUrl $ApiUrl
+
 if ($Version -eq 'latest') {
-    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -UseBasicParsing
+    $release = Invoke-RestMethod -Uri $ApiUrl -UseBasicParsing -MaximumRedirection 5
     $Tag = $release.tag_name
 } else {
     $Tag = $Version
@@ -26,6 +39,11 @@ if ([string]::IsNullOrWhiteSpace($Tag)) {
 
 $Archive = "tapehelm-$Tag-$Target.zip"
 $BaseUrl = "https://github.com/$Repo/releases/download/$Tag"
+$ZipUrl = "$BaseUrl/$Archive"
+$SumsUrl = "$BaseUrl/SHA256SUMS.txt"
+Assert-HttpsUrl $ZipUrl
+Assert-HttpsUrl $SumsUrl
+
 $TmpDir = Join-Path $env:TEMP ("tapehelm-install-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
 
@@ -34,8 +52,14 @@ try {
     $SumsPath = Join-Path $TmpDir 'SHA256SUMS.txt'
 
     Write-Host "Downloading $Archive from $Repo..."
-    Invoke-WebRequest -Uri "$BaseUrl/$Archive" -OutFile $ZipPath -UseBasicParsing
-    Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath -UseBasicParsing
+    $zipResp = Invoke-WebRequest -Uri $ZipUrl -OutFile $ZipPath -UseBasicParsing -PassThru -MaximumRedirection 5
+    if ($zipResp.BaseResponse.ResponseUri -and $zipResp.BaseResponse.ResponseUri.Scheme -ne 'https') {
+        throw "Refused non-HTTPS redirect for archive: $($zipResp.BaseResponse.ResponseUri)"
+    }
+    $sumResp = Invoke-WebRequest -Uri $SumsUrl -OutFile $SumsPath -UseBasicParsing -PassThru -MaximumRedirection 5
+    if ($sumResp.BaseResponse.ResponseUri -and $sumResp.BaseResponse.ResponseUri.Scheme -ne 'https') {
+        throw "Refused non-HTTPS redirect for checksums: $($sumResp.BaseResponse.ResponseUri)"
+    }
 
     $sumLine = Get-Content -Path $SumsPath | Where-Object { $_ -match "\s$([regex]::Escape($Archive))$" } | Select-Object -First 1
     if (-not $sumLine) {

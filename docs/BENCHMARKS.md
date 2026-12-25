@@ -1,6 +1,6 @@
 # Benchmarks & Differential Fuzzing
 
-All figures below were measured directly from `--release` builds (`lto = "thin"`, `codegen-units = 1`, `opt-level = 3`) on **Windows (x86_64 MSVC), `rustc 1.99.1`**. Numbers will vary by CPU and storage device; re-run the commands below on your own hardware.
+All figures below are single-machine snapshot measurements from `--release` builds (`lto = "thin"`, `codegen-units = 1`, `opt-level = 3`) on **Windows (x86_64 MSVC), `rustc 1.99.1`**. Across repeated runs on the same machine, observed ranges were: `order_only:never` `p99 = 2.7–4.0 μs` (`p50 = 1.0–1.4 μs`), `tick_only` `1.48–1.75M ticks/s` (`p99 = 0.5–1.1 μs`), and cold WAL replay `494–679 MiB/s` (`38.47–52.86 ms`). Numbers will vary by CPU and storage device; re-run the commands below on your own hardware.
 
 ---
 

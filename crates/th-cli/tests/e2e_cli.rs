@@ -1,0 +1,526 @@
+//! Full-stack live-binary E2E suite for `tapehelm` (`CARGO_BIN_EXE_tapehelm`).
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use futures_util::StreamExt;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use tempfile::TempDir;
+use th_store::read_ticks_parquet;
+use th_wal::replay_from_path;
+use tokio_tungstenite::connect_async;
+
+fn tapehelm_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_tapehelm"))
+}
+
+fn mock_kite_bin() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let target_dir = exe.parent().unwrap().parent().unwrap();
+    let name = if cfg!(windows) { "mock-kite.exe" } else { "mock-kite" };
+    let candidate = target_dir.join(name);
+    if !candidate.exists() {
+        let status = Command::new(env!("CARGO"))
+            .args(["build", "-p", "th-mock-kite", "--bin", "mock-kite", "--quiet"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    candidate
+}
+
+fn fixture_csv() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("tests")
+        .join("fixtures")
+        .join("sample_console_tradebook.csv")
+}
+
+#[test]
+fn cli_version_completions_doctor_audit_replay_record_and_archive() {
+    let bin = tapehelm_bin();
+    let mk = mock_kite_bin();
+    let tmp = TempDir::new().unwrap();
+
+    // --version & -V
+    for flag in ["--version", "-V"] {
+        let out = Command::new(&bin).arg(flag).output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tapehelm 0.1.0");
+    }
+
+    // completions for all 4 shells
+    for shell in ["bash", "zsh", "fish", "powershell"] {
+        let out = Command::new(&bin).args(["completions", shell]).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "shell={shell}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("tapehelm"));
+    }
+
+    // doctor --json (active)
+    let doc = Command::new(&bin)
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(doc.status.code(), Some(0));
+    let dv: Value = serde_json::from_slice(&doc.stdout).unwrap();
+    assert_eq!(dv["authenticated"], true);
+
+    // doctor --json (session_expired)
+    let expired = Command::new(&bin)
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .env("MOCK_KITE_FAIL_MODE", "session_expired")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert_ne!(expired.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&expired.stderr).to_ascii_lowercase().contains("session"));
+
+    // audit --csv --json
+    let aud = Command::new(&bin)
+        .args(["audit", "--csv", fixture_csv().to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(aud.status.code(), Some(0));
+    let av: Value = serde_json::from_slice(&aud.stdout).unwrap();
+    assert_eq!(av["round_trip_count"], 9);
+    assert_eq!(av["revenge_trades"], 2);
+
+    // replay --chaos all --ticks 5000 --json
+    let rep = Command::new(&bin)
+        .args(["replay", "--chaos", "all", "--ticks", "5000", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(rep.status.code(), Some(0));
+    let rv: Value = serde_json::from_slice(&rep.stdout).unwrap();
+    assert_eq!(rv.as_array().unwrap().len(), 3);
+
+    // record --symbols NSE:INFY --max-ticks 15 twice -> 2 distinct Parquet files (no overwrite)
+    let rec_dir = tmp.path().join("rec");
+    let mut rec_paths = Vec::new();
+    for _ in 0..2 {
+        let rec = Command::new(&bin)
+            .env("TAPEHELM_KITE_BIN", &mk)
+            .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+            .args([
+                "record",
+                "--symbols",
+                "NSE:INFY",
+                "--max-ticks",
+                "15",
+                "--out-dir",
+                rec_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            rec.status.code(),
+            Some(0),
+            "stderr={}",
+            String::from_utf8_lossy(&rec.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&rec.stdout);
+        let pq_str = stdout
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("parquet="))
+            .expect("record output missing parquet=<path>");
+        let pq = PathBuf::from(pq_str);
+        assert!(pq.exists(), "missing recorded parquet {}", pq.display());
+        assert!(
+            !pq_str.contains("rec001"),
+            "expected dynamic run id, got {pq_str}"
+        );
+        let ticks = read_ticks_parquet(&pq).unwrap();
+        assert_eq!(ticks.len(), 15);
+        rec_paths.push(pq);
+    }
+    assert_ne!(
+        rec_paths[0], rec_paths[1],
+        "back-to-back record runs overwrote the same parquet file"
+    );
+
+    // archive NIFTY and SENSEX (BFO)
+    for underlying in ["NIFTY", "SENSEX"] {
+        let arch = Command::new(&bin)
+            .env("TAPEHELM_KITE_BIN", &mk)
+            .args([
+                "archive",
+                "--underlying",
+                underlying,
+                "--strikes",
+                "5",
+                "--out-dir",
+                rec_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(arch.status.code(), Some(0), "underlying={underlying}");
+        let out_str = String::from_utf8_lossy(&arch.stdout);
+        assert!(out_str.contains(&format!("Underlying: {underlying}")));
+    }
+}
+
+#[test]
+fn mcp_serve_over_real_stdio_pipes() {
+    let mut child = Command::new(tapehelm_bin())
+        .env("TAPEHELM_KITE_BIN", mock_kite_bin())
+        .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+        .args(["mcp", "serve", "--mode", "paper-only"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    let reqs = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_session_health","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"simulate_paper_order","arguments":{"exchange":"NSE","symbol":"INFY","side":"BUY","quantity":2}}}"#,
+    ];
+    for r in reqs {
+        writeln!(stdin, "{r}").unwrap();
+    }
+    stdin.flush().unwrap();
+    drop(stdin);
+
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
+        .collect();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(lines[2]["result"]["isError"], false);
+    assert_eq!(lines[3]["result"]["isError"], false);
+}
+
+#[tokio::test]
+async fn up_server_http_compat_and_live_websocket_stream() {
+    let tmp = TempDir::new().unwrap();
+    let wal_path = tmp.path().join("up.wal");
+    let mut child = Command::new(tapehelm_bin())
+        .env("TAPEHELM_KITE_BIN", mock_kite_bin())
+        .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+        .args([
+            "up",
+            "--port",
+            "0",
+            "--demo-replay",
+            "--compat",
+            "openalgo-v1",
+            "--compat-apikey",
+            "oa-e2e-key",
+            "--wal",
+            wal_path.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let url_part = line.split_whitespace().last().unwrap();
+    let (base, tok_part) = url_part.split_once("/#token=").unwrap();
+    let token = tok_part.trim().to_owned();
+    let base = base.to_owned();
+    let ws_url = format!("{}/ws/stream?token={token}", base.replace("http://", "ws://"));
+
+    // Connect real WebSocket client and assert Tick + RiskEvent arrive.
+    let (mut ws_stream, _) = connect_async(&ws_url).await.unwrap();
+    let client = reqwest::Client::new();
+
+    // Hit /api/paper/order + /api/v1/placeorder + /api/risk/kill-switch.
+    let ord = client
+        .post(format!("{base}/api/paper/order"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "exchange": "NFO",
+            "symbol": "NIFTY26DECCE",
+            "side": "BUY",
+            "order_type": "MARKET",
+            "product": "NRML",
+            "quantity": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ord.status().as_u16(), 200);
+
+    let oa = client
+        .post(format!("{base}/api/v1/placeorder"))
+        .json(&json!({
+            "apikey": "oa-e2e-key",
+            "symbol": "NIFTY26DECCE",
+            "action": "BUY",
+            "exchange": "NFO",
+            "pricetype": "MARKET",
+            "product": "NRML",
+            "quantity": "1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oa.status().as_u16(), 200);
+    let oa_json: Value = oa.json().await.unwrap();
+    assert_eq!(oa_json["status"], "success");
+
+    let ks = client
+        .post(format!("{base}/api/risk/kill-switch"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ks.status().as_u16(), 200);
+
+    let mut saw_tick = false;
+    let mut saw_risk = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && (!saw_tick || !saw_risk) {
+        if let Ok(Some(Ok(msg))) =
+            tokio::time::timeout(std::time::Duration::from_millis(600), ws_stream.next()).await
+        {
+            if let Ok(txt) = msg.into_text() {
+                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                    match v["type"].as_str() {
+                        Some("Tick") => saw_tick = true,
+                        Some("RiskEvent") => saw_risk = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(saw_tick, "did not receive live Tick frame over WS");
+    assert!(saw_risk, "did not receive RiskEvent frame over WS");
+}
+
+#[test]
+fn dual_process_daemon_and_connect_sync_identical_wal_sha256() {
+    let tmp = TempDir::new().unwrap();
+    let daemon_wal = tmp.path().join("daemon.wal");
+    let mirror_wal = tmp.path().join("mirror.wal");
+
+    let mut daemon = Command::new(tapehelm_bin())
+        .env("TAPEHELM_KITE_BIN", mock_kite_bin())
+        .args([
+            "daemon",
+            "--bind",
+            "127.0.0.1:0",
+            "--demo-replay",
+            "--wal",
+            daemon_wal.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut d_out = BufReader::new(daemon.stdout.take().unwrap());
+    let mut l1 = String::new();
+    let mut l2 = String::new();
+    d_out.read_line(&mut l1).unwrap();
+    d_out.read_line(&mut l2).unwrap();
+
+    let addr = l1
+        .split("http://")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
+    let token = l2.trim().strip_prefix("token=").unwrap().to_owned();
+
+    let mut proxy = Command::new(tapehelm_bin())
+        .env("TAPEHELM_KITE_BIN", mock_kite_bin())
+        .args([
+            "connect",
+            "--remote",
+            &format!("http://{addr}"),
+            "--token",
+            &token,
+            "--port",
+            "0",
+            "--mirror-wal",
+            mirror_wal.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    // Let demo ticks replicate across the encrypted tunnel.
+    std::thread::sleep(std::time::Duration::from_millis(1_800));
+
+    let _ = proxy.kill();
+    let _ = daemon.kill();
+    let _ = proxy.wait();
+    let _ = daemon.wait();
+
+    let mirror_rep = replay_from_path(&mirror_wal).unwrap();
+    let daemon_rep = replay_from_path(&daemon_wal).unwrap();
+    assert!(!mirror_rep.records.is_empty(), "mirror.wal received zero frames");
+    assert!(mirror_rep.records.len() <= daemon_rep.records.len());
+    // Every mirrored frame must match the exact prefix of daemon.wal!
+    for (m, d) in mirror_rep.records.iter().zip(daemon_rep.records.iter()) {
+        assert_eq!(m, d, "mirrored WAL frame diverged from daemon");
+    }
+}
+
+#[tokio::test]
+async fn fix2_cli_usage_exit2_missing_kite_dhan_guard_live_symbols_and_mirror_readonly() {
+    let bin = tapehelm_bin();
+    let mk = mock_kite_bin();
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Unknown subcommand exits 2 (POSIX usage error).
+    let unk = Command::new(&bin).arg("no-such-subcommand").output().unwrap();
+    assert_eq!(unk.status.code(), Some(2));
+
+    // 2. Missing kite binary prints actionable install + TAPEHELM_KITE_BIN guidance.
+    let miss = Command::new(&bin)
+        .env("TAPEHELM_KITE_BIN", "definitely_missing_kite_exe_xyz")
+        .arg("doctor")
+        .output()
+        .unwrap();
+    assert_eq!(miss.status.code(), Some(1));
+    let miss_err = String::from_utf8_lossy(&miss.stderr);
+    assert!(
+        miss_err.contains("zerodha/kite-cli") && miss_err.contains("TAPEHELM_KITE_BIN"),
+        "expected actionable guidance, got: {miss_err}"
+    );
+
+    // 3. `--broker dhan` rejected honestly on `up` and `daemon`.
+    for sub in ["up", "daemon"] {
+        let out = Command::new(&bin)
+            .args([sub, "--broker", "dhan"])
+            .output()
+            .unwrap();
+        assert_ne!(out.status.code(), Some(0), "sub={sub}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("deferred to v0.2"),
+            "sub={sub} unexpected stderr: {err}"
+        );
+    }
+
+    // 4. `up --symbols NSE:INFY` (no --demo-replay) spawns live StreamHandle ticks.
+    let up_wal = tmp.path().join("up_live.wal");
+    let mut up_child = Command::new(&bin)
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .env("MOCK_KITE_STREAM_COUNT", "10")
+        .args([
+            "up",
+            "--port",
+            "0",
+            "--symbols",
+            "NSE:INFY",
+            "--wal",
+            up_wal.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut u_out = BufReader::new(up_child.stdout.take().unwrap());
+    let mut u_line = String::new();
+    u_out.read_line(&mut u_line).unwrap();
+    let u_url = u_line
+        .split_whitespace()
+        .find(|w| w.starts_with("http://127.0.0.1:"))
+        .expect("missing console URL")
+        .to_owned();
+    let (u_base, u_tok) = u_url.split_once("/#token=").unwrap();
+
+    let client = reqwest::Client::new();
+    let mut got_live_tick = false;
+    for _ in 0..10 {
+        if let Ok(resp) = client
+            .get(format!("{u_base}/api/paper"))
+            .header("Authorization", format!("Bearer {u_tok}"))
+            .send()
+            .await
+        {
+            if let Ok(v) = resp.json::<Value>().await {
+                if v["ticks"].as_array().is_some_and(|arr| !arr.is_empty()) {
+                    got_live_tick = true;
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+    let _ = up_child.kill();
+    let _ = up_child.wait();
+    assert!(got_live_tick, "`up --symbols NSE:INFY` did not ingest live ticks");
+
+    // 5. `connect` operates as read-only WAL mirror and rejects local order/kill-switch mutations.
+    let mirror_wal = tmp.path().join("mirror_ro.wal");
+    let mut proxy = Command::new(&bin)
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .args([
+            "connect",
+            "--remote",
+            "http://127.0.0.1:1",
+            "--token",
+            "00112233445566778899aabbccddeeff",
+            "--port",
+            "0",
+            "--mirror-wal",
+            mirror_wal.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut p_out = BufReader::new(proxy.stdout.take().unwrap());
+    let mut p_line = String::new();
+    p_out.read_line(&mut p_line).unwrap();
+    let p_url = p_line
+        .split_whitespace()
+        .find(|w| w.starts_with("http://127.0.0.1:"))
+        .expect("missing connect proxy URL")
+        .to_owned();
+    let (p_base, p_tok) = p_url.split_once("/#token=").unwrap();
+
+    let ord_resp = client
+        .post(format!("{p_base}/api/paper/order"))
+        .header("Authorization", format!("Bearer {p_tok}"))
+        .json(&json!({
+            "exchange": "NSE",
+            "symbol": "INFY",
+            "side": "BUY",
+            "order_type": "MARKET",
+            "product": "MIS",
+            "quantity": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ord_resp.status().as_u16(), 403);
+    assert!(ord_resp.text().await.unwrap().contains("read-only WAL mirror"));
+
+    let ks_resp = client
+        .post(format!("{p_base}/api/risk/kill-switch"))
+        .header("Authorization", format!("Bearer {p_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ks_resp.status().as_u16(), 403);
+    assert!(ks_resp.text().await.unwrap().contains("read-only WAL mirror"));
+
+    let _ = proxy.kill();
+    let _ = proxy.wait();
+}

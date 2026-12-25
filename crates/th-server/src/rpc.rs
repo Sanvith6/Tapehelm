@@ -1,9 +1,11 @@
 //! Headless encrypted RPC router (`POST /rpc/v1/sync`) for split VPS/desktop operation.
 
+use crate::routes::host_origin_and_headers_middleware;
 use crate::state::{AppState, PaperOrderParams};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, StatusCode};
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
@@ -53,10 +55,11 @@ pub fn build_daemon_router(rpc: RpcState, compat_v1: Option<Router>) -> Router {
             post(handle_rpc_sync).layer(DefaultBodyLimit::max(MAX_RPC_BODY_BYTES)),
         )
         .with_state(rpc);
-    match compat_v1 {
+    let router = match compat_v1 {
         Some(compat) => base.nest("/api/v1", compat),
         None => base,
-    }
+    };
+    router.layer(middleware::from_fn(host_origin_and_headers_middleware))
 }
 
 async fn handle_rpc_sync(State(rpc): State<RpcState>, body: Bytes) -> Response {
@@ -186,7 +189,12 @@ fn dispatch_sync_request(rpc: &RpcState, req: SyncRequest) -> SyncResponse {
                     message: "engine lock poisoned".to_owned(),
                 };
             };
-            guard.risk.trigger_manual_kill_switch();
+            if let Err(msg) = guard.trip_manual_kill_switch() {
+                return SyncResponse::Error {
+                    code: 500,
+                    message: msg,
+                };
+            }
             let tip = guard.wal.next_seq_id().saturating_sub(1);
             SyncResponse::OrderResult {
                 verdict_allowed: true,

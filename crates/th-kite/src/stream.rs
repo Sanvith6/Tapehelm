@@ -1,7 +1,7 @@
 //! Supervised NDJSON tick streaming from `kite-cli stream ticks` with bounded backpressure.
 
 use crate::adapter::parse_ndjson_tick;
-use crate::guard::{validate_args, validate_param, KiteError};
+use crate::guard::{map_spawn_error, validate_args, validate_param, KiteError};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -16,7 +16,7 @@ use th_core::{ExecutionMode, L2Tick};
 pub enum SessionState {
     /// Session is active and streaming/API reads are permitted.
     Active,
-    /// Daily 06:00 IST session expired or missing (`kite login` required).
+    /// Daily 06:00 IST session expired or missing (`kite auth login` required).
     MissingSession,
     /// Request blocked by Cloudflare challenge.
     CloudflareBlocked,
@@ -28,7 +28,7 @@ pub const fn session_nudge_message(state: SessionState) -> &'static str {
     match state {
         SessionState::Active => "session active",
         SessionState::MissingSession => {
-            "Zerodha session expired (06:00 IST daily reset). Run `kite login` and retry."
+            "Zerodha session expired (06:00 IST daily reset). Run `kite auth login` and retry."
         }
         SessionState::CloudflareBlocked => {
             "Cloudflare blocked the request. Stop retrying, wait briefly, and verify `kite doctor`."
@@ -88,7 +88,7 @@ impl StreamHandle {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| KiteError::Spawn(e.to_string()))?;
+            .map_err(|e| map_spawn_error(&bin, &e))?;
 
         let stdout = child
             .stdout
@@ -248,10 +248,14 @@ impl Drop for StreamHandle {
 }
 
 fn detect_session_state(line: &str) -> Option<SessionState> {
-    if line.contains("MissingSession") || line.contains("no active Kite session") {
+    let lower = line.to_ascii_lowercase();
+    if line.contains("MissingSession")
+        || lower.contains("no active kite session")
+        || lower.contains("session expired")
+    {
         return Some(SessionState::MissingSession);
     }
-    if line.contains("CloudflareBlocked") || line.contains("Cloudflare") {
+    if line.contains("CloudflareBlocked") || lower.contains("cloudflare") {
         return Some(SessionState::CloudflareBlocked);
     }
     None

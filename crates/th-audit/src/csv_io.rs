@@ -121,6 +121,7 @@ pub fn parse_console_csv_str(content: &str) -> Result<Vec<AuditFill>, AuditError
     let Some(header_line) = lines.next() else {
         return Ok(Vec::new());
     };
+    let header_line = header_line.trim_start_matches('\u{feff}');
     let header_cols = split_csv_line(header_line)?;
     let mut col_idx: HashMap<String, usize> = HashMap::new();
     for (idx, col) in header_cols.iter().enumerate() {

@@ -179,6 +179,6 @@ fn supervised_stream_backpressure_and_readers() {
     assert!(handle.received_ticks() >= 1);
     handle.stop();
 
-    assert!(session_nudge_message(SessionState::MissingSession).contains("kite login"));
+    assert!(session_nudge_message(SessionState::MissingSession).contains("kite auth login"));
     assert!(session_nudge_message(SessionState::CloudflareBlocked).contains("Cloudflare"));
 }

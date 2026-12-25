@@ -72,7 +72,7 @@ pub fn build_router(state: AppState) -> Router {
     build_router_with_compat(state, None)
 }
 
-async fn host_origin_and_headers_middleware(req: Request, next: Next) -> Response {
+pub(crate) async fn host_origin_and_headers_middleware(req: Request, next: Next) -> Response {
     if let Err(code) = check_host_and_origin(req.headers()) {
         let mut resp = (code, "forbidden: localhost only").into_response();
         apply_security_headers(resp.headers_mut());
@@ -242,6 +242,13 @@ async fn api_paper_order(
         let Ok(mut guard) = state.engine.lock() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
         };
+        if guard.read_only_mirror {
+            return (
+                StatusCode::FORBIDDEN,
+                "connect mode is a read-only WAL mirror in v0.1.0; submit paper orders on the remote daemon",
+            )
+                .into_response();
+        }
         guard.submit_paper_order(PaperOrderParams {
             symbol: req.symbol,
             exchange: req.exchange,
@@ -270,7 +277,16 @@ async fn api_kill_switch(State(state): State<AppState>) -> Response {
         let Ok(mut guard) = state.engine.lock() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
         };
-        guard.risk.trigger_manual_kill_switch();
+        if guard.read_only_mirror {
+            return (
+                StatusCode::FORBIDDEN,
+                "connect mode is a read-only WAL mirror in v0.1.0; trip the kill switch on the remote daemon",
+            )
+                .into_response();
+        }
+        if let Err(msg) = guard.trip_manual_kill_switch() {
+            return (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response();
+        }
     }
     let _ = state.events_tx.send(
         json!({ "type": "RiskEvent", "kill_switch_tripped": true }).to_string(),

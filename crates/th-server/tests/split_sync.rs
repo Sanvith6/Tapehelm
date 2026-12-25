@@ -34,6 +34,7 @@ async fn send_rpc(
             Request::builder()
                 .method("POST")
                 .uri("/rpc/v1/sync")
+                .header(header::HOST, "127.0.0.1:7700")
                 .header(header::CONTENT_TYPE, "application/octet-stream")
                 .body(Body::from(frame))
                 .unwrap(),
@@ -187,10 +188,10 @@ async fn split_daemon_disconnect_reconnect_catches_up_with_identical_sha256() {
     else {
         panic!("expected WalBatch");
     };
-    assert_eq!(tip_seq_id, 20);
-    assert_eq!(gap_frames.len(), 10);
-    assert_eq!(mirror.apply_batch(&gap_frames).unwrap(), 10);
-    assert_eq!(mirror.last_seen_seq_id(), 20);
+    assert_eq!(tip_seq_id, 21);
+    assert_eq!(gap_frames.len(), 11);
+    assert_eq!(mirror.apply_batch(&gap_frames).unwrap(), 11);
+    assert_eq!(mirror.last_seen_seq_id(), 21);
 
     let daemon_hash = app_state.engine.lock().unwrap().wal.current_hash();
     assert_eq!(

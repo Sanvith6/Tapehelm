@@ -71,14 +71,18 @@ fn is_valid_port(port: &str) -> bool {
     !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
 }
 
-/// Validates `Host` (when present) and `Origin` (when present) against loopback rules.
+/// Validates `Host` (required, fail-closed) and `Origin` (when present) against loopback rules.
 pub fn check_host_and_origin(headers: &HeaderMap) -> Result<(), StatusCode> {
-    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
-        if !is_localhost_host(host) {
-            return Err(StatusCode::FORBIDDEN);
-        }
+    let host = headers
+        .get(header::HOST)
+        .ok_or(StatusCode::FORBIDDEN)?
+        .to_str()
+        .map_err(|_| StatusCode::FORBIDDEN)?;
+    if !is_localhost_host(host) {
+        return Err(StatusCode::FORBIDDEN);
     }
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+    if let Some(origin_hdr) = headers.get(header::ORIGIN) {
+        let origin = origin_hdr.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
         if !is_localhost_origin(origin) {
             return Err(StatusCode::FORBIDDEN);
         }

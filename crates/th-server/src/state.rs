@@ -20,6 +20,11 @@ const MAX_RISK_FEED: usize = 200;
 const MAX_RECENT_FILLS: usize = 100;
 const MAX_LATENCY_SAMPLES: usize = 2_000;
 
+/// Durable WAL `SessionMarker` note written when the manual kill switch is latched.
+pub const KILL_SWITCH_LATCHED_MARKER: &str = "KILL_SWITCH:LATCHED";
+/// Durable WAL `SessionMarker` note for explicit future reset support.
+pub const KILL_SWITCH_RESET_MARKER: &str = "KILL_SWITCH:RESET";
+
 /// Recorded risk evaluation verdict for the live AI Risk Kernel feed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RiskFeedEvent {
@@ -76,6 +81,9 @@ pub struct PaperFillRecord {
 pub struct EngineState {
     /// Runtime execution mode (`ReadOnly` or `PaperOnly`).
     pub mode: ExecutionMode,
+    /// When `true`, this instance is a read-only WAL mirror (`tapehelm connect`) and rejects
+    /// local order and kill-switch mutations with an explicit message.
+    pub read_only_mirror: bool,
     /// Safe `kite-cli` subprocess adapter.
     pub kite: KiteAdapter,
     /// Pre-trade fail-closed risk kernel.
@@ -154,12 +162,16 @@ impl EngineState {
         warehouse: Warehouse,
         underlying: String,
     ) -> Self {
-        let risk = RiskKernel::new(RiskConfig {
+        let mut risk = RiskKernel::new(RiskConfig {
             mode,
             ..Default::default()
         });
+        if wal_has_latched_kill_switch(wal.path()) {
+            risk.trigger_manual_kill_switch();
+        }
         Self {
             mode,
+            read_only_mirror: false,
             kite,
             risk,
             matcher: L2Matcher::new(),
@@ -178,6 +190,23 @@ impl EngineState {
             order_seq: 0,
             clock: SystemClock,
         }
+    }
+
+    /// Latches the manual kill switch in memory and durably records it in the WAL.
+    pub fn trip_manual_kill_switch(&mut self) -> Result<u64, String> {
+        self.risk.trigger_manual_kill_switch();
+        let now_ns = self.clock.now_ns();
+        let seq = self
+            .wal
+            .append_at(
+                now_ns,
+                &Event::SessionMarker {
+                    note: KILL_SWITCH_LATCHED_MARKER.to_owned(),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        self.wal.flush_and_sync().map_err(|e| e.to_string())?;
+        Ok(seq)
     }
 
     /// Ingests a live or replayed `L2Tick`, updates book + marks, and appends to WAL.
@@ -456,4 +485,22 @@ impl EngineState {
             let _ = self.risk_feed.pop_back();
         }
     }
+}
+
+/// Scans an existing WAL file and returns `true` if the latest kill-switch marker is latched.
+fn wal_has_latched_kill_switch(path: &std::path::Path) -> bool {
+    let Ok(replay) = th_wal::replay_from_path(path) else {
+        return false;
+    };
+    let mut latched = false;
+    for rec in replay.records {
+        if let Event::SessionMarker { note } = rec.event {
+            if note == KILL_SWITCH_LATCHED_MARKER {
+                latched = true;
+            } else if note == KILL_SWITCH_RESET_MARKER {
+                latched = false;
+            }
+        }
+    }
+    latched
 }

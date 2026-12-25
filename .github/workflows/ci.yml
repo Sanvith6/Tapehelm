@@ -30,10 +30,12 @@ jobs:
           cache: npm
           cache-dependency-path: ui/package-lock.json
 
-      - name: Build embedded UI
+      - name: Typecheck, test, and build embedded UI
         working-directory: ui
         run: |
           npm ci
+          npm run typecheck
+          node --test scripts/test_ui_helpers.mjs
           npm run build
 
       - name: Setup Python

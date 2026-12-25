@@ -77,6 +77,8 @@ pub enum FailMode {
     None,
     /// Simulate missing/unauthenticated session (exit 1, `MissingSession`).
     MissingSession,
+    /// Simulate `kite-cli` v0.2.10 generic `Error` with `"Session expired"` message.
+    SessionExpired,
     /// Simulate Cloudflare block page/challenge (exit 1, `CloudflareBlocked`).
     Cloudflare,
     /// Simulate API rate limiting (exit 1, `TooManyRequests`).
@@ -97,6 +99,7 @@ impl FailMode {
         match raw.map(str::trim).unwrap_or("") {
             "" | "none" => Ok(Self::None),
             "missing_session" => Ok(Self::MissingSession),
+            "session_expired" => Ok(Self::SessionExpired),
             "cloudflare" => Ok(Self::Cloudflare),
             "rate_limit" => Ok(Self::RateLimit),
             "malformed_json" => Ok(Self::MalformedJson),
@@ -139,7 +142,13 @@ pub fn run_cli_with_options(args: &[String], opts: RunOptions) -> CliOutput {
         FailMode::MissingSession => {
             return CliOutput::api_error(
                 "MissingSession",
-                "no active Kite session; run `kite login`",
+                "no active Kite session; run `kite auth login`",
+            );
+        }
+        FailMode::SessionExpired => {
+            return CliOutput::api_error(
+                "Error",
+                "Session expired; run `kite auth login`",
             );
         }
         FailMode::Cloudflare => {
@@ -182,6 +191,7 @@ pub fn run_cli_with_options(args: &[String], opts: RunOptions) -> CliOutput {
             "--confirm" => confirm = true,
             "--dry-run" => dry_run_flag = true,
             "--no-live" => no_live = true,
+            "--mtf" => {}
             "--check" => upgrade_check = true,
             "--oi" => include_oi = true,
             "--continuous" => continuous = true,
@@ -281,6 +291,16 @@ pub fn run_cli_with_options(args: &[String], opts: RunOptions) -> CliOutput {
                     "pnl": 400
                 }
             ])
+        )),
+        ["portfolio", "summary"] => CliOutput::ok(format!(
+            "{}\n",
+            json!({
+                "holdings_value": 15200,
+                "holdings_pnl": 400,
+                "positions_pnl": 1000,
+                "total_pnl": 1400,
+                "open_positions": 1
+            })
         )),
         ["portfolio", "positions"] => CliOutput::ok(format!(
             "{}\n",
@@ -688,7 +708,11 @@ fn handle_market_resolve(symbol: &str) -> CliOutput {
 fn handle_options_chain(underlying: &str, flags: &Map<String, Value>) -> CliOutput {
     let upper = underlying.to_ascii_uppercase();
     let (spot_paise, step_paise, lot_size, base_token): (i64, i64, i64, u32) =
-        if upper.contains("BANKNIFTY") {
+        if upper.contains("SENSEX") {
+            (7_850_000, 10_000, 10, 14_100_000)
+        } else if upper.contains("BANKEX") {
+            (5_800_000, 10_000, 15, 14_200_000)
+        } else if upper.contains("BANKNIFTY") {
             (5_200_000, 10_000, 15, 13_600_000)
         } else {
             (2_450_000, 5_000, 25, 13_500_000)

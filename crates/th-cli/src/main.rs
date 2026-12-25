@@ -20,10 +20,57 @@ use th_server::{
 use th_store::{analyze_option_chain_gex, Warehouse};
 use th_sync::{ReplayGuard, SyncCipher, SyncRequest, SyncResponse, WalMirror, DIR_C2S, DIR_S2C};
 use th_wal::{decode_event_payload, decode_header, hash_to_hex, SyncPolicy, WalWriter, HEADER_LEN, TRAILER_LEN};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use th_server::KILL_SWITCH_LATCHED_MARKER;
 use tokio::sync::broadcast;
 
 const START_NS: u64 = 1_700_000_000_000_000_000;
+const IST_OFFSET_SECS: i64 = 19_800;
+static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `(YYYY-MM-DD, unique_run_id)` in IST using pure integer civil date conversion.
+fn current_ist_date_and_run_id(prefix: &str) -> (String, String) {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = i64::try_from(dur.as_secs())
+        .unwrap_or(0)
+        .saturating_add(IST_OFFSET_SECS);
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hh = secs_of_day / 3_600;
+    let mm = (secs_of_day % 3_600) / 60;
+    let ss = secs_of_day % 60;
+    let ms = dur.subsec_millis();
+    let pid = std::process::id();
+    let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    (
+        format!("{year:04}-{month:02}-{day:02}"),
+        format!("{prefix}_{hh:02}{mm:02}{ss:02}_{ms:03}_{pid}_{seq}"),
+    )
+}
+
+/// Howard Hinnant's exact integer Gregorian calendar conversion from Unix epoch days.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days.saturating_add(719_468);
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (
+        year,
+        u32::try_from(m).unwrap_or(1),
+        u32::try_from(d).unwrap_or(1),
+    )
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -48,8 +95,12 @@ fn main() -> ExitCode {
         Some("up") => cmd_up(&args[1..]),
         Some("daemon") => cmd_daemon(&args[1..]),
         Some("connect") => cmd_connect(&args[1..]),
+        Some("completions") => cmd_completions(&args[1..]),
         Some("mcp") => cmd_mcp(&args[1..]),
-        Some(other) => Err(format!("unknown subcommand '{other}'")),
+        Some(other) => {
+            eprintln!("error: unknown subcommand '{other}' (run `tapehelm --help` for usage)");
+            return ExitCode::from(2);
+        }
         None => Ok(()),
     };
 
@@ -75,6 +126,7 @@ fn print_usage() {
            tapehelm up [--port <7700>] [--broker kite|dhan] [--mode paper-only|read-only] [--symbols <EXCH:SYM,...>] [--underlying <NIFTY>] [--csv <path>] [--demo-replay] [--compat openalgo-v1] [--compat-apikey <key>] [--wal <path>]\n\
            tapehelm daemon [--bind 127.0.0.1:7700] [--broker kite|dhan] [--mode paper-only|read-only] [--compat openalgo-v1] [--compat-apikey <key>] [--demo-replay] [--wal <path>]\n\
            tapehelm connect --remote <url> --token <hex> [--port 7701] [--mirror-wal <path>]\n\
+           tapehelm completions <bash|zsh|fish|powershell>\n\
            tapehelm mcp serve [--mode read-only|paper-only]\n\
            tapehelm mcp config",
         env!("CARGO_PKG_VERSION")
@@ -136,6 +188,30 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
         }
         other => Err(format!("unsupported --broker '{other}' (use kite|dhan)")),
     }
+}
+
+fn cmd_completions(args: &[String]) -> Result<(), String> {
+    let shell = args
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .ok_or_else(|| "expected shell: bash|zsh|fish|powershell".to_owned())?;
+    let script = match shell.as_str() {
+        "bash" => {
+            "_tapehelm_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n  COMPREPLY=( $(compgen -W \"version doctor audit replay record archive up daemon connect mcp completions\" -- \"$cur\") )\n}\ncomplete -F _tapehelm_completions tapehelm"
+        }
+        "zsh" => {
+            "#compdef tapehelm\n_tapehelm() {\n  local -a cmds\n  cmds=(version doctor audit replay record archive up daemon connect mcp completions)\n  _describe 'command' cmds\n}\ncompdef _tapehelm tapehelm"
+        }
+        "fish" => {
+            "complete -c tapehelm -f -a \"version doctor audit replay record archive up daemon connect mcp completions\""
+        }
+        "powershell" | "pwsh" => {
+            "Register-ArgumentCompleter -Native -CommandName tapehelm -ScriptBlock {\n  param($wordToComplete)\n  @('version','doctor','audit','replay','record','archive','up','daemon','connect','mcp','completions') | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n}"
+        }
+        other => return Err(format!("unsupported shell '{other}' (use bash|zsh|fish|powershell)")),
+    };
+    println!("{script}");
+    Ok(())
 }
 
 fn cmd_audit(args: &[String]) -> Result<(), String> {
@@ -536,8 +612,9 @@ fn cmd_record(args: &[String]) -> Result<(), String> {
     }
 
     let wh = Warehouse::new(&out_dir);
+    let (date_str, run_id) = current_ist_date_and_run_id("rec");
     let (pq_path, pq_bytes) = wh
-        .write_ticks("2026-12-25", "rec001", &captured)
+        .write_ticks(&date_str, &run_id, &captured)
         .map_err(|e| e.to_string())?;
 
     println!(
@@ -635,8 +712,9 @@ fn cmd_archive(args: &[String]) -> Result<(), String> {
     let gex = analyze_option_chain_gex(&chain, 7, 650);
 
     let wh = Warehouse::new(&out_dir);
+    let (date_str, snap_id) = current_ist_date_and_run_id("snap");
     let (opt_path, opt_bytes) = wh
-        .write_options_oi("2026-12-25", "snap001", &gex)
+        .write_options_oi(&date_str, &snap_id, &gex)
         .map_err(|e| e.to_string())?;
 
     println!("============================================================");
@@ -671,7 +749,7 @@ fn cmd_archive(args: &[String]) -> Result<(), String> {
             .historical_candles(tok, "minute", from, to, true)
             .map_err(|e| e.to_string())?;
         let (c_path, c_bytes) = wh
-            .write_candles("2026-12-25", tok, &candles)
+            .write_candles(&date_str, tok, &candles)
             .map_err(|e| e.to_string())?;
         println!(
             "Candles Parquet:  {} ({c_bytes} bytes, {} rows)",
@@ -782,6 +860,13 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    if broker == "dhan" {
+        return Err(
+            "direct Dhan live/paper `up` wiring is deferred to v0.2. Use `--broker kite` for `up` (or `tapehelm doctor --broker dhan` to verify DhanHQ credentials)."
+                .to_owned(),
+        );
+    }
+
     let wh_root = Warehouse::default_path();
     let wal_file = wal_path.unwrap_or_else(|| wh_root.join("live_console.wal"));
     if let Some(parent) = wal_file.parent() {
@@ -790,6 +875,8 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
     let (wal, _) = WalWriter::open_or_recover_with_policy(&wal_file, SyncPolicy::EveryNFrames(32))
         .map_err(|e| e.to_string())?;
     let kite = KiteAdapter::from_env(mode);
+    let kite_bin = kite.bin_path().clone();
+    let use_demo = demo_replay || symbols.is_empty();
     let mut engine = EngineState::new(mode, kite, wal, Warehouse::new(&wh_root), underlying);
 
     if let Some(path) = csv_path {
@@ -797,18 +884,38 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
         engine.cached_audit = Some(run_audit(&fills, AuditConfig::default()));
     }
 
-    // Seed initial tick immediately so L2 view is populated on first paint.
-    let demo_steps = ChaosScenario::ExpiryGammaSpike.generate(20_260_401, START_NS);
-    let demo_ticks: Vec<L2Tick> = demo_steps
-        .iter()
-        .filter_map(|s| match s {
-            ChaosStep::Tick(t) => Some(*t),
-            _ => None,
-        })
-        .collect();
+    // Seed initial tick immediately only in demo mode so L2 view is populated on first paint.
+    let demo_ticks: Vec<L2Tick> = if use_demo {
+        ChaosScenario::ExpiryGammaSpike
+            .generate(20_260_401, START_NS)
+            .into_iter()
+            .filter_map(|s| match s {
+                ChaosStep::Tick(t) => Some(t),
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     if let Some(first) = demo_ticks.first() {
         engine.ingest_tick(Some("NIFTY26DECCE"), *first);
     }
+
+    // When streaming real `--symbols`, spawn StreamHandle upfront so missing `kite` fails fast.
+    let mut live_stream: Option<(StreamHandle, std::collections::BTreeMap<u32, String>)> =
+        if !use_demo {
+            let mut token_names = std::collections::BTreeMap::new();
+            for sym in &symbols {
+                if let Ok(resolved) = engine.kite.market_resolve(sym) {
+                    token_names.insert(resolved.instrument_token, resolved.tradingsymbol);
+                }
+            }
+            let handle = StreamHandle::spawn(kite_bin, ExecutionMode::ReadOnly, &symbols, 1_024)
+                .map_err(|e| e.to_string())?;
+            Some((handle, token_names))
+        } else {
+            None
+        };
 
     let token = generate_session_token().map_err(|e| e.to_string())?;
     let (events_tx, _) = broadcast::channel(256);
@@ -824,19 +931,20 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
 
-    let use_demo = demo_replay || symbols.is_empty();
     rt.block_on(async move {
         let listener = bind_localhost(port).await.map_err(|e| e.to_string())?;
         let local_port = listener.local_addr().map_err(|e| e.to_string())?.port();
         println!("TAPEHELM console listening on http://127.0.0.1:{local_port}/#token={token}");
         let _ = std::io::Write::flush(&mut std::io::stdout());
 
+        let stop_stream_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut stream_thread: Option<std::thread::JoinHandle<()>> = None;
         if use_demo && !demo_ticks.is_empty() {
             let eng = Arc::clone(&shared_engine);
             let tx = events_tx.clone();
             tokio::spawn(async move {
                 let mut idx: usize = 1;
-                let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
+                let mut interval = tokio::time::interval(Duration::from_millis(250));
                 loop {
                     interval.tick().await;
                     let tick = demo_ticks[idx % demo_ticks.len()];
@@ -854,6 +962,37 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
                     );
                 }
             });
+        } else if let Some((mut handle, token_names)) = live_stream.take() {
+            let eng = Arc::clone(&shared_engine);
+            let tx = events_tx.clone();
+            let stop_c = Arc::clone(&stop_stream_flag);
+            stream_thread = Some(std::thread::spawn(move || {
+                while !stop_c.load(Ordering::Relaxed) {
+                    match handle.recv_tick() {
+                        Some(tick) => {
+                            let sym_name =
+                                token_names.get(&tick.instrument_token.0).map(String::as_str);
+                            if let Ok(mut g) = eng.lock() {
+                                g.ingest_tick(sym_name, tick);
+                            }
+                            let _ = tx.send(
+                                json!({
+                                    "type": "Tick",
+                                    "token": tick.instrument_token.0,
+                                    "last_price_e4": tick.last_price.raw()
+                                })
+                                .to_string(),
+                            );
+                        }
+                        None => break,
+                    }
+                }
+                let sess = handle.session_state();
+                if !matches!(sess, SessionState::Active) {
+                    eprintln!("stream warning: {}", session_nudge_message(sess));
+                }
+                handle.stop();
+            }));
         }
 
         let compat_router = match compat.as_deref() {
@@ -873,10 +1012,13 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
             .await
             .map_err(|e| e.to_string())?;
 
+        stop_stream_flag.store(true, Ordering::Relaxed);
+        if let Some(jh) = stream_thread {
+            let _ = jh.join();
+        }
         if let Ok(mut g) = shared_engine.lock() {
             let _ = g.wal.flush_and_sync();
         }
-        let _ = broker;
         Ok::<(), String>(())
     })
 }
@@ -948,6 +1090,13 @@ fn cmd_daemon(args: &[String]) -> Result<(), String> {
             other => return Err(format!("unknown daemon flag '{other}'")),
         }
         i += 1;
+    }
+
+    if broker == "dhan" {
+        return Err(
+            "direct Dhan daemon execution adapter is deferred to v0.2. Use `--broker kite` for `daemon` (or `tapehelm doctor --broker dhan` to verify DhanHQ credentials)."
+                .to_owned(),
+        );
     }
 
     let wh_root = Warehouse::default_path();
@@ -1092,14 +1241,15 @@ fn cmd_connect(args: &[String]) -> Result<(), String> {
 
     let (wal, _) = WalWriter::open_or_recover_with_policy(&local_wal_path, SyncPolicy::EveryNFrames(32))
         .map_err(|e| e.to_string())?;
-    let kite = KiteAdapter::from_env(ExecutionMode::PaperOnly);
-    let engine = EngineState::new(
-        ExecutionMode::PaperOnly,
+    let kite = KiteAdapter::from_env(ExecutionMode::ReadOnly);
+    let mut engine = EngineState::new(
+        ExecutionMode::ReadOnly,
         kite,
         wal,
         Warehouse::new(&wh_root),
         "NIFTY".to_owned(),
     );
+    engine.read_only_mirror = true;
 
     let local_ui_token = generate_session_token().map_err(|e| e.to_string())?;
     let (events_tx, _) = broadcast::channel(256);
@@ -1115,80 +1265,133 @@ fn cmd_connect(args: &[String]) -> Result<(), String> {
     let sync_url = format!("{remote_url}/rpc/v1/sync");
     std::thread::spawn(move || {
         let mut salt = [0u8; 3];
-        let _ = getrandom::getrandom(&mut salt);
-        let Ok(cipher) = SyncCipher::from_token(&shared_tok, salt) else {
+        if let Err(e) = getrandom::getrandom(&mut salt) {
+            eprintln!("connect error: failed to generate sync salt: {e}");
             return;
+        }
+        let cipher = match SyncCipher::from_token(&shared_tok, salt) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("connect error: failed to initialize AEAD cipher: {e}");
+                return;
+            }
         };
-        let Ok(mut mirror) = WalMirror::open(&mirror_path) else {
-            return;
+        let mut mirror = match WalMirror::open(&mirror_path) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!(
+                    "connect error: failed to open mirror WAL '{}': {e}",
+                    mirror_path.display()
+                );
+                return;
+            }
         };
-        let Ok(client) = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
+        let client = match reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(5))
             .build()
-        else {
-            return;
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("connect error: failed to build HTTP client: {e}");
+                return;
+            }
         };
         let mut tx_counter: u64 = 0;
         let mut rx_guard = ReplayGuard::new();
+        let mut backoff_ms: u64 = 500;
+        let mut last_err: Option<String> = None;
         loop {
             tx_counter = tx_counter.saturating_add(1);
             let req = SyncRequest::CatchUp {
                 after_seq_id: mirror.last_seen_seq_id(),
                 max_frames: 256,
             };
-            if let Ok(pt) = serde_json::to_vec(&req) {
-                if let Ok(frame) = cipher.seal(DIR_C2S, tx_counter, &pt) {
-                    if let Ok(resp) = client
-                        .post(&sync_url)
-                        .header("Content-Type", "application/octet-stream")
-                        .body(frame)
-                        .send()
-                    {
-                        if let Ok(bytes) = resp.bytes() {
-                            if let Ok(dec) = cipher.open(DIR_S2C, &bytes, &mut rx_guard) {
-                                if let Ok(SyncResponse::WalBatch { raw_frames, .. }) =
-                                    serde_json::from_slice(&dec)
-                                {
-                                    if mirror.apply_batch(&raw_frames).is_ok() {
-                                        if let Ok(mut g) = eng_sync.lock() {
-                                            for raw in &raw_frames {
-                                                if raw.len() >= HEADER_LEN + TRAILER_LEN {
-                                                    if let Ok(hdr_arr) = raw[..HEADER_LEN].try_into()
-                                                    {
-                                                        let hdr = decode_header(&hdr_arr);
-                                                        let body_end =
-                                                            HEADER_LEN + hdr.payload_len as usize;
-                                                        if body_end <= raw.len() {
-                                                            if let Ok(Event::Tick(tick)) =
-                                                                decode_event_payload(
-                                                                    hdr.kind,
-                                                                    &raw[HEADER_LEN..body_end],
-                                                                )
-                                                            {
-                                                                g.ingest_tick(
-                                                                    Some("NIFTY26DECCE"),
-                                                                    tick,
-                                                                );
-                                                            }
-                                                        }
-                                                    }
+            let step_res: Result<usize, String> = (|| {
+                let pt = serde_json::to_vec(&req).map_err(|e| format!("encode error: {e}"))?;
+                let frame = cipher
+                    .seal(DIR_C2S, tx_counter, &pt)
+                    .map_err(|e| format!("seal error: {e}"))?;
+                let resp = client
+                    .post(&sync_url)
+                    .header("Content-Type", "application/octet-stream")
+                    .body(frame)
+                    .send()
+                    .map_err(|e| format!("RPC transport error ({sync_url}): {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("RPC server returned HTTP {}", resp.status()));
+                }
+                let bytes = resp
+                    .bytes()
+                    .map_err(|e| format!("RPC read error: {e}"))?;
+                let dec = cipher
+                    .open(DIR_S2C, &bytes, &mut rx_guard)
+                    .map_err(|e| format!("AEAD verify/decrypt failed: {e}"))?;
+                match serde_json::from_slice::<SyncResponse>(&dec)
+                    .map_err(|e| format!("RPC decode error: {e}"))?
+                {
+                    SyncResponse::WalBatch { raw_frames, .. } => {
+                        let applied = mirror
+                            .apply_batch(&raw_frames)
+                            .map_err(|e| format!("mirror WAL apply failed: {e}"))?;
+                        if let Ok(mut g) = eng_sync.lock() {
+                            for raw in &raw_frames {
+                                if raw.len() >= HEADER_LEN + TRAILER_LEN {
+                                    if let Ok(hdr_arr) = raw[..HEADER_LEN].try_into() {
+                                        let hdr = decode_header(&hdr_arr);
+                                        let body_end = HEADER_LEN + hdr.payload_len as usize;
+                                        if body_end <= raw.len() {
+                                            match decode_event_payload(
+                                                hdr.kind,
+                                                &raw[HEADER_LEN..body_end],
+                                            ) {
+                                                Ok(Event::Tick(tick)) => {
+                                                    let existing_sym = g
+                                                        .token_symbols
+                                                        .get(&tick.instrument_token)
+                                                        .cloned();
+                                                    g.ingest_tick(existing_sym.as_deref(), tick);
                                                 }
+                                                Ok(Event::SessionMarker { note })
+                                                    if note == KILL_SWITCH_LATCHED_MARKER =>
+                                                {
+                                                    g.risk.trigger_manual_kill_switch();
+                                                }
+                                                _ => {}
                                             }
-                                        }
-                                        if !raw_frames.is_empty() {
-                                            let _ = events_tx.send(
-                                                json!({ "type": "Tick", "synced": raw_frames.len() })
-                                                    .to_string(),
-                                            );
                                         }
                                     }
                                 }
                             }
                         }
+                        if applied > 0 {
+                            let _ = events_tx
+                                .send(json!({ "type": "Tick", "synced": applied }).to_string());
+                        }
+                        Ok(applied)
                     }
+                    SyncResponse::Error { code, message } => {
+                        Err(format!("remote RPC error {code}: {message}"))
+                    }
+                    other => Err(format!("unexpected RPC response variant: {other:?}")),
+                }
+            })();
+
+            match step_res {
+                Ok(_) => {
+                    if last_err.take().is_some() {
+                        eprintln!("connect sync recovered ({sync_url})");
+                    }
+                    backoff_ms = 500;
+                }
+                Err(err) => {
+                    if last_err.as_deref() != Some(err.as_str()) {
+                        eprintln!("connect sync error: {err} (retrying with backoff)");
+                        last_err = Some(err);
+                    }
+                    backoff_ms = (backoff_ms.saturating_mul(2)).min(5_000);
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(backoff_ms));
         }
     });
 
@@ -1200,8 +1403,10 @@ fn cmd_connect(args: &[String]) -> Result<(), String> {
         let listener = bind_localhost(port).await.map_err(|e| e.to_string())?;
         let local_port = listener.local_addr().map_err(|e| e.to_string())?.port();
         println!(
-            "TAPEHELM local proxy listening on http://127.0.0.1:{local_port}/#token={local_ui_token}"
+            "TAPEHELM read-only WAL mirror listening on http://127.0.0.1:{local_port}/#token={local_ui_token}"
         );
+        println!("note: local orders and kill-switch mutations are disabled in connect mode (v0.1.0)");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
         axum::serve(listener, build_router_with_compat(app_state, None))
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;

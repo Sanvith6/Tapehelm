@@ -1,6 +1,6 @@
 //! Fail-closed `kite-cli` subprocess adapter with zero-float JSON parsing.
 
-use crate::guard::{validate_args, validate_param, KiteError};
+use crate::guard::{map_spawn_error, validate_args, validate_param, KiteError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -121,7 +121,7 @@ impl KiteAdapter {
         let output = Command::new(&self.bin)
             .args(&final_args)
             .output()
-            .map_err(|e| KiteError::Spawn(e.to_string()))?;
+            .map_err(|e| map_spawn_error(&self.bin, &e))?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -203,9 +203,23 @@ impl KiteAdapter {
         Ok(out)
     }
 
-    /// Fetches holdings JSON via `portfolio holdings`.
+    /// Fetches holdings JSON via `portfolio holdings` (optionally with `--mtf`).
     pub fn portfolio_holdings(&self) -> Result<Value, KiteError> {
-        self.run_checked(&["portfolio".to_owned(), "holdings".to_owned()])
+        self.portfolio_holdings_mtf(false)
+    }
+
+    /// Fetches holdings JSON via `portfolio holdings [--mtf]`.
+    pub fn portfolio_holdings_mtf(&self, mtf: bool) -> Result<Value, KiteError> {
+        let mut args = vec!["portfolio".to_owned(), "holdings".to_owned()];
+        if mtf {
+            args.push("--mtf".to_owned());
+        }
+        self.run_checked(&args)
+    }
+
+    /// Fetches portfolio summary JSON via `portfolio summary` (`kite-cli` v0.2.10+).
+    pub fn portfolio_summary(&self) -> Result<Value, KiteError> {
+        self.run_checked(&["portfolio".to_owned(), "summary".to_owned()])
     }
 
     /// Fetches positions JSON via `portfolio positions`.
@@ -377,6 +391,9 @@ fn map_api_error(stdout: &str, stderr: &str) -> KiteError {
             .to_owned();
         return match err_type.as_str() {
             "MissingSession" => KiteError::MissingSession(message),
+            "Error" if message.to_ascii_lowercase().contains("session expired") => {
+                KiteError::MissingSession(message)
+            }
             "CloudflareBlocked" => KiteError::CloudflareBlocked(message),
             "TooManyRequests" => KiteError::TooManyRequests(message),
             _ => KiteError::Api {
@@ -721,4 +738,52 @@ fn parse_option_leg(v: &Value) -> Result<OptionLeg, KiteError> {
         oi_change: v["oi_change"].as_i64().unwrap_or(0),
         volume: v["volume"].as_u64().unwrap_or(0),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_api_error_detects_v0210_session_expired_variants() {
+        let missing = r#"{"ok":false,"error":{"type":"MissingSession","message":"no login"}}"#;
+        assert!(matches!(
+            map_api_error(missing, ""),
+            KiteError::MissingSession(_)
+        ));
+
+        let expired = r#"{"ok":false,"error":{"type":"Error","message":"Session expired; run kite auth login"}}"#;
+        assert!(matches!(
+            map_api_error(expired, ""),
+            KiteError::MissingSession(_)
+        ));
+
+        let cf = r#"{"ok":false,"error":{"type":"CloudflareBlocked","message":"challenge"}}"#;
+        assert!(matches!(
+            map_api_error(cf, ""),
+            KiteError::CloudflareBlocked(_)
+        ));
+
+        let rl = r#"{"ok":false,"error":{"type":"TooManyRequests","message":"429"}}"#;
+        assert!(matches!(
+            map_api_error(rl, ""),
+            KiteError::TooManyRequests(_)
+        ));
+
+        let other = r#"{"ok":false,"error":{"type":"Error","message":"invalid order"}}"#;
+        assert!(matches!(map_api_error(other, ""), KiteError::Api { .. }));
+    }
+
+    #[test]
+    fn parse_json_price_handles_string_and_number_without_floats() {
+        assert_eq!(
+            parse_json_price(&Value::String("1520.45".to_owned())),
+            Ok(Price::from_raw(15_204_500))
+        );
+        assert_eq!(
+            parse_json_price(&serde_json::json!(24500.25)),
+            Ok(Price::from_raw(245_002_500))
+        );
+        assert!(parse_json_price(&Value::Bool(true)).is_err());
+    }
 }
