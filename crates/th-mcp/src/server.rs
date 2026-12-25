@@ -24,6 +24,9 @@ pub enum McpError {
     Io(String),
 }
 
+/// Maximum accepted JSON-RPC line length over stdio (4 MiB).
+pub const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Safe synchronous MCP server exposing read-only telemetry and paper simulation.
 pub struct McpServer {
     mode: ExecutionMode,
@@ -60,19 +63,36 @@ impl McpServer {
         })
     }
 
-    /// Runs the newline-delimited JSON-RPC 2.0 loop until EOF.
-    pub fn serve_stdio<R: BufRead, W: Write>(&mut self, reader: R, mut writer: W) -> Result<(), McpError> {
-        for line_res in reader.lines() {
-            let line = line_res.map_err(|e| McpError::Io(e.to_string()))?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(resp) = self.handle_line(trimmed) {
-                let encoded = serde_json::to_string(&resp)
-                    .map_err(|e| McpError::Io(e.to_string()))?;
-                writeln!(writer, "{encoded}").map_err(|e| McpError::Io(e.to_string()))?;
-                writer.flush().map_err(|e| McpError::Io(e.to_string()))?;
+    /// Runs the newline-delimited JSON-RPC 2.0 loop until EOF (enforcing [`MAX_MCP_LINE_BYTES`]).
+    pub fn serve_stdio<R: BufRead, W: Write>(&mut self, mut reader: R, mut writer: W) -> Result<(), McpError> {
+        loop {
+            match read_bounded_line(&mut reader, MAX_MCP_LINE_BYTES)
+                .map_err(|e| McpError::Io(e.to_string()))?
+            {
+                BoundedLine::Eof => break,
+                BoundedLine::TooLong => {
+                    let resp = json_err(
+                        Value::Null,
+                        -32600,
+                        "invalid request: line exceeds 4 MiB limit",
+                    );
+                    let encoded = serde_json::to_string(&resp)
+                        .map_err(|e| McpError::Io(e.to_string()))?;
+                    writeln!(writer, "{encoded}").map_err(|e| McpError::Io(e.to_string()))?;
+                    writer.flush().map_err(|e| McpError::Io(e.to_string()))?;
+                }
+                BoundedLine::Ok(line) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some(resp) = self.handle_line(trimmed) {
+                        let encoded = serde_json::to_string(&resp)
+                            .map_err(|e| McpError::Io(e.to_string()))?;
+                        writeln!(writer, "{encoded}").map_err(|e| McpError::Io(e.to_string()))?;
+                        writer.flush().map_err(|e| McpError::Io(e.to_string()))?;
+                    }
+                }
             }
         }
         Ok(())
@@ -354,4 +374,82 @@ fn tool_definitions() -> Value {
         { "name": "get_paper_portfolio", "description": "Current paper ledger state.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "simulate_paper_order", "description": "Risk-checked offline paper order simulated against 5-level L2 depth (never live).", "inputSchema": { "type": "object", "required": ["symbol", "side", "quantity"], "properties": { "exchange": { "type": "string" }, "symbol": { "type": "string" }, "side": { "type": "string" }, "product": { "type": "string" }, "quantity": { "type": "integer" }, "limit_price": { "type": "string" }, "client_order_id": { "type": "string" } } } }
     ])
+}
+
+enum BoundedLine {
+    Ok(String),
+    TooLong,
+    Eof,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut too_long = false;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if too_long {
+                return Ok(BoundedLine::TooLong);
+            }
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            let s = String::from_utf8(buf)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            return Ok(BoundedLine::Ok(s));
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let chunk_len = pos + 1;
+            if !too_long {
+                if buf.len().saturating_add(pos) > max_bytes {
+                    too_long = true;
+                } else {
+                    buf.extend_from_slice(&avail[..pos]);
+                }
+            }
+            reader.consume(chunk_len);
+            if too_long {
+                return Ok(BoundedLine::TooLong);
+            }
+            let s = String::from_utf8(buf)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            return Ok(BoundedLine::Ok(s));
+        }
+        let n = avail.len();
+        if !too_long {
+            if buf.len().saturating_add(n) > max_bytes {
+                too_long = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(avail);
+            }
+        }
+        reader.consume(n);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn oversized_stdio_line_returns_32600_and_keeps_loop_alive() {
+        let kite = KiteAdapter::new("mock-kite", ExecutionMode::ReadOnly);
+        let mut srv = McpServer::new(ExecutionMode::ReadOnly, kite).unwrap();
+        let mut input = vec![b'a'; MAX_MCP_LINE_BYTES + 128];
+        input.push(b'\n');
+        input.extend_from_slice(br#"{"jsonrpc":"2.0","id":7,"method":"initialize","params":{}}"#);
+        input.push(b'\n');
+
+        let mut out = Vec::new();
+        srv.serve_stdio(Cursor::new(input), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["error"]["code"], -32600);
+        assert_eq!(lines[1]["id"], 7);
+        assert_eq!(lines[1]["result"]["serverInfo"]["name"], "tapehelm");
+    }
 }

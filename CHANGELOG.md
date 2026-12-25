@@ -5,7 +5,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [0.1.0] - 2026-12-25
 
-Initial public release of **Tapehelm** — a single-binary (`13.21 MB`) Apache-2.0 Rust Deterministic Trading OS, 1000x L2 Chaos Engine, Counterfactual Trade Autopsy, and Fail-Closed AI Risk Kernel.
+Initial public release of **Tapehelm** — a single-binary (`13.27 MB`) Apache-2.0 Rust Deterministic Trading OS, 1000x L2 Chaos Engine, Counterfactual Trade Autopsy, and Fail-Closed AI Risk Kernel.
 
 ### Added
 - **Deterministic Core (`th-core`, `th-wal`, `th-book`, `th-risk`, `th-chaos`):**
@@ -30,7 +30,7 @@ Initial public release of **Tapehelm** — a single-binary (`13.21 MB`) Apache-2
   - Durable WAL-persisted manual kill-switch latch (`KILL_SWITCH:LATCHED`) re-latched automatically on restart.
   - Fail-closed `Host`/`Origin` enforcement (`403` on missing/non-UTF-8/non-loopback) on both console and daemon routers.
   - HTTPS-only SHA-256-verified installers (`scripts/install.sh`, `scripts/install.ps1`), cross-platform CI/release workflows, and winget manifest template.
-  - Verified against 1M-op × 2 differential fuzz (`0 paise` drift), 15s concurrent HTTP+OpenAlgo+4-WS soak (`39,553` reqs, `0` `5xx`, `100,968` WS frames), 200-RPC dual-process burst soak, and `90` total tests (`80` Rust + `5` UI + `3` Python SDK + `2` soak).
+  - Verified against 1M-op × 2 differential fuzz (`0 paise` drift), 15s concurrent HTTP+OpenAlgo+4-WS soak (`39,553` reqs, `0` `5xx`, `100,968` WS frames), 200-RPC dual-process burst soak, and `93` total tests (`83` Rust + `5` UI + `3` Python SDK + `2` release soak).
 
 ### Fixed
 - Eliminated a **2-paisa multi-level VWAP rounding drift** caught by `diff_fuzz` by tracking exact signed integer `cost_basis_paise` per position in `PaperLedger`.

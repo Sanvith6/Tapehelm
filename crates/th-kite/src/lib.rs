@@ -11,4 +11,4 @@ pub use adapter::{
     ResolvedInstrument, UpgradeInfo, ENV_KITE_BIN,
 };
 pub use guard::{validate_args, validate_param, KiteError};
-pub use stream::{session_nudge_message, SessionState, StreamHandle};
+pub use stream::{session_nudge_message, SessionState, StreamHandle, StreamKiller};

@@ -119,10 +119,65 @@ async fn static_handler(uri: Uri) -> Response {
 }
 
 async fn api_health(State(state): State<AppState>) -> Response {
-    let Ok(guard) = state.engine.lock() else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+    let (kite, mode, kill_switch_tripped, wal_seq, wh) = {
+        let Ok(guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        (
+            guard.kite.clone(),
+            guard.mode,
+            guard.risk.is_kill_switch_tripped(),
+            guard.wal.next_seq_id().saturating_sub(1),
+            guard.warehouse.warehouse_stats(),
+        )
     };
-    Json(guard.build_health_json()).into_response()
+    let doc_res = tokio::task::spawn_blocking(move || kite.doctor(true)).await;
+    let (ok, version, authenticated, user_id, session_nudge) = match doc_res {
+        Ok(Ok(doc)) => {
+            let nudge = if doc.authenticated {
+                None
+            } else {
+                Some(th_kite::session_nudge_message(th_kite::SessionState::MissingSession).to_owned())
+            };
+            (doc.ok, doc.version, doc.authenticated, doc.user_id, nudge)
+        }
+        Ok(Err(th_kite::KiteError::CloudflareBlocked(_))) => (
+            false,
+            "unknown".to_owned(),
+            false,
+            None,
+            Some(th_kite::session_nudge_message(th_kite::SessionState::CloudflareBlocked).to_owned()),
+        ),
+        _ => (
+            false,
+            "offline".to_owned(),
+            false,
+            None,
+            Some(th_kite::session_nudge_message(th_kite::SessionState::MissingSession).to_owned()),
+        ),
+    };
+    let mode_str = match mode {
+        th_core::ExecutionMode::ReadOnly => "READ_ONLY",
+        th_core::ExecutionMode::PaperOnly => "PAPER_ONLY",
+        th_core::ExecutionMode::Replay => "REPLAY",
+    };
+    Json(json!({
+        "kite_ok": ok,
+        "kite_version": version,
+        "authenticated": authenticated,
+        "user_id": user_id,
+        "session_nudge": session_nudge,
+        "mode": mode_str,
+        "kill_switch_tripped": kill_switch_tripped,
+        "wal_seq": wal_seq,
+        "warehouse_stats": {
+            "tick_files": wh.tick_files,
+            "candle_files": wh.candle_files,
+            "options_files": wh.options_files,
+            "total_bytes": wh.total_bytes
+        }
+    }))
+    .into_response()
 }
 
 async fn api_paper(State(state): State<AppState>) -> Response {
@@ -315,38 +370,66 @@ async fn api_risk_feed(State(state): State<AppState>) -> Response {
 }
 
 async fn api_gex(State(state): State<AppState>) -> Response {
-    let res = {
-        let Ok(mut guard) = state.engine.lock() else {
+    let (kite, underlying) = {
+        let Ok(guard) = state.engine.lock() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
         };
-        guard.refresh_gex()
+        (guard.kite.clone(), guard.underlying.clone())
     };
+    let res = tokio::task::spawn_blocking(move || {
+        let chain = kite
+            .options_chain(&underlying, None, Some(6))
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>(th_store::analyze_option_chain_gex(&chain, 7, 650))
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|inner| inner);
+
     match res {
-        Ok(report) => Json(report).into_response(),
+        Ok(report) => {
+            if let Ok(mut guard) = state.engine.lock() {
+                guard.cached_gex = Some(report.clone());
+            }
+            Json(report).into_response()
+        }
         Err(msg) => (StatusCode::BAD_GATEWAY, msg).into_response(),
     }
 }
 
 async fn api_audit(State(state): State<AppState>) -> Response {
-    let Ok(mut guard) = state.engine.lock() else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
-    };
-    if let Some(ref cached) = guard.cached_audit {
-        return Json(cached.clone()).into_response();
-    }
-    let trades = match guard.kite.list_trades() {
-        Ok(t) => t,
-        Err(e) => return (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
-    };
-    let mut fills = Vec::with_capacity(trades.len());
-    for t in &trades {
-        if let Ok(f) = from_kite_trade(t) {
-            fills.push(f);
+    let kite = {
+        let Ok(guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        if let Some(ref cached) = guard.cached_audit {
+            return Json(cached.clone()).into_response();
         }
+        guard.kite.clone()
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        let trades = kite.list_trades().map_err(|e| e.to_string())?;
+        let mut fills = Vec::with_capacity(trades.len());
+        for t in &trades {
+            if let Ok(f) = from_kite_trade(t) {
+                fills.push(f);
+            }
+        }
+        Ok::<_, String>(run_audit(&fills, AuditConfig::default()))
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|inner| inner);
+
+    match res {
+        Ok(report) => {
+            if let Ok(mut guard) = state.engine.lock() {
+                guard.cached_audit = Some(report.clone());
+            }
+            Json(report).into_response()
+        }
+        Err(msg) => (StatusCode::BAD_GATEWAY, msg).into_response(),
     }
-    let report = run_audit(&fills, AuditConfig::default());
-    guard.cached_audit = Some(report.clone());
-    Json(report).into_response()
 }
 
 async fn api_audit_csv(State(state): State<AppState>, body: String) -> Response {
@@ -367,9 +450,15 @@ async fn ws_stream(State(state): State<AppState>, ws: WebSocketUpgrade) -> Respo
 }
 
 async fn handle_ws(mut socket: WebSocket, mut rx: tokio::sync::broadcast::Receiver<String>) {
-    while let Ok(msg) = rx.recv().await {
-        if socket.send(Message::Text(msg)).await.is_err() {
-            break;
+    loop {
+        match rx.recv().await {
+            Ok(msg) => {
+                if socket.send(Message::Text(msg)).await.is_err() {
+                    break;
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
         }
     }
 }

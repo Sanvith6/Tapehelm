@@ -27,7 +27,7 @@
 
 Indian retail systematic traders face two bad defaults: Python monoliths that suffer GIL and SQLite jitter while simulating fills at naive mid-prices without realistic statutory charges, and thin CLI/MCP wrappers that let scripts or AI agents accidentally dispatch live `--confirm` orders with no hard pre-trade risk kernel.
 
-**Tapehelm** replaces both with a single **`13.21 MB`** Apache-2.0 Rust binary built around Zerodha `kite-cli` v0.2.9/v0.2.10+ and DhanHQ API v2: fixed-point integer math (zero floats on the hot path), 5-level L2 depth slippage, post-April 2026 NSE/Zerodha statutory fees, a 26-byte CRC32 Write-Ahead Log, an embedded obsidian monochrome console, and a fail-closed AI risk kernel that physically blocks live mutations in safe modes.
+**Tapehelm** replaces both with a single **`13.27 MB`** Apache-2.0 Rust binary built around Zerodha `kite-cli` v0.2.9/v0.2.10+ and DhanHQ API v2: fixed-point integer math (zero floats on the hot path), 5-level L2 depth slippage, post-April 2026 NSE/Zerodha statutory fees, a 26-byte CRC32 Write-Ahead Log, an embedded obsidian monochrome console, and a fail-closed AI risk kernel that physically blocks live mutations in safe modes.
 
 | Capability | Python Monoliths (e.g. OpenAlgo) | Raw CLI / MCP Wrappers | Tapehelm (`v0.1.0`) |
 | --- | --- | --- | --- |
@@ -37,7 +37,7 @@ Indian retail systematic traders face two bad defaults: Python monoliths that su
 | AI / MCP safety model | Prompt discipline | Thin CLI forwarding | Fail-closed `READ_ONLY`/`PAPER_ONLY`, hard `--confirm` block |
 | Crash & replay integrity | SQLite WAL | None | 26-byte CRC32 binary WAL + SHA-256 parity (`494–679 MiB/s`) |
 | Historical warehouse | SQLite / CSV | None | Pure-Rust Zstd Parquet (DuckDB / Polars queryable) |
-| Deployment | Python venv + deps | Runtime scripts | Single `13.21 MB` binary w/ embedded obsidian UI |
+| Deployment | Python venv + deps | Runtime scripts | Single `13.27 MB` binary w/ embedded obsidian UI |
 | License | Often GPL / AGPL | Varies | **Apache-2.0** |
 
 ---
@@ -167,8 +167,8 @@ Measured on Windows x86_64 (`rustc 1.99.1`, `--release`, single-machine snapshot
 | Differential fuzz endurance (`1,000,000 × 2` ops, `seed=2026`) | **`0 paise` drift** · `9.20s` · `sha256` match |
 | 15s concurrent soak (8 HTTP clients + OpenAlgo + 4 WS + hostile probes) | **`39,553` HTTP reqs**, **`0` `5xx`**, **`100,968` WS frames**, `relatch=true` |
 | Dual-process `daemon` + `connect` burst (200 RPCs + mid-stream kill/restart) | **`314 / 314` frames**, byte-identical WAL SHA-256 |
-| Automated tests | **`90` total verified** (`80` Rust + `5` UI + `3` Python SDK + `2` soak) |
-| Safety invariants & binary footprint | **`0` Rust `unsafe`** · **`0` hot-path floats** · **`13.21 MB`** single binary |
+| Automated tests | **`93` total verified** (`83` Rust + `5` UI + `3` Python SDK + `2` release soak) |
+| Safety invariants & binary footprint | **`0` Rust `unsafe`** · **`0` hot-path floats** · **`13.27 MB`** single binary |
 
 > **Pre-`v0.1.0` fuzzer catch:** Before tagging `v0.1.0`, `diff_fuzz` caught a real **2-paisa accounting drift** caused by rounding `mark * qty` and `avg_entry_price * qty` independently after multi-level sub-paisa VWAP fills. Switching `PaperLedger` to exact signed integer `cost_basis_paise` eliminated the drift completely (**`0 paise` across 2,000,000 fuzzed ops**). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 

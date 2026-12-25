@@ -123,8 +123,8 @@ fn print_usage() {
            tapehelm replay --chaos <expiry-gamma-spike|rate-limit-429-storm|ws-blackout-partial-race|all> [--ticks <n>] [--seed <u64>] [--json]\n\
            tapehelm record --symbols <EXCHANGE:SYMBOL,...> [--max-ticks <N>] [--out-dir <path>] [--wal <path>]\n\
            tapehelm archive --underlying <NIFTY|BANKNIFTY> [--expiry <YYYY-MM-DD>] [--strikes <N>] [--candles-token <T> --from <ts> --to <ts>] [--out-dir <path>]\n\
-           tapehelm up [--port <7700>] [--broker kite|dhan] [--mode paper-only|read-only] [--symbols <EXCH:SYM,...>] [--underlying <NIFTY>] [--csv <path>] [--demo-replay] [--compat openalgo-v1] [--compat-apikey <key>] [--wal <path>]\n\
-           tapehelm daemon [--bind 127.0.0.1:7700] [--broker kite|dhan] [--mode paper-only|read-only] [--compat openalgo-v1] [--compat-apikey <key>] [--demo-replay] [--wal <path>]\n\
+           tapehelm up [--port <7700>] [--broker kite] [--mode paper-only|read-only] [--symbols <EXCH:SYM,...>] [--underlying <NIFTY>] [--csv <path>] [--demo-replay] [--compat openalgo-v1] [--compat-apikey <key>] [--wal <path>]\n\
+           tapehelm daemon [--bind 127.0.0.1:7700] [--broker kite] [--mode paper-only|read-only] [--compat openalgo-v1] [--compat-apikey <key>] [--demo-replay] [--wal <path>]\n\
            tapehelm connect --remote <url> --token <hex> [--port 7701] [--mirror-wal <path>]\n\
            tapehelm completions <bash|zsh|fish|powershell>\n\
            tapehelm mcp serve [--mode read-only|paper-only]\n\
@@ -938,6 +938,7 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
         let _ = std::io::Write::flush(&mut std::io::stdout());
 
         let stop_stream_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut stream_killer: Option<th_kite::StreamKiller> = None;
         let mut stream_thread: Option<std::thread::JoinHandle<()>> = None;
         if use_demo && !demo_ticks.is_empty() {
             let eng = Arc::clone(&shared_engine);
@@ -963,6 +964,7 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
                 }
             });
         } else if let Some((mut handle, token_names)) = live_stream.take() {
+            stream_killer = Some(handle.kill_handle());
             let eng = Arc::clone(&shared_engine);
             let tx = events_tx.clone();
             let stop_c = Arc::clone(&stop_stream_flag);
@@ -1013,6 +1015,10 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
 
         stop_stream_flag.store(true, Ordering::Relaxed);
+        // Kill the child subprocess first so stdout closes and unblocks recv_tick() before join().
+        if let Some(killer) = stream_killer.take() {
+            killer.stop();
+        }
         if let Some(jh) = stream_thread {
             let _ = jh.join();
         }

@@ -183,6 +183,9 @@ pub fn compute_greeks(
     risk_free_rate: f64,
     is_call: bool,
 ) -> OptionGreeks {
+    if spot <= 0.0 || strike <= 0.0 || !spot.is_finite() || !strike.is_finite() {
+        return OptionGreeks::default();
+    }
     let t = (days_to_expiry / 365.0).max(1.0 / (365.0 * 24.0));
     let sigma = solve_iv(premium, spot, strike, t, risk_free_rate, is_call);
     let sqrt_t = t.sqrt();
@@ -405,5 +408,25 @@ mod tests {
         assert!(flip >= Price::from_raw(24_300 * 10_000) && flip <= Price::from_raw(24_700 * 10_000));
         assert_eq!(rep.top_call_wall.unwrap().0, Price::from_raw(24_700 * 10_000));
         assert_eq!(rep.top_put_wall.unwrap().0, Price::from_raw(24_300 * 10_000));
+    }
+
+    #[test]
+    fn compute_greeks_guards_zero_negative_and_non_finite_inputs() {
+        assert_eq!(
+            compute_greeks(0.0, 24_500.0, 100.0, 7.0, 0.065, true),
+            OptionGreeks::default()
+        );
+        assert_eq!(
+            compute_greeks(24_500.0, -10.0, 100.0, 7.0, 0.065, false),
+            OptionGreeks::default()
+        );
+        assert_eq!(
+            compute_greeks(f64::NAN, 24_500.0, 100.0, 7.0, 0.065, true),
+            OptionGreeks::default()
+        );
+        assert_eq!(
+            compute_greeks(24_500.0, f64::INFINITY, 100.0, 7.0, 0.065, false),
+            OptionGreeks::default()
+        );
     }
 }

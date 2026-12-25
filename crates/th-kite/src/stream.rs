@@ -36,6 +36,26 @@ pub const fn session_nudge_message(state: SessionState) -> &'static str {
     }
 }
 
+/// Cloneable kill handle that terminates the supervised child process to unblock `recv_tick()`.
+#[derive(Clone)]
+pub struct StreamKiller {
+    child: Arc<Mutex<Option<Child>>>,
+    stop_flag: Arc<AtomicBool>,
+}
+
+impl StreamKiller {
+    /// Signals stop and kills/waits the underlying `kite` subprocess immediately.
+    pub fn stop(&self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
 /// Handle supervising a live `kite --json stream ticks` subprocess.
 pub struct StreamHandle {
     child: Arc<Mutex<Option<Child>>>,
@@ -221,6 +241,15 @@ impl StreamHandle {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    /// Returns a cloneable [`StreamKiller`] for interrupting a blocked `recv_tick()` on shutdown.
+    #[must_use]
+    pub fn kill_handle(&self) -> StreamKiller {
+        StreamKiller {
+            child: Arc::clone(&self.child),
+            stop_flag: Arc::clone(&self.stop_flag),
+        }
     }
 
     /// Gracefully terminates the child process and joins reader threads.

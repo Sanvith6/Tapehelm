@@ -300,12 +300,17 @@ fn prune_window(queue: &mut VecDeque<u64>, now_ns: u64, window_ns: u64) {
 
 #[inline]
 fn is_risk_increasing(current_qty: i64, side: Side, order_qty: i64) -> bool {
+    let old_qty = i128::from(current_qty);
     let delta = match side {
         Side::Buy => i128::from(order_qty),
         Side::Sell => -i128::from(order_qty),
     };
-    let next_qty = i128::from(current_qty).saturating_add(delta);
-    next_qty.abs() > i128::from(current_qty).abs()
+    let next_qty = old_qty.saturating_add(delta);
+    // Any sign flip across zero opens opposite directional risk and counts as risk-increasing.
+    if old_qty != 0 && next_qty != 0 && old_qty.signum() != next_qty.signum() {
+        return true;
+    }
+    next_qty.abs() > old_qty.abs()
 }
 
 #[inline]
@@ -474,6 +479,36 @@ mod tests {
         assert_eq!(
             rule_of(&k.record_order_modify("m1")),
             Some("RATE_LIMIT_SHAPER")
+        );
+    }
+
+    #[test]
+    fn kill_switch_blocks_sign_flip_but_allows_pure_flatten() {
+        let mut k = RiskKernel::new(RiskConfig::default());
+        k.trigger_manual_kill_switch();
+        let px = Price::from_decimal_str("100.00").unwrap();
+        let mut pos = BTreeMap::new();
+        pos.insert("INFY".to_owned(), 100);
+        let snap = PortfolioSnapshot {
+            realized_pnl_paise: 0,
+            unrealized_mtm_paise: 0,
+            symbol_positions_qty: pos,
+        };
+
+        // Flip +100 -> -100 MUST be blocked during kill-switch latch.
+        assert_eq!(
+            rule_of(&k.evaluate(&make_intent("flip-1", Side::Sell, 200), px, &snap, 1_000)),
+            Some("DAILY_LOSS_KILL_SWITCH")
+        );
+        // Partial reduce +100 -> +50 allowed.
+        assert_eq!(
+            k.evaluate(&make_intent("red-1", Side::Sell, 50), px, &snap, 2_000),
+            RiskVerdict::Allowed
+        );
+        // Pure flatten +100 -> 0 allowed.
+        assert_eq!(
+            k.evaluate(&make_intent("flat-1", Side::Sell, 100), px, &snap, 3_000),
+            RiskVerdict::Allowed
         );
     }
 }

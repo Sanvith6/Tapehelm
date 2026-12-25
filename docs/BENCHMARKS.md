@@ -69,7 +69,7 @@ Verified replay SHA-256 (`bench_latency` cold replay):
 | Mid-run strict WAL replay verifications | `6` |
 | Max accounting conservation drift (`equity` vs formula) | **`0 paise`** |
 | Determinism (`run1 == run2`) | **`PASS`** |
-| Final state SHA-256 | `b62fc5a2e2bb36695b4a7a3d6a9fd1ab9a386dc25cbcc88f434b1f1beb5d1e38` |
+| Final state SHA-256 *(with kill-switch sign-flip protection)* | `d5686569163b1ff60444f7d981ddd4397131b7773e7844cdbf49663722f59e46` |
 
 ### Engineering Postmortem: The 2-Paisa VWAP Rounding Catch
 On the first execution of `diff_fuzz`, the independent conservation oracle failed with:
