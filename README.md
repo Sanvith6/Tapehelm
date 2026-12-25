@@ -27,9 +27,9 @@
 
 Indian retail systematic traders face two bad defaults: Python monoliths that suffer GIL and SQLite jitter while simulating fills at naive mid-prices without realistic statutory charges, and thin CLI/MCP wrappers that let scripts or AI agents accidentally dispatch live `--confirm` orders with no hard pre-trade risk kernel.
 
-**Tapehelm** replaces both with a single **`17.47 MB`** Apache-2.0 Rust binary built around Zerodha `kite-cli` v0.2.9/v0.2.10+ and DhanHQ API v2: fixed-point integer math (zero floats on the hot path), 5-level L2 depth slippage with resting Limit/SL/Trailing-SL orders, post-April 2026 NSE/Zerodha statutory fees, a 26-byte CRC32 Write-Ahead Log, an embedded obsidian monochrome console, and a fail-closed AI risk kernel that physically blocks live mutations in safe modes.
+**Tapehelm** replaces both with a single **`17.54 MB`** Apache-2.0 Rust binary built around Zerodha `kite-cli` v0.2.9/v0.2.10+ and DhanHQ API v2: fixed-point integer math (zero floats on the hot path), 5-level L2 depth slippage with resting Limit/SL/Trailing-SL orders, post-April 2026 NSE/Zerodha statutory fees, a 26-byte CRC32 Write-Ahead Log, an embedded obsidian monochrome console, and a fail-closed AI risk kernel that physically blocks live mutations in safe modes.
 
-| Capability | Python Monoliths (e.g. OpenAlgo) | Raw CLI / MCP Wrappers | Tapehelm (`v0.2.0`) |
+| Capability | Python Monoliths (e.g. OpenAlgo) | Raw CLI / MCP Wrappers | Tapehelm (`v0.2.1`) |
 | --- | --- | --- | --- |
 | Isolated order hot-path `p99` | ~5–50 ms (GIL + ORM) | Network-bound | **`2.5–6.2 μs`** (`SyncPolicy::Never`) |
 | Price & P&L arithmetic | IEEE-754 `float` | Pass-through | Fixed-point `Price(i64)` (`0 paise` drift) |
@@ -37,7 +37,7 @@ Indian retail systematic traders face two bad defaults: Python monoliths that su
 | AI / MCP safety model | Prompt discipline | Thin CLI forwarding | Fail-closed `READ_ONLY`/`PAPER_ONLY`, hard `--confirm` block |
 | Crash & replay integrity | SQLite WAL | None | 26-byte CRC32 binary WAL + SHA-256 parity (`494–679 MiB/s`) |
 | Historical warehouse | SQLite / CSV | None | Pure-Rust Zstd Parquet + deterministic `replay --parquet` |
-| Deployment | Python venv + deps | Runtime scripts | Single `17.47 MB` binary w/ embedded obsidian UI & pure-Rust TLS |
+| Deployment | Python venv + deps | Runtime scripts | Single `17.54 MB` binary w/ embedded obsidian UI & pure-Rust TLS |
 | License | Often GPL / AGPL | Varies | **Apache-2.0** |
 
 ---
@@ -174,22 +174,19 @@ Measured on Windows x86_64 (`rustc 1.99.1`, `--release`, single-machine snapshot
 | Differential fuzz endurance (`1,000,000 × 2` ops, `seed=2026`, resting OMS) | **`0 paise` drift** · `25,592` resting orders · `sha256` match |
 | 15s concurrent soak (8 HTTP clients + OpenAlgo + 4 WS + hostile probes) | **`56,278` HTTP reqs**, **`0` `5xx`**, **`141,100` WS frames**, `relatch=true` |
 | Dual-process `daemon` + `connect` burst (200 RPCs + mid-stream kill/restart) | **`314 / 314` frames**, byte-identical WAL SHA-256 |
-| Automated tests (`scripts/verify_all.ps1 -Full`) | **`115` total (`14/14` gates)** (`101` Rust + `7` UI + `1` live console + `4` Python + `2` soak) |
-| Safety invariants & binary footprint | **`0` Rust `unsafe`** · **`0` hot-path floats** · **`17.47 MB`** single binary |
+| Automated tests (`scripts/verify_all.ps1 -Full`) | **`120` total (`14/14` gates)** (`102` Rust + `11` UI + `1` live console + `4` Python + `2` soak) |
+| Safety invariants & binary footprint | **`0` Rust `unsafe`** · **`0` hot-path floats** · **`17.54 MB`** single binary |
 
 > **Pre-`v0.1.0` fuzzer catch:** Our differential fuzzer caught a real **2-paisa accounting drift** caused by rounding `mark * qty` and `avg_entry_price * qty` independently after multi-level sub-paisa VWAP fills. Switching `PaperLedger` to exact signed integer `cost_basis_paise` eliminated the drift completely (**`0 paise` across 1M×2 fuzzed ops including resting `Limit`/`SL`/`SL-M`/`TrailingSL` modify & cancel**). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ---
 
-## What Shipped in `v0.2.0`
+## What Shipped in `v0.2.1`
 
-- **Real OpenAlgo v1 Resting OMS (`th-compat` + `th-book`):** `LIMIT`, `SL`, `SL-M`, and `TRAILING_SL` resting orders with real `modifyorder`, `cancelorder` (`404` on unknown ID), `cancelallorder`, and `orderbook` states (`open`, `trigger pending`, `complete`, `cancelled`).
-- **4-Broker Auto-Detect CSV Audit & Exercised Options STT (`th-audit` + `th-book`):** Auto-detects Zerodha Console, Dhan, Fyers, and Upstox CSVs; applies post-April 1, 2026 **`0.15%` exercised options STT** (`FnoOptionsExercise`).
-- **Parquet Time-Machine Replay (`th-store` + `th-cli` + `th-py`):** Deterministic `tapehelm replay --parquet <file-or-dir>` and Python `ReplayRunner.run_parquet()`.
-- **Encrypted Remote Write-Forwarding (`th-sync` + `th-server` + `th-cli`):** `tapehelm connect` forwards order, modify, cancel, and kill-switch actions over AEAD `/rpc/v1/sync` by default (opt into mirror-only `403` mode with `--read-only`).
-- **Live DhanHQ v2 Read-Only Feed (`th-dhan` + `th-cli`):** `--broker dhan` live polling feed on `up --symbols` and `record` (strictly `READ_ONLY`/`PAPER_ONLY`, `0` live `POST /orders`).
-- **Production VPS Hardening (`th-sync` Protocol v2 + Pure-Rust TLS):** 64-bit `session_id` with per-session HKDF-SHA256 subkeys, true LRU session eviction, `tokio-rustls` (`ring`, zero OpenSSL) via `--tls-cert`/`--tls-key`, and fail-closed non-loopback `--compat openalgo-v1` guard.
-- **Persistent Config, Guardian & UI (`th-cli` + `ui/`):** `tapehelm.toml` (zero-float, rejects secret keys), `tapehelm init`, subcommand `--help`, passive read-only `tapehelm watch`, multi-symbol L2 switcher, 120-tick LTP/VWAP sparkline, and dynamic counterfactual audit curve.
+- **Institutional Obsidian Terminal UI (`ui/`):** Modular `TopBar`, `L2Workspace` (proportional depth bars, imbalance meter, click-to-load Limit Price, wrap-safe synced LTP+VWAP chart, unified tabbed blotter with inline modify/cancel/flatten), `GexWorkspace`, `RiskWorkspace`, and full-width `AuditWorkspace`.
+- **Offline Demo Synthetic GEX (`th-server` + `th-cli`):** Deterministic 11-strike integer-only Black-76 synthetic option chain (`DEMO SYNTHETIC` badge) for `GET /api/gex` in `--demo-replay` when `kite` is offline/absent (non-demo preserves `502`).
+- **Windows Installer UX (`scripts/install.ps1`):** Immediate current-session `$env:Path` refresh + plain ASCII formatting for PowerShell 5.1.
+- Plus everything from `v0.2.0`: real OpenAlgo v1 resting OMS (`LIMIT`/`SL`/`SL-M`/`TRAILING_SL`), 4-broker auto-detect CSV audit + `0.15%` exercised options STT, `replay --parquet`, encrypted `connect` write-forwarding, DhanHQ v2 read-only live feed, Protocol v2 HKDF/LRU, native `tokio-rustls` TLS, `tapehelm.toml`, and passive `tapehelm watch`.
 
 ---
 

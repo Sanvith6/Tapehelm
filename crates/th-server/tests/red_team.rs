@@ -454,3 +454,70 @@ async fn kill_switch_persists_in_wal_and_relatches_on_restart() {
     assert_eq!(res["status"], "blocked");
     assert_eq!(res["rule"], "DAILY_LOSS_KILL_SWITCH");
 }
+
+#[tokio::test]
+async fn api_gex_demo_replay_falls_back_to_synthetic_while_live_returns_502() {
+    let make_offline = |demo_replay: bool| {
+        let wal_file = NamedTempFile::new().unwrap();
+        let (wal, _) =
+            WalWriter::open_or_recover_with_policy(wal_file.path(), SyncPolicy::Never).unwrap();
+        let kite = KiteAdapter::new(
+            PathBuf::from("nonexistent_tapehelm_kite_binary_xyz"),
+            ExecutionMode::PaperOnly,
+        );
+        let wh = Warehouse::new(std::env::temp_dir().join("th_demo_gex_wh"));
+        let mut engine =
+            EngineState::new(ExecutionMode::PaperOnly, kite, wal, wh, "NIFTY".to_owned());
+        engine.demo_replay = demo_replay;
+        let token = generate_session_token().unwrap();
+        let (tx, _) = broadcast::channel(8);
+        let state = AppState {
+            engine: Arc::new(Mutex::new(engine)),
+            token: token.clone(),
+            events_tx: tx,
+        };
+        (build_router(state), token, wal_file)
+    };
+
+    // 1. Live mode (demo_replay = false) must still fail closed with 502 Bad Gateway.
+    let (live_app, live_tok, _wal1) = make_offline(false);
+    let r_live = live_app
+        .oneshot(
+            Request::builder()
+                .uri("/api/gex")
+                .header(header::HOST, "127.0.0.1:7700")
+                .header(header::AUTHORIZATION, format!("Bearer {live_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_live.status(), StatusCode::BAD_GATEWAY);
+
+    // 2. Demo replay mode (demo_replay = true) serves deterministic synthetic 11-strike GEX.
+    let (demo_app, demo_tok, _wal2) = make_offline(true);
+    let r_demo = demo_app
+        .oneshot(
+            Request::builder()
+                .uri("/api/gex")
+                .header(header::HOST, "127.0.0.1:7700")
+                .header(header::AUTHORIZATION, format!("Bearer {demo_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_demo.status(), StatusCode::OK);
+    let bytes = r_demo.into_body().collect().await.unwrap().to_bytes();
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["is_synthetic"], true);
+    assert_eq!(v["underlying"], "NIFTY");
+    let rows = v["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 11);
+    assert!(v["gamma_flip_price"].is_number(), "expected gamma_flip_price");
+    assert!(v["top_call_wall"].is_array(), "expected top_call_wall");
+    assert!(v["top_put_wall"].is_array(), "expected top_put_wall");
+    let has_neg = rows.iter().any(|r| r["net_gex_inr"].as_i64().unwrap_or(0) < 0);
+    let has_pos = rows.iter().any(|r| r["net_gex_inr"].as_i64().unwrap_or(0) > 0);
+    assert!(has_neg && has_pos, "expected diverging negative and positive GEX bars");
+}

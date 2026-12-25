@@ -1,1 +1,1 @@
-{"root":["./src/app.tsx","./src/api.ts","./src/main.tsx","./src/types.ts"],"version":"5.9.3"}
+{"root":["./src/app.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/components/auditworkspace.tsx","./src/components/formatters.ts","./src/components/gexworkspace.tsx","./src/components/icons.tsx","./src/components/l2workspace.tsx","./src/components/riskworkspace.tsx","./src/components/toast.tsx","./src/components/topbar.tsx","./src/utils/formatcore.d.ts"],"version":"5.9.3"}

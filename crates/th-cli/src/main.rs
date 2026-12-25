@@ -1301,6 +1301,7 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
     let kite_bin = kite.bin_path().clone();
     let use_demo = demo_replay || symbols.is_empty();
     let mut engine = EngineState::new(mode, kite, wal, Warehouse::new(&wh_root), underlying);
+    engine.demo_replay = use_demo;
     let was_latched = engine.risk.is_kill_switch_tripped();
     let mut risk_cfg = RiskConfig {
         mode,

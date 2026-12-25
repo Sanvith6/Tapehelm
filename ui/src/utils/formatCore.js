@@ -1,0 +1,506 @@
+// Pure zero-DOM deterministic formatters and chart math shared by React UI and Node.js unit tests.
+
+export function extractTokenFromHash(hash) {
+  if (typeof hash !== 'string' || !hash.startsWith('#') || hash.length <= 1) {
+    return null;
+  }
+  try {
+    const params = new URLSearchParams(hash.slice(1));
+    const tok = params.get('token');
+    return tok && tok.length > 0 ? tok : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Deterministic Indian numbering system grouper (e.g., 1000000 -> "10,00,000")
+ * independent of host OS ICU locale tables.
+ */
+export function groupIndianInteger(nonNegativeInt) {
+  const s = String(Math.trunc(Math.abs(nonNegativeInt)));
+  if (s.length <= 3) return s;
+  const lastThree = s.slice(-3);
+  const rest = s.slice(0, -3);
+  const pairs = rest.replace(/\B(?=(\d{2})+(?!\d))/g, ',');
+  return `${pairs},${lastThree}`;
+}
+
+/** Legacy Rs formatter preserved for backward compatibility. */
+export function formatPaise(paise) {
+  const neg = paise < 0;
+  const abs = Math.round(Math.abs(paise));
+  const rupees = Math.floor(abs / 100);
+  const rem = abs % 100;
+  return `${neg ? '-' : ''}Rs ${groupIndianInteger(rupees)}.${String(rem).padStart(2, '0')}`;
+}
+
+/** Institutional ₹ currency formatter from integer paise (e.g. 100000000 -> "₹10,00,000.00"). */
+export function formatInrPaise(paise, signed = false) {
+  const neg = paise < 0;
+  const pos = paise > 0;
+  const abs = Math.round(Math.abs(paise));
+  const rupees = Math.floor(abs / 100);
+  const rem = abs % 100;
+  const prefix = neg ? '-' : signed && pos ? '+' : '';
+  return `${prefix}₹${groupIndianInteger(rupees)}.${String(rem).padStart(2, '0')}`;
+}
+
+/** Legacy Rs integer rupee formatter preserved for backward compatibility. */
+export function formatInr(val) {
+  const neg = val < 0;
+  return `${neg ? '-' : ''}Rs ${groupIndianInteger(Math.round(Math.abs(val)))}`;
+}
+
+/** Institutional ₹ integer rupee formatter (e.g. 1250000 -> "₹12,50,000"). */
+export function formatInrSymbol(val, signed = false) {
+  const neg = val < 0;
+  const pos = val > 0;
+  const prefix = neg ? '-' : signed && pos ? '+' : '';
+  return `${prefix}₹${groupIndianInteger(Math.round(Math.abs(val)))}`;
+}
+
+/** Fixed-point e4 price formatter (15204500 -> "1520.45"). */
+export function formatE4(raw) {
+  const neg = raw < 0;
+  const abs = Math.round(Math.abs(raw));
+  const whole = Math.floor(abs / 10000);
+  const frac = Math.floor((abs % 10000) / 100);
+  return `${neg ? '-' : ''}${whole}.${String(frac).padStart(2, '0')}`;
+}
+
+/** Fixed-point e4 price formatter with Indian grouping and ₹ prefix. */
+export function formatPriceE4Inr(raw, signed = false) {
+  const neg = raw < 0;
+  const pos = raw > 0;
+  const abs = Math.round(Math.abs(raw));
+  const whole = Math.floor(abs / 10000);
+  const frac = Math.floor((abs % 10000) / 100);
+  const prefix = neg ? '-' : signed && pos ? '+' : '';
+  return `${prefix}₹${groupIndianInteger(whole)}.${String(frac).padStart(2, '0')}`;
+}
+
+/**
+ * Formats raw nanosecond latency into clean institutional units:
+ * - < 1,000 ns -> "450 ns"
+ * - 1,000..999,999 ns -> "18.6 µs"
+ * - >= 1,000,000 ns -> "1.25 ms"
+ */
+export function formatLatencyNs(ns) {
+  const safe = Number.isFinite(ns) && ns > 0 ? ns : 0;
+  if (safe < 1000) {
+    return `${Math.round(safe)} ns`;
+  }
+  if (safe < 1_000_000) {
+    const us = safe / 1000;
+    return `${us >= 100 ? us.toFixed(0) : us.toFixed(1)} µs`;
+  }
+  return `${(safe / 1_000_000).toFixed(2)} ms`;
+}
+
+/** Computes exact integer notional in paise from quantity and e4 price (1 INR = 100 paise = 10,000 e4). */
+export function estimateNotionalPaise(qty, priceE4) {
+  if (!Number.isFinite(qty) || !Number.isFinite(priceE4) || qty <= 0 || priceE4 <= 0) {
+    return 0;
+  }
+  return Math.round((Math.trunc(qty) * Math.trunc(priceE4)) / 100);
+}
+
+/**
+ * Computes proportional depth bar percentages (0..100), spread (e4 & bps),
+ * and bid/ask liquidity imbalance across the 5-level L2 book.
+ */
+export function computeDepthMetrics(bids = [], asks = []) {
+  const validBids = bids.filter((b) => b && b.price > 0 && b.quantity > 0);
+  const validAsks = asks.filter((a) => a && a.price > 0 && a.quantity > 0);
+  const allQtys = [...validBids.map((b) => b.quantity), ...validAsks.map((a) => a.quantity)];
+  const maxQty = allQtys.length > 0 ? Math.max(1, ...allQtys) : 1;
+
+  const totalBidQty = validBids.reduce((acc, b) => acc + b.quantity, 0);
+  const totalAskQty = validAsks.reduce((acc, a) => acc + a.quantity, 0);
+  const totalDepth = totalBidQty + totalAskQty;
+  const bidSharePct = totalDepth > 0 ? Math.round((totalBidQty / totalDepth) * 100) : 50;
+
+  const bestBid = validBids.length > 0 ? validBids[0].price : null;
+  const bestAsk = validAsks.length > 0 ? validAsks[0].price : null;
+  const spreadE4 = bestBid !== null && bestAsk !== null && bestAsk >= bestBid ? bestAsk - bestBid : null;
+  const midE4 = bestBid !== null && bestAsk !== null ? (bestBid + bestAsk) / 2 : null;
+  const spreadBps =
+    spreadE4 !== null && midE4 !== null && midE4 > 0
+      ? Number(((spreadE4 / midE4) * 10000).toFixed(1))
+      : null;
+
+  const bidRows = bids.map((b) => ({
+    ...b,
+    widthPct: b.quantity > 0 ? Math.min(100, Math.max(3, Math.round((b.quantity / maxQty) * 100))) : 0,
+  }));
+  const askRows = asks.map((a) => ({
+    ...a,
+    widthPct: a.quantity > 0 ? Math.min(100, Math.max(3, Math.round((a.quantity / maxQty) * 100))) : 0,
+  }));
+
+  return {
+    maxQty,
+    totalBidQty,
+    totalAskQty,
+    bidSharePct,
+    askSharePct: 100 - bidSharePct,
+    bestBid,
+    bestAsk,
+    spreadE4,
+    spreadBps,
+    bidRows,
+    askRows,
+  };
+}
+
+export function gexSignAndWidthPct(netGexInr, maxAbsGexInr) {
+  const sign = netGexInr > 0 ? 'positive' : netGexInr < 0 ? 'negative' : 'neutral';
+  if (maxAbsGexInr <= 0) {
+    return { sign, widthPct: 0 };
+  }
+  const widthPct = Math.min(100, Math.round((Math.abs(netGexInr) / maxAbsGexInr) * 100));
+  return { sign, widthPct };
+}
+
+/** Legacy 100x32 sparkline helper preserved for compatibility. */
+export function computeSparklineSeries(samples) {
+  if (!Array.isArray(samples) || samples.length === 0) return null;
+  let cumPv = 0;
+  let cumQ = 0;
+  const ltps = [];
+  const vwaps = [];
+  for (const s of samples) {
+    const w = Math.max(1, s.qty);
+    cumPv += s.price * w;
+    cumQ += w;
+    ltps.push(s.price);
+    vwaps.push(Math.round(cumPv / cumQ));
+  }
+  const all = [...ltps, ...vwaps];
+  const minPrice = Math.min(...all);
+  const maxPrice = Math.max(...all);
+  const span = Math.max(1, maxPrice - minPrice);
+  const toPts = (arr) =>
+    arr
+      .map((v, i) => {
+        const x = (i / Math.max(1, arr.length - 1)) * 100;
+        const y = 30 - ((v - minPrice) / span) * 26;
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      })
+      .join(' ');
+  return {
+    ltpPts: toPts(ltps),
+    vwapPts: toPts(vwaps),
+    minPrice,
+    maxPrice,
+    latestVwap: vwaps[vwaps.length - 1],
+  };
+}
+
+/**
+ * High-resolution intraday LTP + running VWAP geometry generator for L2Workspace SVG chart.
+ */
+export function computeIntradayChart(samples, width = 460, height = 132) {
+  if (!Array.isArray(samples) || samples.length === 0) return null;
+  const padLeft = 8;
+  const padRight = 56;
+  const padTop = 10;
+  const padBottom = 14;
+  const plotW = Math.max(40, width - padLeft - padRight);
+  const plotH = Math.max(30, height - padTop - padBottom);
+
+  let cumPv = 0;
+  let cumQ = 0;
+  const ltps = [];
+  const vwaps = [];
+  for (const s of samples) {
+    const w = Math.max(1, s.qty);
+    cumPv += s.price * w;
+    cumQ += w;
+    ltps.push(s.price);
+    vwaps.push(Math.round(cumPv / cumQ));
+  }
+
+  const all = [...ltps, ...vwaps];
+  const minPrice = Math.min(...all);
+  const maxPrice = Math.max(...all);
+  const rawSpan = maxPrice - minPrice;
+  const padSpan = rawSpan === 0 ? Math.max(100, Math.round(maxPrice * 0.002)) : Math.round(rawSpan * 0.08);
+  const lo = minPrice - padSpan;
+  const hi = maxPrice + padSpan;
+  const span = Math.max(1, hi - lo);
+
+  const toX = (i) =>
+    samples.length === 1 ? padLeft + plotW : padLeft + (i / (samples.length - 1)) * plotW;
+  const toY = (val) => padTop + (1 - (val - lo) / span) * plotH;
+
+  const points = samples.map((s, i) => ({
+    index: i,
+    x: Number(toX(i).toFixed(1)),
+    ltpY: Number(toY(ltps[i]).toFixed(1)),
+    vwapY: Number(toY(vwaps[i]).toFixed(1)),
+    price: ltps[i],
+    vwap: vwaps[i],
+    qty: s.qty,
+    ts_ns: s.ts_ns,
+  }));
+
+  const ltpPath =
+    points.length === 1
+      ? `M ${padLeft} ${points[0].ltpY} L ${points[0].x} ${points[0].ltpY}`
+      : points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x} ${p.ltpY}`).join(' ');
+  const vwapPath =
+    points.length === 1
+      ? `M ${padLeft} ${points[0].vwapY} L ${points[0].x} ${points[0].vwapY}`
+      : points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x} ${p.vwapY}`).join(' ');
+
+  const bottomY = Number((padTop + plotH).toFixed(1));
+  const firstX = points.length === 1 ? padLeft : points[0].x;
+  const lastPt = points[points.length - 1];
+  const ltpAreaPath = `${ltpPath} L ${lastPt.x} ${bottomY} L ${firstX} ${bottomY} Z`;
+
+  const gridLines = [0, 0.5, 1].map((frac) => {
+    const priceE4 = Math.round(hi - frac * span);
+    return {
+      y: Number((padTop + frac * plotH).toFixed(1)),
+      priceE4,
+    };
+  });
+
+  const firstPrice = ltps[0];
+  const latestLtp = ltps[ltps.length - 1];
+  const latestVwap = vwaps[vwaps.length - 1];
+  const changeE4 = latestLtp - firstPrice;
+  const changeBps = firstPrice > 0 ? Number(((changeE4 / firstPrice) * 10000).toFixed(1)) : 0;
+  const vwapDeltaBps =
+    latestVwap > 0 ? Number((((latestLtp - latestVwap) / latestVwap) * 10000).toFixed(1)) : 0;
+
+  return {
+    width,
+    height,
+    padLeft,
+    plotRight: padLeft + plotW,
+    bottomY,
+    minPrice,
+    maxPrice,
+    latestLtp,
+    latestVwap,
+    changeE4,
+    changeBps,
+    vwapDeltaBps,
+    ltpPath,
+    ltpAreaPath,
+    vwapPath,
+    gridLines,
+    points,
+    lastPt,
+  };
+}
+
+/** Legacy audit curves helper preserved for compatibility. */
+export function computeAuditCurves(roundTrips, maxDailyLossPaise) {
+  if (!Array.isArray(roundTrips) || roundTrips.length === 0) return null;
+  const cap = Math.abs(maxDailyLossPaise);
+  const actual = [0];
+  const capped = [0];
+  let a = 0;
+  let c = 0;
+  const dayPnl = new Map();
+  for (const rt of roundTrips) {
+    a += rt.net_pnl_paise;
+    actual.push(a);
+    const cur = dayPnl.get(rt.entry_date) ?? 0;
+    if (cur > -cap) {
+      c += rt.net_pnl_paise;
+      dayPnl.set(rt.entry_date, cur + rt.net_pnl_paise);
+    }
+    capped.push(c);
+  }
+  const all = [...actual, ...capped];
+  const minV = Math.min(...all);
+  const maxV = Math.max(...all);
+  const span = Math.max(1, maxV - minV);
+  const toPts = (arr) =>
+    arr
+      .map((v, i) => {
+        const x = (i / Math.max(1, arr.length - 1)) * 100;
+        const y = 38 - ((v - minV) / span) * 34;
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      })
+      .join(' ');
+  return {
+    actual,
+    capped,
+    actualPts: toPts(actual),
+    cappedPts: toPts(capped),
+  };
+}
+
+/**
+ * Appends a live tick sample to the symbol's intraday sparkline series.
+ * Resets cleanly to `[incoming]` when `incoming.ts_ns < last.ts_ns` (demo-replay loop wrap)
+ * so Range, VWAP, and VWAP bps never freeze on stale timestamps or draw sawtooth cliffs.
+ */
+export function appendSparkSample(samples, incoming, maxSamples = 120) {
+  if (!incoming || !Number.isFinite(incoming.price) || incoming.price <= 0) {
+    return Array.isArray(samples) ? samples : [];
+  }
+  const normalized = {
+    ts_ns: Number(incoming.ts_ns) || 0,
+    price: incoming.price,
+    qty: Math.max(1, incoming.qty || 1),
+  };
+  if (!Array.isArray(samples) || samples.length === 0) {
+    return [normalized];
+  }
+  const last = samples[samples.length - 1];
+  if (normalized.ts_ns < last.ts_ns) {
+    return [normalized];
+  }
+  if (normalized.ts_ns === last.ts_ns && normalized.price === last.price) {
+    return samples;
+  }
+  const next = [...samples, normalized];
+  if (next.length > maxSamples) {
+    return next.slice(next.length - maxSamples);
+  }
+  return next;
+}
+
+/**
+ * Guarantees the chart series ends at the current live `activeTick`, resetting on wrap so
+ * Range, VWAP, and VWAP bps always derive from the exact synchronized series ending at LTP.
+ */
+export function syncSamplesWithTick(samples, activeTick, maxSamples = 120) {
+  if (!activeTick || !Number.isFinite(activeTick.last_price) || activeTick.last_price <= 0) {
+    return Array.isArray(samples) ? samples : [];
+  }
+  return appendSparkSample(
+    samples,
+    {
+      ts_ns: activeTick.ts_ns,
+      price: activeTick.last_price,
+      qty: Math.max(1, activeTick.last_qty || 1),
+    },
+    maxSamples,
+  );
+}
+
+/**
+ * High-resolution dual-curve counterfactual equity geometry for AuditWorkspace.
+ */
+export function computeAuditChart(roundTrips, maxDailyLossPaise, width = 1200, height = 168) {
+  if (!Array.isArray(roundTrips) || roundTrips.length === 0) return null;
+  const padLeft = 72;
+  const padRight = 16;
+  const padTop = 12;
+  const padBottom = 20;
+  const plotW = Math.max(80, width - padLeft - padRight);
+  const plotH = Math.max(50, height - padTop - padBottom);
+
+  const cap = Math.abs(maxDailyLossPaise);
+  const actual = [0];
+  const capped = [0];
+  let a = 0;
+  let c = 0;
+  const dayPnl = new Map();
+
+  for (const rt of roundTrips) {
+    a += rt.net_pnl_paise;
+    actual.push(a);
+    const cur = dayPnl.get(rt.entry_date) ?? 0;
+    if (cur > -cap) {
+      c += rt.net_pnl_paise;
+      dayPnl.set(rt.entry_date, cur + rt.net_pnl_paise);
+    }
+    capped.push(c);
+  }
+
+  const all = [...actual, ...capped, 0];
+  const minV = Math.min(...all);
+  const maxV = Math.max(...all);
+  const rawSpan = maxV - minV;
+  const pad = rawSpan === 0 ? 10000 : Math.round(rawSpan * 0.08);
+  const lo = minV - pad;
+  const hi = maxV + pad;
+  const span = Math.max(1, hi - lo);
+
+  const toX = (i) => padLeft + (i / Math.max(1, actual.length - 1)) * plotW;
+  const toY = (v) => padTop + (1 - (v - lo) / span) * plotH;
+
+  const points = actual.map((actVal, i) => {
+    const rt = i > 0 ? roundTrips[i - 1] : null;
+    return {
+      index: i,
+      x: Number(toX(i).toFixed(1)),
+      actualY: Number(toY(actVal).toFixed(1)),
+      cappedY: Number(toY(capped[i]).toFixed(1)),
+      actualPaise: actVal,
+      cappedPaise: capped[i],
+      symbol: rt ? rt.symbol : 'START',
+      entryDate: rt ? rt.entry_date : '',
+      tradePnlPaise: rt ? rt.net_pnl_paise : 0,
+      isRevenge: Boolean(rt && rt.is_revenge),
+      isSizeUp: Boolean(rt && rt.is_size_up),
+    };
+  });
+
+  const actualPath = points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x} ${p.actualY}`).join(' ');
+  const cappedPath = points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x} ${p.cappedY}`).join(' ');
+  const areaBetweenPath = [
+    ...points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x} ${p.cappedY}`),
+    ...[...points].reverse().map((p) => `L ${p.x} ${p.actualY}`),
+    'Z',
+  ].join(' ');
+
+  const gridLines = [0, 0.33, 0.66, 1].map((frac) => ({
+    y: Number((padTop + frac * plotH).toFixed(1)),
+    paise: Math.round(hi - frac * span),
+  }));
+
+  return {
+    width,
+    height,
+    padLeft,
+    plotRight: padLeft + plotW,
+    padTop,
+    bottomY: padTop + plotH,
+    zeroY: Number(toY(0).toFixed(1)),
+    actualPath,
+    cappedPath,
+    areaBetweenPath,
+    savedDeltaPaise: capped[capped.length - 1] - actual[actual.length - 1],
+    gridLines,
+    points,
+  };
+}
+
+/**
+ * Auto-detects Indian broker CSV source label from backend enum or CSV header text.
+ */
+export function detectBrokerCsvLabel(brokerFormat, csvHeaderText) {
+  if (typeof brokerFormat === 'string' && brokerFormat.length > 0) {
+    const norm = brokerFormat.toLowerCase();
+    if (norm.includes('dhan')) return 'DHAN HQ';
+    if (norm.includes('fyers')) return 'FYERS';
+    if (norm.includes('upstox')) return 'UPSTOX';
+    if (norm.includes('zerodha')) return 'ZERODHA CONSOLE';
+  }
+  if (typeof csvHeaderText === 'string' && csvHeaderText.trim().length > 0) {
+    const firstLine = csvHeaderText.replace(/^\uFEFF/, '').split(/\r?\n/)[0].toLowerCase();
+    if (firstLine.includes('order_execution_time') || firstLine.includes('trade_id')) {
+      return 'ZERODHA CONSOLE';
+    }
+    if (firstLine.includes('traded_price') || firstLine.includes('dhan') || firstLine.includes('custom_symbol')) {
+      return 'DHAN HQ';
+    }
+    if (firstLine.includes('fyers') || firstLine.includes('order_tag') || firstLine.includes('trade_price')) {
+      return 'FYERS';
+    }
+    if (firstLine.includes('scrip_code') || firstLine.includes('upstox') || firstLine.includes('trade_num')) {
+      return 'UPSTOX';
+    }
+  }
+  return 'ZERODHA CONSOLE';
+}

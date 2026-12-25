@@ -1,0 +1,64 @@
+/* Tapehelm Institutional Obsidian Design System — Zero External Assets (CSP 'self' Safe) */
+
+:root {
+  color-scheme: dark;
+
+  /* 4-Tier Stepped Dark Obsidian Surfaces */
+  --bg-canvas: #09090b;
+  --bg-panel: #111114;
+  --bg-elevated: #18181b;
+  --bg-subtle: #1f1f23;
+  --bg-hover: rgba(255, 255, 255, 0.038);
+  --bg-active: rgba(255, 255, 255, 0.065);
+
+  /* Structural Hairlines */
+  --border-subtle: rgba(255, 255, 255, 0.05);
+  --border-hairline: rgba(255, 255, 255, 0.085);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --border-focus: rgba(228, 228, 231, 0.45);
+
+  /* Typography Color Hierarchy (WCAG AA >= 4.5:1 Verified on All Stepped Surfaces) */
+  --text-primary: #f4f4f5;
+  --text-secondary: #a1a1aa;
+  --text-muted: #8e8e98;
+
+  /* Bid / Buy / Positive P&L / Armed */
+  --bid-fg: #34d399;
+  --bid-fill: rgba(16, 185, 129, 0.14);
+  --bid-fill-strong: rgba(16, 185, 129, 0.22);
+  --bid-border: rgba(52, 211, 153, 0.28);
+  --bid-btn: #059669;
+  --bid-btn-hover: #10b981;
+
+  /* Ask / Sell / Negative P&L / Blocked / Kill Switch */
+  --ask-fg: #f87171;
+  --ask-fill: rgba(239, 68, 68, 0.14);
+  --ask-fill-strong: rgba(239, 68, 68, 0.22);
+  --ask-border: rgba(248, 113, 113, 0.28);
+  --ask-btn: #dc2626;
+  --ask-btn-hover: #ef4444;
+
+  /* Warning / Latched / Resting / Trigger Pending */
+  --warn-fg: #fbbf24;
+  --warn-fill: rgba(251, 191, 36, 0.12);
+  --warn-border: rgba(251, 191, 36, 0.3);
+
+  /* Analytical Accent / VWAP / Replay Stream */
+  --vwap-fg: #38bdf8;
+  --vwap-fill: rgba(56, 189, 248, 0.12);
+  --vwap-border: rgba(56, 189, 248, 0.28);
+  --accent-fg: #e4e4e7;
+
+  /* Font Stacks — Sans for UI Chrome, Tabular Mono strictly for Numerals & Codes */
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Mono', 'SFMono-Regular', ui-monospace, Menlo, Consolas,
+    monospace;
+
+  /* Geometry, Density & Motion */
+  --topbar-height: 52px;
+  --row-height: 27px;
+  --radius-xs: 3px;
+  --radius-sm: 5px;
+  --radius-md: 7px;
+  --transition-fast: 120ms cubic-bezier(0.16, 1, 0.3, 1);
+}

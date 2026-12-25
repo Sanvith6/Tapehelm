@@ -138,12 +138,34 @@ export interface GexResponse {
   gamma_flip_price: number | null;
   top_call_wall: [number, number] | null;
   top_put_wall: [number, number] | null;
+  /** True when served from the deterministic offline `--demo-replay` synthetic chain. */
+  is_synthetic?: boolean;
   rows: GexRow[];
+}
+
+export interface AuditRoundTrip {
+  symbol: string;
+  entry_date: string;
+  side?: string;
+  qty?: number;
+  entry_ts_secs: number;
+  exit_ts_secs?: number;
+  entry_minute_of_day: number;
+  entry_hour?: number;
+  entry_price?: number;
+  exit_price?: number;
+  gross_pnl_paise?: number;
+  fees_paise?: number;
+  net_pnl_paise: number;
+  is_revenge: boolean;
+  is_size_up: boolean;
 }
 
 export interface AuditReport {
   total_fills: number;
+  broker_format?: string | null;
   round_trip_count: number;
+  open_lots_remaining?: number;
   max_daily_loss_paise?: number;
   gross_pnl_paise: number;
   total_fees_paise: number;
@@ -164,13 +186,8 @@ export interface AuditReport {
     kept_trades: number;
     skipped_trades: number;
   }[];
-  round_trips: {
-    symbol: string;
-    entry_date: string;
-    entry_ts_secs: number;
-    entry_minute_of_day: number;
-    net_pnl_paise: number;
-    is_revenge: boolean;
-    is_size_up: boolean;
-  }[];
+  round_trips: AuditRoundTrip[];
 }
+
+export type WorkspaceTab = 'l2' | 'gex' | 'risk' | 'audit';
+export type UiOrderType = 'MARKET' | 'LIMIT' | 'SL' | 'SL-M' | 'TRAILING_SL';

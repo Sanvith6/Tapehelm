@@ -551,15 +551,16 @@ async fn api_risk_feed(State(state): State<AppState>) -> Response {
 }
 
 async fn api_gex(State(state): State<AppState>) -> Response {
-    let (kite, underlying) = {
+    let (kite, underlying, demo_replay) = {
         let Ok(guard) = state.engine.lock() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
         };
-        (guard.kite.clone(), guard.underlying.clone())
+        (guard.kite.clone(), guard.underlying.clone(), guard.demo_replay)
     };
+    let ul_for_fetch = underlying.clone();
     let res = tokio::task::spawn_blocking(move || {
         let chain = kite
-            .options_chain(&underlying, None, Some(6))
+            .options_chain(&ul_for_fetch, None, Some(6))
             .map_err(|e| e.to_string())?;
         Ok::<_, String>(th_store::analyze_option_chain_gex(&chain, 7, 650))
     })
@@ -574,7 +575,100 @@ async fn api_gex(State(state): State<AppState>) -> Response {
             }
             Json(report).into_response()
         }
+        Err(_) if demo_replay => {
+            let chain = build_demo_option_chain(&underlying);
+            let report = th_store::analyze_option_chain_gex(&chain, 7, 650);
+            if let Ok(mut guard) = state.engine.lock() {
+                guard.cached_gex = Some(report.clone());
+            }
+            match serde_json::to_value(&report) {
+                Ok(mut val) => {
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("is_synthetic".to_owned(), Value::Bool(true));
+                    }
+                    Json(val).into_response()
+                }
+                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            }
+        }
         Err(msg) => (StatusCode::BAD_GATEWAY, msg).into_response(),
+    }
+}
+
+/// Builds a deterministic integer-only option chain for `--demo-replay` when live `kite` is absent.
+/// Zero floating-point math; produces 11 strikes with Put OI below ATM and Call OI above ATM so
+/// `th_store::analyze_option_chain_gex` yields realistic walls, Greeks, and a Zero-Gamma Flip.
+fn build_demo_option_chain(underlying: &str) -> th_kite::OptionChain {
+    let upper = underlying.trim().to_ascii_uppercase();
+    let label = if upper.is_empty() {
+        "NIFTY".to_owned()
+    } else {
+        upper
+    };
+    let (spot_paise, step_paise, lot_size, base_token): (i64, i64, i64, u32) =
+        if label.contains("SENSEX") {
+            (7_850_000, 10_000, 10, 14_100_000)
+        } else if label.contains("BANKEX") {
+            (5_800_000, 10_000, 15, 14_200_000)
+        } else if label.contains("BANKNIFTY") {
+            (5_200_000, 10_000, 15, 13_600_000)
+        } else {
+            (2_450_000, 5_000, 25, 13_500_000)
+        };
+    let expiry = "2026-12-31".to_owned();
+    let strikes_each_side: i64 = 5;
+    let mut strikes = Vec::with_capacity((strikes_each_side * 2 + 1) as usize);
+    for offset in -strikes_each_side..=strikes_each_side {
+        let strike_paise = spot_paise.saturating_add(offset.saturating_mul(step_paise));
+        let strike_rupees = strike_paise / 100;
+        let abs_off = offset.abs();
+        let time_val_paise = (22_000_i64.saturating_sub(abs_off.saturating_mul(2_200))).max(1_500);
+        let call_price_paise = spot_paise
+            .saturating_sub(strike_paise)
+            .max(0)
+            .saturating_add(time_val_paise);
+        let put_price_paise = strike_paise
+            .saturating_sub(spot_paise)
+            .max(0)
+            .saturating_add(time_val_paise);
+        let call_oi = if offset >= 0 {
+            180_000_i64.saturating_add(offset.saturating_mul(45_000))
+        } else {
+            60_000_i64.saturating_add((strikes_each_side + offset).max(0).saturating_mul(15_000))
+        };
+        let put_oi = if offset <= 0 {
+            190_000_i64.saturating_add(abs_off.saturating_mul(50_000))
+        } else {
+            55_000_i64.saturating_add((strikes_each_side - offset).max(0).saturating_mul(12_000))
+        };
+        let tok_idx = (offset + strikes_each_side) as u32;
+        strikes.push(th_kite::OptionStrikeRow {
+            strike: Price::from_raw(strike_paise.saturating_mul(100)),
+            expiry: expiry.clone(),
+            call: th_kite::OptionLeg {
+                instrument_token: base_token.saturating_add(tok_idx.saturating_mul(2)),
+                tradingsymbol: format!("{label}{expiry}{strike_rupees}CE"),
+                last_price: Price::from_raw(call_price_paise.saturating_mul(100)),
+                oi: call_oi,
+                oi_change: 12_000_i64.saturating_add(offset.saturating_mul(1_000)),
+                volume: (call_oi / 3).max(0) as u64,
+            },
+            put: th_kite::OptionLeg {
+                instrument_token: base_token.saturating_add(tok_idx.saturating_mul(2)).saturating_add(1),
+                tradingsymbol: format!("{label}{expiry}{strike_rupees}PE"),
+                last_price: Price::from_raw(put_price_paise.saturating_mul(100)),
+                oi: put_oi,
+                oi_change: 9_500_i64.saturating_sub(offset.saturating_mul(800)),
+                volume: (put_oi / 3).max(0) as u64,
+            },
+        });
+    }
+    th_kite::OptionChain {
+        underlying: label,
+        spot_price: Price::from_raw(spot_paise.saturating_mul(100)),
+        expiry,
+        lot_size,
+        strikes,
     }
 }
 

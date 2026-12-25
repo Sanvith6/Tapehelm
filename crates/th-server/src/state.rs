@@ -162,6 +162,9 @@ pub trait RemoteForwarder: Send + Sync {
 pub struct EngineState {
     /// Runtime execution mode (`ReadOnly` or `PaperOnly`).
     pub mode: ExecutionMode,
+    /// When `true`, offline `GET /api/gex` falls back to a deterministic synthetic option chain
+    /// so `--demo-replay` renders live Greeks & GEX without requiring a `kite` binary.
+    pub demo_replay: bool,
     /// When `true`, this instance is a read-only WAL mirror (`tapehelm connect --read-only`)
     /// and rejects local order and kill-switch mutations with `403`.
     pub read_only_mirror: bool,
@@ -260,6 +263,7 @@ impl EngineState {
         }
         Self {
             mode,
+            demo_replay: false,
             read_only_mirror: false,
             remote_forwarder: None,
             kite,

@@ -3,6 +3,19 @@
 All notable changes to **Tapehelm** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-25
+
+Patch release polishing the embedded obsidian trading terminal (`ui/`), offline demo GEX rendering, and Windows installer UX (`17.54 MB` single binary, `12/12` standard gates, `120` total automated tests).
+
+### Added
+- **Institutional Obsidian Terminal UI Overhaul (`ui/`):**
+  - Replaced wireframe views with stepped obsidian modular components: `TopBar` (sticky command bar, inline geometric SVG icons, accessible `tablist` keyboard nav, contextual `DEMO REPLAY` vs `KITE LIVE`/`KITE OFFLINE` pill, 2-step `CONFIRM LATCH?` kill switch), `L2Workspace` (proportional 5-level depth bars, bid/ask imbalance meter, click-to-load Limit Price, synced intraday LTP + dashed VWAP SVG chart with wrap-around reset, unified tabbed blotter with inline `Modify`/`Cancel`/`Flatten`, amber/crimson firewall-test submit state when kill switch is latched), `GexWorkspace` (diverging signed GEX SVG bars, `SPOT`/`FLIP` badges, keyboard/hover strike inspector), `RiskWorkspace` (`—` empty latency state, filterable verdict feed), and `AuditWorkspace` (full-width `ResizeObserver` dual-curve counterfactual equity SVG + above-the-fold hourly IST expectancy profile).
+- **Offline Demo Synthetic GEX Fallback (`th-server`, `th-cli`):**
+  - In `--demo-replay` mode when live `kite` is absent or offline, `GET /api/gex` now returns a deterministic 11-strike integer-only Black-76 synthetic option chain (`is_synthetic: true`, rendered with a `DEMO SYNTHETIC` badge). Non-demo mode continues returning `502 Bad Gateway` untouched.
+
+### Fixed
+- Fixed Windows `scripts/install.ps1` to refresh the active PowerShell session `$env:Path` immediately after updating User `PATH` and normalized non-ASCII punctuation to plain ASCII to prevent PowerShell 5.1 mojibake.
+
 ## [0.2.0] - 2026-12-25
 
 Major feature and hardening release closing Phase 5 (`17.47 MB` single binary with pure-Rust TLS, `14/14` verification gates, `115` total automated tests).
