@@ -17,16 +17,40 @@ fn tapehelm_bin() -> PathBuf {
 }
 
 fn mock_kite_bin() -> PathBuf {
+    let name = if cfg!(windows) {
+        "mock-kite.exe"
+    } else {
+        "mock-kite"
+    };
     let exe = std::env::current_exe().unwrap();
-    let target_dir = exe.parent().unwrap().parent().unwrap();
-    let name = if cfg!(windows) { "mock-kite.exe" } else { "mock-kite" };
-    let candidate = target_dir.join(name);
-    if !candidate.exists() {
-        let status = Command::new(env!("CARGO"))
-            .args(["build", "-p", "th-mock-kite", "--bin", "mock-kite", "--quiet"])
-            .status()
-            .unwrap();
-        assert!(status.success());
+    for dir in exe.ancestors() {
+        let c = dir.join(name);
+        if c.is_file() {
+            return c;
+        }
+    }
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("target")
+        });
+    let candidate = target_dir.join(profile).join(name);
+    if !candidate.is_file() {
+        let mut cmd = Command::new(env!("CARGO"));
+        cmd.args(["build", "-p", "th-mock-kite", "--bin", "mock-kite", "--quiet"]);
+        if !cfg!(debug_assertions) {
+            cmd.arg("--release");
+        }
+        let status = cmd.status().unwrap();
+        assert!(status.success(), "failed to build mock-kite");
     }
     candidate
 }
