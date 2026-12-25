@@ -15,7 +15,8 @@ pub struct Position {
 
 /// Paper portfolio ledger tracking exact cash, positions, realized P&L, and fees in paise.
 ///
-/// Conservation invariant (exact up to sub-paisa rounding on open mark-to-market):
+/// Tracks an exact signed integer `cost_basis_paise` per open position so the accounting
+/// conservation identity holds to **exactly zero paise** on every tick and fill:
 /// `equity_paise == starting_cash_paise + realized_pnl_paise + unrealized_mtm_paise - fees_paid_paise`.
 #[derive(Debug, Clone)]
 pub struct PaperLedger {
@@ -24,6 +25,7 @@ pub struct PaperLedger {
     realized_pnl_paise: i64,
     fees_paid_paise: i64,
     positions: BTreeMap<InstrumentToken, Position>,
+    cost_basis_paise: BTreeMap<InstrumentToken, i64>,
 }
 
 impl PaperLedger {
@@ -36,6 +38,7 @@ impl PaperLedger {
             realized_pnl_paise: 0,
             fees_paid_paise: 0,
             positions: BTreeMap::new(),
+            cost_basis_paise: BTreeMap::new(),
         }
     }
 
@@ -120,16 +123,23 @@ impl PaperLedger {
             .ok_or(BookError::Overflow("fees update"))?;
 
         let prev = self.position(token);
+        let prev_cost_paise = self.cost_basis_paise.get(&token).copied().unwrap_or(0);
         let new_qty = prev
             .qty
             .checked_add(signed_fill)
             .ok_or(BookError::Overflow("position qty"))?;
+        // Signed trade cash before fees: Buy spends (-notional), Sell receives (+notional).
+        let trade_cash_paise = match side {
+            Side::Buy => -notional_paise,
+            Side::Sell => notional_paise,
+        };
 
         let mut realized_this_fill: Option<i64> = None;
 
         if prev.qty == 0 || (prev.qty > 0 && signed_fill > 0) || (prev.qty < 0 && signed_fill < 0)
         {
-            // Opening or adding in same direction: update weighted average entry price.
+            // Opening or adding in same direction: update weighted average entry price
+            // and exact integer cost basis (`cost_basis` increases by `-trade_cash`).
             let prev_abs = i128::from(prev.qty).abs();
             let add_abs = i128::from(qty.raw());
             let total_cost_raw = i128::from(prev.avg_entry_price.raw())
@@ -139,6 +149,9 @@ impl PaperLedger {
             let new_abs = prev_abs + add_abs;
             let avg_raw = i64::try_from(round_half_up_div(total_cost_raw, new_abs)?)
                 .map_err(|_| BookError::Overflow("avg price i64"))?;
+            let new_cost_paise = prev_cost_paise
+                .checked_sub(trade_cash_paise)
+                .ok_or(BookError::Overflow("cost basis add"))?;
             self.positions.insert(
                 token,
                 Position {
@@ -146,22 +159,30 @@ impl PaperLedger {
                     avg_entry_price: Price::from_raw(avg_raw),
                 },
             );
+            self.cost_basis_paise.insert(token, new_cost_paise);
         } else {
-            // Reducing, closing, or flipping opposite-side position.
+            // Reducing, closing, or flipping opposite-side position using exact integer cost basis.
+            let prev_abs = i128::from(prev.qty).abs();
+            let fill_abs = i128::from(qty.raw());
             let closed_qty = prev.qty.unsigned_abs().min(qty.raw().unsigned_abs());
             let closed_i128 = i128::from(closed_qty);
-            let price_diff = if prev.qty > 0 {
-                // Closing long with sell.
-                i128::from(fill_price.raw()) - i128::from(prev.avg_entry_price.raw())
+
+            let released_cost_paise: i64 = if closed_i128 == prev_abs {
+                prev_cost_paise
             } else {
-                // Closing short with buy.
-                i128::from(prev.avg_entry_price.raw()) - i128::from(fill_price.raw())
+                i64::try_from((i128::from(prev_cost_paise) * closed_i128) / prev_abs)
+                    .map_err(|_| BookError::Overflow("released cost basis"))?
             };
-            let gross_pnl_raw = price_diff
-                .checked_mul(closed_i128)
-                .ok_or(BookError::Overflow("realized pnl"))?;
-            let gross_pnl_paise = i64::try_from(notional_raw_to_paise(gross_pnl_raw)?)
-                .map_err(|_| BookError::Overflow("realized pnl i64"))?;
+            let closed_cash_paise: i64 = if closed_i128 == fill_abs {
+                trade_cash_paise
+            } else {
+                i64::try_from((i128::from(trade_cash_paise) * closed_i128) / fill_abs)
+                    .map_err(|_| BookError::Overflow("closed cash share"))?
+            };
+
+            let gross_pnl_paise = closed_cash_paise
+                .checked_sub(released_cost_paise)
+                .ok_or(BookError::Overflow("realized pnl i64"))?;
 
             self.realized_pnl_paise = self
                 .realized_pnl_paise
@@ -171,8 +192,9 @@ impl PaperLedger {
 
             if new_qty == 0 {
                 self.positions.remove(&token);
+                self.cost_basis_paise.remove(&token);
             } else if (prev.qty > 0 && new_qty > 0) || (prev.qty < 0 && new_qty < 0) {
-                // Partial close keeps existing entry price.
+                // Partial close keeps existing avg_entry_price and exact remaining cost basis.
                 self.positions.insert(
                     token,
                     Position {
@@ -180,8 +202,11 @@ impl PaperLedger {
                         avg_entry_price: prev.avg_entry_price,
                     },
                 );
+                self.cost_basis_paise
+                    .insert(token, prev_cost_paise - released_cost_paise);
             } else {
-                // Flipped across zero: remainder enters at fill_price.
+                // Flipped across zero: remainder carries exact remaining trade cash as cost basis.
+                let rem_cash_paise = trade_cash_paise - closed_cash_paise;
                 self.positions.insert(
                     token,
                     Position {
@@ -189,6 +214,7 @@ impl PaperLedger {
                         avg_entry_price: fill_price,
                     },
                 );
+                self.cost_basis_paise.insert(token, -rem_cash_paise);
             }
         }
 
@@ -201,11 +227,10 @@ impl PaperLedger {
         let mut total: i128 = 0;
         for (token, pos) in &self.positions {
             let mark = marks.get(token).copied().unwrap_or(pos.avg_entry_price);
-            let diff = i128::from(mark.raw()) - i128::from(pos.avg_entry_price.raw());
-            let pnl_raw = diff.saturating_mul(i128::from(pos.qty));
-            if let Ok(paise) = notional_raw_to_paise(pnl_raw) {
-                total = total.saturating_add(paise);
-            }
+            let val_raw = i128::from(mark.raw()).saturating_mul(i128::from(pos.qty));
+            let mark_val_paise = notional_raw_to_paise(val_raw).unwrap_or(0);
+            let cost_paise = i128::from(self.cost_basis_paise.get(token).copied().unwrap_or(0));
+            total = total.saturating_add(mark_val_paise.saturating_sub(cost_paise));
         }
         i64::try_from(total).unwrap_or(if total < 0 { i64::MIN } else { i64::MAX })
     }
