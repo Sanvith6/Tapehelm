@@ -141,3 +141,44 @@ fn doctor_trades_quote_and_error_mapping() {
         assert_eq!(v["error"]["type"], expected);
     }
 }
+
+#[test]
+fn supervised_stream_backpressure_and_readers() {
+    use th_kite::{session_nudge_message, SessionState, StreamHandle};
+
+    let bin = mock_kite_bin();
+    let adapter = KiteAdapter::new(&bin, ExecutionMode::ReadOnly);
+
+    let resolved = adapter.market_resolve("NSE:INFY").unwrap();
+    assert_eq!(resolved.instrument_token, 408_065);
+
+    let chain = adapter.options_chain("NIFTY", None, Some(3)).unwrap();
+    assert_eq!(chain.strikes.len(), 7);
+    assert_eq!(chain.spot_price, Price::from_raw(24_500 * 10_000));
+
+    let candles = adapter
+        .historical_candles(408_065, "minute", "2026-12-25 09:15:00", "2026-12-25 09:20:00", true)
+        .unwrap();
+    assert_eq!(candles.len(), 5);
+    assert!(candles[0].oi > 0);
+
+    // Supervised NDJSON full-mode streaming with bounded channel of capacity 3 -> triggers drops.
+    let mut handle = StreamHandle::spawn(
+        bin.clone(),
+        ExecutionMode::ReadOnly,
+        &["NSE:INFY".to_owned()],
+        3,
+    )
+    .unwrap();
+    // Wait briefly for mock-kite to emit its 25 ticks into the tiny capacity-3 channel.
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let first = handle.recv_tick().expect("expected at least 1 tick");
+    assert_eq!(first.instrument_token.0, 408_065);
+    assert!(first.bids[0].price.raw() > 0);
+    assert!(first.asks[4].price.raw() > 0);
+    assert!(handle.received_ticks() >= 1);
+    handle.stop();
+
+    assert!(session_nudge_message(SessionState::MissingSession).contains("kite login"));
+    assert!(session_nudge_message(SessionState::CloudflareBlocked).contains("Cloudflare"));
+}

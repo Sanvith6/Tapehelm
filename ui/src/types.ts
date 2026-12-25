@@ -1,0 +1,154 @@
+export interface HealthResponse {
+  kite_ok: boolean;
+  kite_version: string;
+  authenticated: boolean;
+  user_id: string | null;
+  session_nudge: string | null;
+  mode: string;
+  kill_switch_tripped: boolean;
+  wal_seq: number;
+  warehouse_stats: {
+    tick_files: number;
+    candle_files: number;
+    options_files: number;
+    total_bytes: number;
+  };
+}
+
+export interface DepthLevel {
+  price: number;
+  quantity: number;
+  orders: number;
+}
+
+export interface L2Tick {
+  instrument_token: number;
+  ts_ns: number;
+  last_price: number;
+  last_qty: number;
+  volume: number;
+  oi: number;
+  bids: DepthLevel[];
+  asks: DepthLevel[];
+}
+
+export interface PaperPosition {
+  instrument_token: number;
+  symbol: string;
+  qty: number;
+  avg_entry_price_e4: number;
+}
+
+export interface PaperFill {
+  client_order_id: string;
+  symbol: string;
+  side: string;
+  filled_qty: number;
+  remaining_qty: number;
+  avg_fill_price_e4: number;
+  slippage_raw: number;
+  fees_paise: number;
+  brokerage_paise: number;
+  stt_paise: number;
+  exchange_txn_paise: number;
+  sebi_paise: number;
+  stamp_duty_paise: number;
+  gst_paise: number;
+}
+
+export interface PaperResponse {
+  ticks: L2Tick[];
+  symbol_tokens: Record<string, number>;
+  cash_paise: number;
+  realized_pnl_paise: number;
+  unrealized_mtm_paise: number;
+  fees_paid_paise: number;
+  equity_paise: number;
+  positions: PaperPosition[];
+  recent_fills: PaperFill[];
+}
+
+export interface RiskEvent {
+  ts_ns: number;
+  client_order_id: string;
+  symbol: string;
+  verdict: 'ALLOWED' | 'BLOCKED';
+  rule: string | null;
+  reason: string | null;
+  latency_ns: number;
+}
+
+export interface RiskFeedResponse {
+  kill_switch_tripped: boolean;
+  p50_ns: number;
+  p95_ns: number;
+  p99_ns: number;
+  events: RiskEvent[];
+}
+
+export interface Greeks {
+  iv_bps: number;
+  delta_e4: number;
+  gamma_e6: number;
+  theta_e4: number;
+  vega_e4: number;
+}
+
+export interface GexRow {
+  strike: number;
+  expiry: string;
+  call_oi: number;
+  put_oi: number;
+  call_price: number;
+  put_price: number;
+  call_greeks: Greeks;
+  put_greeks: Greeks;
+  call_gex_inr: number;
+  put_gex_inr: number;
+  net_gex_inr: number;
+}
+
+export interface GexResponse {
+  underlying: string;
+  spot_price: number;
+  expiry: string;
+  lot_size: number;
+  total_net_gex_inr: number;
+  gamma_flip_price: number | null;
+  top_call_wall: [number, number] | null;
+  top_put_wall: [number, number] | null;
+  rows: GexRow[];
+}
+
+export interface AuditReport {
+  total_fills: number;
+  round_trip_count: number;
+  gross_pnl_paise: number;
+  total_fees_paise: number;
+  fee_drag_bps: number;
+  net_pnl_paise: number;
+  win_rate_bps: number;
+  profit_factor_x100: number;
+  max_drawdown_paise: number;
+  revenge_trades: number;
+  size_up_trades: number;
+  hourly_buckets: { hour: number; trades: number; net_pnl_paise: number; expectancy_paise: number }[];
+  counterfactuals: {
+    rule: string;
+    threshold: string;
+    actual_net_pnl_paise: number;
+    simulated_net_pnl_paise: number;
+    delta_paise: number;
+    kept_trades: number;
+    skipped_trades: number;
+  }[];
+  round_trips: {
+    symbol: string;
+    entry_date: string;
+    entry_ts_secs: number;
+    entry_minute_of_day: number;
+    net_pnl_paise: number;
+    is_revenge: boolean;
+    is_size_up: boolean;
+  }[];
+}

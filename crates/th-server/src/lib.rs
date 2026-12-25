@@ -1,0 +1,23 @@
+//! `th-server`: Localhost-only authenticated Axum server embedding the Tapehelm console.
+
+pub mod routes;
+pub mod security;
+pub mod state;
+
+pub use routes::build_router;
+pub use security::{
+    apply_security_headers, check_host_and_origin, constant_time_eq, generate_session_token,
+    is_authorized, is_localhost_host, is_localhost_origin, ServerError,
+};
+pub use state::{AppState, EngineState, PaperFillRecord, PaperOrderParams, RiskFeedEvent};
+
+use std::net::{Ipv4Addr, SocketAddr};
+use tokio::net::TcpListener;
+
+/// Binds strictly to `127.0.0.1:<port>` (NEVER `0.0.0.0`).
+pub async fn bind_localhost(port: u16) -> Result<TcpListener, ServerError> {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    TcpListener::bind(addr)
+        .await
+        .map_err(|e| ServerError::Io(e.to_string()))
+}

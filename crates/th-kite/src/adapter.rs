@@ -427,3 +427,298 @@ pub fn parse_product(raw: &str) -> Result<Product, KiteError> {
         other => Err(KiteError::Parse(format!("unknown product '{other}'"))),
     }
 }
+
+/// Resolved instrument metadata returned by `market resolve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedInstrument {
+    /// Numeric exchange instrument token.
+    pub instrument_token: u32,
+    /// Exchange ticker.
+    pub exchange: String,
+    /// Trading symbol.
+    pub tradingsymbol: String,
+    /// Lot size (1 for cash equities).
+    pub lot_size: i64,
+}
+
+/// One side (CE or PE) of an option-chain strike row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptionLeg {
+    /// Exchange instrument token.
+    pub instrument_token: u32,
+    /// Trading symbol.
+    pub tradingsymbol: String,
+    /// Last traded premium (zero-float).
+    pub last_price: Price,
+    /// Open interest.
+    pub oi: i64,
+    /// Change in open interest.
+    pub oi_change: i64,
+    /// Traded volume.
+    pub volume: u64,
+}
+
+/// One strike row containing Call and Put legs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptionStrikeRow {
+    /// Strike price scaled via [`Price`].
+    pub strike: Price,
+    /// Expiry date (`YYYY-MM-DD`).
+    pub expiry: String,
+    /// Call option leg.
+    pub call: OptionLeg,
+    /// Put option leg.
+    pub put: OptionLeg,
+}
+
+/// Full option-chain snapshot returned by `options chain`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptionChain {
+    /// Underlying index or equity symbol (e.g., `NIFTY`).
+    pub underlying: String,
+    /// Spot price scaled via [`Price`].
+    pub spot_price: Price,
+    /// Expiry date (`YYYY-MM-DD`).
+    pub expiry: String,
+    /// Contract lot size.
+    pub lot_size: i64,
+    /// Ordered strike rows.
+    pub strikes: Vec<OptionStrikeRow>,
+}
+
+/// Historical OHLCV+OI candle returned by `historical candles`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Candle {
+    /// Instrument token associated with the candle.
+    pub instrument_token: u32,
+    /// Timestamp string as returned by `kite-cli`.
+    pub timestamp: String,
+    /// Open price (zero-float).
+    pub open: Price,
+    /// High price (zero-float).
+    pub high: Price,
+    /// Low price (zero-float).
+    pub low: Price,
+    /// Close price (zero-float).
+    pub close: Price,
+    /// Traded volume.
+    pub volume: i64,
+    /// Open interest (`0` if omitted).
+    pub oi: i64,
+}
+
+/// Polite rate-limiting pacer: max 1 quote req/sec and max 3 historical candle req/sec.
+#[derive(Debug, Clone)]
+pub struct KiteRatePacer {
+    last_quote: Option<std::time::Instant>,
+    last_historical: Option<std::time::Instant>,
+}
+
+impl Default for KiteRatePacer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KiteRatePacer {
+    /// Creates a new pacer ready to permit immediate first requests.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            last_quote: None,
+            last_historical: None,
+        }
+    }
+
+    /// Sleeps only as long as needed to stay at or below 1 quote request/sec.
+    pub fn pace_quote(&mut self) {
+        let min_gap = std::time::Duration::from_millis(1_000);
+        if let Some(prev) = self.last_quote {
+            let elapsed = prev.elapsed();
+            if elapsed < min_gap {
+                std::thread::sleep(min_gap - elapsed);
+            }
+        }
+        self.last_quote = Some(std::time::Instant::now());
+    }
+
+    /// Sleeps only as long as needed to stay at or below 3 historical candle requests/sec.
+    pub fn pace_historical(&mut self) {
+        let min_gap = std::time::Duration::from_millis(334);
+        if let Some(prev) = self.last_historical {
+            let elapsed = prev.elapsed();
+            if elapsed < min_gap {
+                std::thread::sleep(min_gap - elapsed);
+            }
+        }
+        self.last_historical = Some(std::time::Instant::now());
+    }
+}
+
+/// Parses one NDJSON tick line emitted by `kite --json stream ticks --mode full` into [`L2Tick`].
+pub fn parse_ndjson_tick(line: &str) -> Result<L2Tick, KiteError> {
+    let v: Value = serde_json::from_str(line).map_err(|e| KiteError::Parse(e.to_string()))?;
+    let token = u32::try_from(
+        v["instrument_token"]
+            .as_u64()
+            .ok_or_else(|| KiteError::Parse("tick missing instrument_token".to_owned()))?,
+    )
+    .map_err(|_| KiteError::Parse("instrument_token overflow".to_owned()))?;
+    let last_price = parse_json_price(&v["last_price"])?;
+    let last_qty = Qty::from_raw(v["last_traded_quantity"].as_i64().unwrap_or(0));
+    let volume = v["volume_traded"]
+        .as_u64()
+        .or_else(|| v["volume"].as_u64())
+        .unwrap_or(0);
+    let oi = v["oi"].as_u64().unwrap_or(0);
+    let ts_ns = v["timestamp_ns"].as_u64().unwrap_or(0);
+    let bids = parse_depth_side(&v["depth"]["buy"])?;
+    let asks = parse_depth_side(&v["depth"]["sell"])?;
+
+    Ok(L2Tick {
+        instrument_token: InstrumentToken(token),
+        ts_ns,
+        last_price,
+        last_qty,
+        volume,
+        oi,
+        bids,
+        asks,
+    })
+}
+
+impl KiteAdapter {
+    /// Resolves a symbol string into its instrument token via `market resolve`.
+    pub fn market_resolve(&self, symbol: &str) -> Result<ResolvedInstrument, KiteError> {
+        validate_param("symbol", symbol)?;
+        let v = self.run_checked(&["market".to_owned(), "resolve".to_owned(), symbol.to_owned()])?;
+        let token = u32::try_from(
+            v["instrument_token"]
+                .as_u64()
+                .ok_or_else(|| KiteError::Parse("missing instrument_token".to_owned()))?,
+        )
+        .map_err(|_| KiteError::Parse("instrument_token overflow".to_owned()))?;
+        Ok(ResolvedInstrument {
+            instrument_token: token,
+            exchange: v["exchange"].as_str().unwrap_or("NSE").to_owned(),
+            tradingsymbol: v["tradingsymbol"].as_str().unwrap_or(symbol).to_owned(),
+            lot_size: v["lot_size"].as_i64().unwrap_or(1),
+        })
+    }
+
+    /// Fetches an option-chain snapshot via `options chain`.
+    pub fn options_chain(
+        &self,
+        underlying: &str,
+        expiry: Option<&str>,
+        strikes: Option<u32>,
+    ) -> Result<OptionChain, KiteError> {
+        validate_param("underlying", underlying)?;
+        let mut args = vec![
+            "options".to_owned(),
+            "chain".to_owned(),
+            underlying.to_owned(),
+        ];
+        if let Some(exp) = expiry {
+            validate_param("expiry", exp)?;
+            args.push("--expiry".to_owned());
+            args.push(exp.to_owned());
+        }
+        if let Some(n) = strikes {
+            args.push("--strikes".to_owned());
+            args.push(n.to_string());
+        }
+        let v = self.run_checked(&args)?;
+        let spot_price = parse_json_price(&v["spot_price"])?;
+        let expiry_str = v["expiry"].as_str().unwrap_or("").to_owned();
+        let lot_size = v["lot_size"].as_i64().unwrap_or(25);
+        let raw_strikes = v["strikes"]
+            .as_array()
+            .ok_or_else(|| KiteError::Parse("option chain missing strikes array".to_owned()))?;
+
+        let mut rows = Vec::with_capacity(raw_strikes.len());
+        for row in raw_strikes {
+            rows.push(OptionStrikeRow {
+                strike: parse_json_price(&row["strike"])?,
+                expiry: row["expiry"].as_str().unwrap_or(&expiry_str).to_owned(),
+                call: parse_option_leg(&row["call"])?,
+                put: parse_option_leg(&row["put"])?,
+            });
+        }
+        Ok(OptionChain {
+            underlying: v["underlying"].as_str().unwrap_or(underlying).to_owned(),
+            spot_price,
+            expiry: expiry_str,
+            lot_size,
+            strikes: rows,
+        })
+    }
+
+    /// Fetches historical OHLCV+OI candles via `historical candles`.
+    pub fn historical_candles(
+        &self,
+        token: u32,
+        interval: &str,
+        from: &str,
+        to: &str,
+        include_oi: bool,
+    ) -> Result<Vec<Candle>, KiteError> {
+        validate_param("interval", interval)?;
+        let mut args = vec![
+            "historical".to_owned(),
+            "candles".to_owned(),
+            "--instrument-token".to_owned(),
+            token.to_string(),
+            "--interval".to_owned(),
+            interval.to_owned(),
+            "--from".to_owned(),
+            from.to_owned(),
+            "--to".to_owned(),
+            to.to_owned(),
+        ];
+        if include_oi {
+            args.push("--oi".to_owned());
+        }
+        let v = self.run_checked(&args)?;
+        let arr = v
+            .as_array()
+            .ok_or_else(|| KiteError::Parse("candles output must be a JSON array".to_owned()))?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(cols) = item.as_array() else {
+                return Err(KiteError::Parse("candle entry must be an array".to_owned()));
+            };
+            if cols.len() < 6 {
+                return Err(KiteError::Parse("candle entry shorter than 6 fields".to_owned()));
+            }
+            out.push(Candle {
+                instrument_token: token,
+                timestamp: cols[0].as_str().unwrap_or("").to_owned(),
+                open: parse_json_price(&cols[1])?,
+                high: parse_json_price(&cols[2])?,
+                low: parse_json_price(&cols[3])?,
+                close: parse_json_price(&cols[4])?,
+                volume: cols[5].as_i64().unwrap_or(0),
+                oi: cols.get(6).and_then(Value::as_i64).unwrap_or(0),
+            });
+        }
+        Ok(out)
+    }
+}
+
+fn parse_option_leg(v: &Value) -> Result<OptionLeg, KiteError> {
+    let token = u32::try_from(
+        v["instrument_token"]
+            .as_u64()
+            .ok_or_else(|| KiteError::Parse("option leg missing instrument_token".to_owned()))?,
+    )
+    .map_err(|_| KiteError::Parse("instrument_token overflow".to_owned()))?;
+    Ok(OptionLeg {
+        instrument_token: token,
+        tradingsymbol: v["tradingsymbol"].as_str().unwrap_or("").to_owned(),
+        last_price: parse_json_price(&v["last_price"])?,
+        oi: v["oi"].as_i64().unwrap_or(0),
+        oi_change: v["oi_change"].as_i64().unwrap_or(0),
+        volume: v["volume"].as_u64().unwrap_or(0),
+    })
+}

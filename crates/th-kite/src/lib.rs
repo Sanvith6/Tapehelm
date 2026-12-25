@@ -1,10 +1,14 @@
-//! `th-kite`: Fail-closed subprocess adapter for Zerodha `kite-cli` v0.2.9+.
+//! `th-kite`: Fail-closed subprocess adapter, rate-limited readers, and supervised
+//! NDJSON tick streamer for Zerodha `kite-cli` v0.2.9+.
 
 pub mod adapter;
 pub mod guard;
+pub mod stream;
 
 pub use adapter::{
-    parse_exchange, parse_json_price, parse_product, parse_side, DoctorReport, KiteAdapter,
-    KiteTrade, UpgradeInfo, ENV_KITE_BIN,
+    parse_exchange, parse_json_price, parse_ndjson_tick, parse_product, parse_side, Candle,
+    DoctorReport, KiteAdapter, KiteRatePacer, KiteTrade, OptionChain, OptionLeg, OptionStrikeRow,
+    ResolvedInstrument, UpgradeInfo, ENV_KITE_BIN,
 };
 pub use guard::{validate_args, validate_param, KiteError};
+pub use stream::{session_nudge_message, SessionState, StreamHandle};

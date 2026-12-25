@@ -7,11 +7,15 @@ use std::time::Instant;
 use th_audit::{from_kite_trade, parse_console_csv, render_ascii_report, run_audit, AuditConfig};
 use th_book::{L2Matcher, PaperLedger};
 use th_chaos::{ChaosScenario, ChaosStep, Sequencer, SplitMix64, DEFAULT_TOKEN};
-use th_core::{DepthLevel, ExecutionMode, L2Tick, Price, Qty, SimulatedClock};
-use th_kite::KiteAdapter;
+use th_core::{DepthLevel, Event, ExecutionMode, L2Tick, Price, Qty, SimulatedClock};
+use th_kite::{session_nudge_message, KiteAdapter, KiteRatePacer, SessionState, StreamHandle};
 use th_mcp::{render_mcp_configs, McpServer};
 use th_risk::{RiskConfig, RiskKernel};
+use th_server::{bind_localhost, build_router, generate_session_token, AppState, EngineState};
+use th_store::{analyze_option_chain_gex, Warehouse};
 use th_wal::{hash_to_hex, SyncPolicy, WalWriter};
+use std::sync::{Arc, Mutex};
+use tokio::sync::broadcast;
 
 const START_NS: u64 = 1_700_000_000_000_000_000;
 
@@ -26,6 +30,9 @@ fn main() -> ExitCode {
         Some("doctor") => cmd_doctor(&args[1..]),
         Some("audit") => cmd_audit(&args[1..]),
         Some("replay") => cmd_replay(&args[1..]),
+        Some("record") => cmd_record(&args[1..]),
+        Some("archive") => cmd_archive(&args[1..]),
+        Some("up") => cmd_up(&args[1..]),
         Some("mcp") => cmd_mcp(&args[1..]),
         Some(other) => Err(format!("unknown subcommand '{other}'")),
         None => Ok(()),
@@ -47,6 +54,9 @@ fn print_usage() {
            tapehelm doctor [--json]\n\
            tapehelm audit [--csv <path>]... [--max-daily-loss <inr>] [--max-trades-per-day <n>] [--cutoff-hhmm <HH:MM>] [--json]\n\
            tapehelm replay --chaos <expiry-gamma-spike|rate-limit-429-storm|ws-blackout-partial-race|all> [--ticks <n>] [--seed <u64>] [--json]\n\
+           tapehelm record --symbols <EXCHANGE:SYMBOL,...> [--max-ticks <N>] [--out-dir <path>] [--wal <path>]\n\
+           tapehelm archive --underlying <NIFTY|BANKNIFTY> [--expiry <YYYY-MM-DD>] [--strikes <N>] [--candles-token <T> --from <ts> --to <ts>] [--out-dir <path>]\n\
+           tapehelm up [--port <7700>] [--mode paper-only|read-only] [--symbols <EXCH:SYM,...>] [--underlying <NIFTY>] [--csv <path>] [--demo-replay] [--wal <path>]\n\
            tapehelm mcp serve [--mode read-only|paper-only]\n\
            tapehelm mcp config"
     );
@@ -378,4 +388,399 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
         Some(other) => Err(format!("unknown mcp subcommand '{other}'")),
         None => Err("expected `mcp serve` or `mcp config`".to_owned()),
     }
+}
+
+fn cmd_record(args: &[String]) -> Result<(), String> {
+    let mut symbols: Vec<String> = Vec::new();
+    let mut max_ticks: u64 = 25;
+    let mut out_dir = Warehouse::default_path();
+    let mut wal_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--symbols" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing comma-separated symbols after --symbols".to_owned())?;
+                for s in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    symbols.push(s.to_owned());
+                }
+                i += 1;
+            }
+            "--max-ticks" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing count after --max-ticks".to_owned())?;
+                max_ticks = val
+                    .parse()
+                    .map_err(|_| format!("invalid --max-ticks '{val}'"))?;
+                i += 1;
+            }
+            "--out-dir" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing path after --out-dir".to_owned())?;
+                out_dir = PathBuf::from(val);
+                i += 1;
+            }
+            "--wal" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing path after --wal".to_owned())?;
+                wal_path = Some(PathBuf::from(val));
+                i += 1;
+            }
+            other => return Err(format!("unknown record flag '{other}'")),
+        }
+        i += 1;
+    }
+
+    if symbols.is_empty() {
+        return Err("record requires --symbols <EXCHANGE:SYMBOL,...>".to_owned());
+    }
+
+    let kite = KiteAdapter::from_env(ExecutionMode::ReadOnly);
+    let wal_file = wal_path.unwrap_or_else(|| out_dir.join("record.wal"));
+    if let Some(parent) = wal_file.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let (mut wal, _) = WalWriter::open_or_recover_with_policy(&wal_file, SyncPolicy::EveryNFrames(64))
+        .map_err(|e| e.to_string())?;
+
+    let mut stream = StreamHandle::spawn(
+        kite.bin_path().clone(),
+        ExecutionMode::ReadOnly,
+        &symbols,
+        1_024,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut captured: Vec<L2Tick> = Vec::with_capacity(max_ticks as usize);
+    while (captured.len() as u64) < max_ticks {
+        match stream.recv_tick() {
+            Some(tick) => {
+                wal.append_at(tick.ts_ns, &Event::Tick(tick))
+                    .map_err(|e| e.to_string())?;
+                captured.push(tick);
+            }
+            None => break,
+        }
+    }
+    let dropped = stream.dropped_ticks();
+    let sess = stream.session_state();
+    stream.stop();
+
+    wal.flush_and_sync().map_err(|e| e.to_string())?;
+    let wal_hash = hash_to_hex(&wal.current_hash());
+
+    if !matches!(sess, SessionState::Active) {
+        return Err(session_nudge_message(sess).to_owned());
+    }
+
+    let wh = Warehouse::new(&out_dir);
+    let (pq_path, pq_bytes) = wh
+        .write_ticks("2026-12-25", "rec001", &captured)
+        .map_err(|e| e.to_string())?;
+
+    println!(
+        "recorded ticks={} dropped={} wal={} wal_sha256={} parquet={} parquet_bytes={pq_bytes}",
+        captured.len(),
+        dropped,
+        wal_file.display(),
+        wal_hash,
+        pq_path.display()
+    );
+    Ok(())
+}
+
+fn cmd_archive(args: &[String]) -> Result<(), String> {
+    let mut underlying = String::from("NIFTY");
+    let mut expiry: Option<String> = None;
+    let mut strikes: Option<u32> = Some(5);
+    let mut candles_token: Option<u32> = None;
+    let mut from_ts: Option<String> = None;
+    let mut to_ts: Option<String> = None;
+    let mut out_dir = Warehouse::default_path();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--underlying" => {
+                underlying = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value after --underlying".to_owned())?
+                    .clone();
+                i += 1;
+            }
+            "--expiry" => {
+                expiry = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "missing YYYY-MM-DD after --expiry".to_owned())?
+                        .clone(),
+                );
+                i += 1;
+            }
+            "--strikes" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing integer after --strikes".to_owned())?;
+                strikes = Some(
+                    val.parse()
+                        .map_err(|_| format!("invalid --strikes '{val}'"))?,
+                );
+                i += 1;
+            }
+            "--candles-token" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing token after --candles-token".to_owned())?;
+                candles_token = Some(
+                    val.parse()
+                        .map_err(|_| format!("invalid --candles-token '{val}'"))?,
+                );
+                i += 1;
+            }
+            "--from" => {
+                from_ts = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "missing timestamp after --from".to_owned())?
+                        .clone(),
+                );
+                i += 1;
+            }
+            "--to" => {
+                to_ts = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "missing timestamp after --to".to_owned())?
+                        .clone(),
+                );
+                i += 1;
+            }
+            "--out-dir" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing path after --out-dir".to_owned())?;
+                out_dir = PathBuf::from(val);
+                i += 1;
+            }
+            other => return Err(format!("unknown archive flag '{other}'")),
+        }
+        i += 1;
+    }
+
+    let kite = KiteAdapter::from_env(ExecutionMode::ReadOnly);
+    let mut pacer = KiteRatePacer::new();
+    pacer.pace_quote();
+    let chain = kite
+        .options_chain(&underlying, expiry.as_deref(), strikes)
+        .map_err(|e| e.to_string())?;
+    let gex = analyze_option_chain_gex(&chain, 7, 650);
+
+    let wh = Warehouse::new(&out_dir);
+    let (opt_path, opt_bytes) = wh
+        .write_options_oi("2026-12-25", "snap001", &gex)
+        .map_err(|e| e.to_string())?;
+
+    println!("============================================================");
+    println!("TAPEHELM OPTIONS CHAIN & GEX ARCHIVE");
+    println!("============================================================");
+    println!(
+        "Underlying: {} | Expiry: {} | Spot: {}",
+        gex.underlying, gex.expiry, gex.spot_price
+    );
+    println!("Total Net GEX:    INR {}", gex.total_net_gex_inr);
+    println!(
+        "Gamma Flip Level: {}",
+        gex.gamma_flip_price
+            .map_or_else(|| "none".to_owned(), |p| p.to_string())
+    );
+    if let Some((strike, oi)) = gex.top_call_wall {
+        println!("Top Call Wall:    {strike} (OI {oi})");
+    }
+    if let Some((strike, oi)) = gex.top_put_wall {
+        println!("Top Put Wall:     {strike} (OI {oi})");
+    }
+    println!(
+        "Options Parquet:  {} ({opt_bytes} bytes, {} strikes)",
+        opt_path.display(),
+        gex.rows.len()
+    );
+
+    if let (Some(tok), Some(from), Some(to)) = (candles_token, from_ts.as_deref(), to_ts.as_deref())
+    {
+        pacer.pace_historical();
+        let candles = kite
+            .historical_candles(tok, "minute", from, to, true)
+            .map_err(|e| e.to_string())?;
+        let (c_path, c_bytes) = wh
+            .write_candles("2026-12-25", tok, &candles)
+            .map_err(|e| e.to_string())?;
+        println!(
+            "Candles Parquet:  {} ({c_bytes} bytes, {} rows)",
+            c_path.display(),
+            candles.len()
+        );
+    }
+    println!("============================================================");
+    Ok(())
+}
+
+fn cmd_up(args: &[String]) -> Result<(), String> {
+    let mut port: u16 = 7700;
+    let mut mode = ExecutionMode::PaperOnly;
+    let mut underlying = String::from("NIFTY");
+    let mut csv_path: Option<PathBuf> = None;
+    let mut wal_path: Option<PathBuf> = None;
+    let mut symbols: Vec<String> = Vec::new();
+    let mut demo_replay = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing port after --port".to_owned())?;
+                port = val.parse().map_err(|_| format!("invalid --port '{val}'"))?;
+                i += 1;
+            }
+            "--mode" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value after --mode".to_owned())?;
+                mode = match val.as_str() {
+                    "read-only" => ExecutionMode::ReadOnly,
+                    "paper-only" => ExecutionMode::PaperOnly,
+                    other => {
+                        return Err(format!(
+                            "unsupported --mode '{other}' (use read-only|paper-only)"
+                        ));
+                    }
+                };
+                i += 1;
+            }
+            "--underlying" => {
+                underlying = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value after --underlying".to_owned())?
+                    .clone();
+                i += 1;
+            }
+            "--symbols" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing symbols after --symbols".to_owned())?;
+                for s in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    symbols.push(s.to_owned());
+                }
+                i += 1;
+            }
+            "--csv" => {
+                csv_path = Some(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "missing path after --csv".to_owned())?,
+                ));
+                i += 1;
+            }
+            "--wal" => {
+                wal_path = Some(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "missing path after --wal".to_owned())?,
+                ));
+                i += 1;
+            }
+            "--demo-replay" => demo_replay = true,
+            other => return Err(format!("unknown up flag '{other}'")),
+        }
+        i += 1;
+    }
+
+    let wh_root = Warehouse::default_path();
+    let wal_file = wal_path.unwrap_or_else(|| wh_root.join("live_console.wal"));
+    if let Some(parent) = wal_file.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let (wal, _) = WalWriter::open_or_recover_with_policy(&wal_file, SyncPolicy::EveryNFrames(32))
+        .map_err(|e| e.to_string())?;
+    let kite = KiteAdapter::from_env(mode);
+    let mut engine = EngineState::new(mode, kite, wal, Warehouse::new(&wh_root), underlying);
+
+    if let Some(path) = csv_path {
+        let fills = parse_console_csv(&path).map_err(|e| e.to_string())?;
+        engine.cached_audit = Some(run_audit(&fills, AuditConfig::default()));
+    }
+
+    // Seed initial tick immediately so L2 view is populated on first paint.
+    let demo_steps = ChaosScenario::ExpiryGammaSpike.generate(20_260_401, START_NS);
+    let demo_ticks: Vec<L2Tick> = demo_steps
+        .iter()
+        .filter_map(|s| match s {
+            ChaosStep::Tick(t) => Some(*t),
+            _ => None,
+        })
+        .collect();
+    if let Some(first) = demo_ticks.first() {
+        engine.ingest_tick(Some("NIFTY26DECCE"), *first);
+    }
+
+    let token = generate_session_token().map_err(|e| e.to_string())?;
+    let (events_tx, _) = broadcast::channel(256);
+    let shared_engine = Arc::new(Mutex::new(engine));
+    let app_state = AppState {
+        engine: Arc::clone(&shared_engine),
+        token: token.clone(),
+        events_tx: events_tx.clone(),
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let use_demo = demo_replay || symbols.is_empty();
+    rt.block_on(async move {
+        let listener = bind_localhost(port).await.map_err(|e| e.to_string())?;
+        let local_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        println!("TAPEHELM console listening on http://127.0.0.1:{local_port}/#token={token}");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+
+        if use_demo && !demo_ticks.is_empty() {
+            let eng = Arc::clone(&shared_engine);
+            let tx = events_tx.clone();
+            tokio::spawn(async move {
+                let mut idx: usize = 1;
+                let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
+                loop {
+                    interval.tick().await;
+                    let tick = demo_ticks[idx % demo_ticks.len()];
+                    idx = idx.wrapping_add(1);
+                    if let Ok(mut g) = eng.lock() {
+                        g.ingest_tick(Some("NIFTY26DECCE"), tick);
+                    }
+                    let _ = tx.send(
+                        json!({
+                            "type": "Tick",
+                            "token": tick.instrument_token.0,
+                            "last_price_e4": tick.last_price.raw()
+                        })
+                        .to_string(),
+                    );
+                }
+            });
+        }
+
+        let router = build_router(app_state);
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if let Ok(mut g) = shared_engine.lock() {
+            let _ = g.wal.flush_and_sync();
+        }
+        Ok::<(), String>(())
+    })
 }

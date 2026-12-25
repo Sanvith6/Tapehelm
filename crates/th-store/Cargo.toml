@@ -1,0 +1,24 @@
+[package]
+name = "th-store"
+description = "Pure-Rust Zstd Parquet time-machine warehouse, cold-path Black-Scholes Greeks/GEX engine, and fee calibration helper."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+th-core.workspace = true
+th-book.workspace = true
+th-kite.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+parquet.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -165,8 +165,11 @@ pub fn run_cli_with_options(args: &[String], opts: RunOptions) -> CliOutput {
     let mut dry_run_flag = false;
     let mut no_live = false;
     let mut upgrade_check = false;
+    let mut include_oi = false;
+    let mut continuous = false;
     let mut version_flag = false;
     let mut help_flag = false;
+    let mut token_flags: Vec<String> = Vec::new();
     let mut positional: Vec<&str> = Vec::new();
     let mut flags: Map<String, Value> = Map::new();
 
@@ -180,6 +183,15 @@ pub fn run_cli_with_options(args: &[String], opts: RunOptions) -> CliOutput {
             "--dry-run" => dry_run_flag = true,
             "--no-live" => no_live = true,
             "--check" => upgrade_check = true,
+            "--oi" => include_oi = true,
+            "--continuous" => continuous = true,
+            "--token" => {
+                let Some(val) = args.get(i + 1) else {
+                    return CliOutput::usage_error("error: missing value for flag --token");
+                };
+                token_flags.push(val.clone());
+                i += 1;
+            }
             "--version" | "-v" => version_flag = true,
             "--help" | "-h" => help_flag = true,
             flag if flag.starts_with("--") => {
@@ -305,6 +317,19 @@ pub fn run_cli_with_options(args: &[String], opts: RunOptions) -> CliOutput {
             })
         )),
         ["market", "quote", symbol] => handle_market_quote(symbol),
+        ["market", "resolve", symbol] => handle_market_resolve(symbol),
+        ["market", "cache", "info"] => CliOutput::ok(format!(
+            "{}\n",
+            json!({
+                "cached": true,
+                "instruments": 98412,
+                "updated_at": "2026-12-25T08:00:00Z",
+                "exchanges": ["NSE", "BSE", "NFO", "BFO", "MCX", "CDS"]
+            })
+        )),
+        ["options", "chain", underlying] => handle_options_chain(underlying, &flags),
+        ["historical", "candles"] => handle_historical_candles(&flags, include_oi, continuous),
+        ["stream", "ticks", rest @ ..] => handle_stream_ticks(rest, &token_flags, &flags),
         ["margins", "charges"] => CliOutput::ok(format!(
             "{}\n",
             json!([
@@ -312,13 +337,17 @@ pub fn run_cli_with_options(args: &[String], opts: RunOptions) -> CliOutput {
                     "transaction_type": "BUY",
                     "tradingsymbol": "INFY",
                     "exchange": "NSE",
-                    "gst": { "igst": 0, "cgst": 0, "sgst": 0, "total": 0 },
+                    "product": "CNC",
+                    "quantity": 10,
+                    "price": 1500,
+                    "gst": { "igst": "0.09", "cgst": "0.00", "sgst": "0.00", "total": "0.09" },
                     "charges": {
-                        "transaction_tax": 15,
-                        "exchange_turnover_charge": 0,
-                        "brokerage": 0,
-                        "stamp_duty": 2,
-                        "total": 17
+                        "transaction_tax": "15.00",
+                        "exchange_turnover_charge": "0.46",
+                        "sebi_turnover_charge": "0.02",
+                        "brokerage": "0.00",
+                        "stamp_duty": "2.25",
+                        "total": "17.82"
                     }
                 }
             ])
@@ -631,4 +660,265 @@ fn handle_request_mutation(
         "body": body,
     });
     CliOutput::ok(format!("{out}\n"))
+}
+
+fn handle_market_resolve(symbol: &str) -> CliOutput {
+    let token: u32 = match symbol.to_ascii_uppercase().as_str() {
+        "NSE:INFY" | "INFY" => 408_065,
+        "NSE:RELIANCE" | "RELIANCE" => 738_561,
+        "NSE:TCS" | "TCS" => 2_953_217,
+        "NSE:NIFTY 50" | "NIFTY" => 256_265,
+        "NSE:NIFTY BANK" | "BANKNIFTY" => 260_105,
+        _ => 408_065,
+    };
+    let (exchange, tradingsymbol) = symbol.split_once(':').unwrap_or(("NSE", symbol));
+    let body = json!({
+        "instrument_token": token,
+        "exchange": exchange,
+        "tradingsymbol": tradingsymbol,
+        "name": tradingsymbol,
+        "instrument_type": "EQ",
+        "segment": exchange,
+        "tick_size": "0.05",
+        "lot_size": 1
+    });
+    CliOutput::ok(format!("{body}\n"))
+}
+
+fn handle_options_chain(underlying: &str, flags: &Map<String, Value>) -> CliOutput {
+    let upper = underlying.to_ascii_uppercase();
+    let (spot_paise, step_paise, lot_size, base_token): (i64, i64, i64, u32) =
+        if upper.contains("BANKNIFTY") {
+            (5_200_000, 10_000, 15, 13_600_000)
+        } else {
+            (2_450_000, 5_000, 25, 13_500_000)
+        };
+    let expiry = flags
+        .get("expiry")
+        .and_then(Value::as_str)
+        .unwrap_or("2026-12-31");
+    let strikes_each_side: i64 = flags
+        .get("strikes")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(5)
+        .clamp(1, 20);
+
+    let mut rows = Vec::new();
+    for offset in -strikes_each_side..=strikes_each_side {
+        let strike_paise = spot_paise + offset * step_paise;
+        let strike_rupees = strike_paise / 100;
+        let abs_off = offset.abs();
+        let time_val = (22_000 - abs_off * 2_200).max(1_500);
+        let call_intrinsic = (spot_paise - strike_paise).max(0);
+        let put_intrinsic = (strike_paise - spot_paise).max(0);
+        let call_price = call_intrinsic + time_val;
+        let put_price = put_intrinsic + time_val;
+
+        // Higher Put OI below ATM, higher Call OI above ATM -> realistic dealer gamma flip near ATM.
+        let call_oi = if offset >= 0 {
+            180_000 + offset * 45_000
+        } else {
+            60_000 + (strikes_each_side + offset).max(0) * 15_000
+        };
+        let put_oi = if offset <= 0 {
+            190_000 + abs_off * 50_000
+        } else {
+            55_000 + (strikes_each_side - offset).max(0) * 12_000
+        };
+        let tok_idx = (offset + strikes_each_side) as u32;
+        rows.push(json!({
+            "strike": strike_rupees,
+            "expiry": expiry,
+            "call": {
+                "instrument_token": base_token + tok_idx * 2,
+                "tradingsymbol": format!("{upper}{expiry}{strike_rupees}CE"),
+                "last_price": fmt_paise(call_price),
+                "oi": call_oi,
+                "oi_change": 12_000 + offset * 1_000,
+                "volume": call_oi / 3
+            },
+            "put": {
+                "instrument_token": base_token + tok_idx * 2 + 1,
+                "tradingsymbol": format!("{upper}{expiry}{strike_rupees}PE"),
+                "last_price": fmt_paise(put_price),
+                "oi": put_oi,
+                "oi_change": 9_500 - offset * 800,
+                "volume": put_oi / 3
+            }
+        }));
+    }
+
+    let body = json!({
+        "underlying": upper,
+        "spot_price": fmt_paise(spot_paise),
+        "expiry": expiry,
+        "lot_size": lot_size,
+        "strikes": rows
+    });
+    CliOutput::ok(format!("{body}\n"))
+}
+
+fn handle_historical_candles(
+    flags: &Map<String, Value>,
+    include_oi: bool,
+    _continuous: bool,
+) -> CliOutput {
+    let token_raw = match req_str(flags, "instrument-token") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let token: u32 = match token_raw.parse() {
+        Ok(v) => v,
+        Err(_) => {
+            return CliOutput::usage_error(format!(
+                "error: invalid --instrument-token '{token_raw}'"
+            ));
+        }
+    };
+    let _interval = match req_str(flags, "interval") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let _from = match req_str(flags, "from") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let _to = match req_str(flags, "to") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+
+    let base_paise: i64 = if token >= 13_000_000 { 2_450_000 } else { 150_000 };
+    let mut candles = Vec::with_capacity(5);
+    for i in 0..5i64 {
+        let open = base_paise + i * 250;
+        let high = open + 400;
+        let low = open - 150;
+        let close = open + 180;
+        let vol = 10_000 + i * 1_500;
+        let row = if include_oi {
+            json!([
+                format!("2026-12-25T09:{:02}:00+0530", 15 + i),
+                fmt_paise(open),
+                fmt_paise(high),
+                fmt_paise(low),
+                fmt_paise(close),
+                vol,
+                50_000 + i * 1_000
+            ])
+        } else {
+            json!([
+                format!("2026-12-25T09:{:02}:00+0530", 15 + i),
+                fmt_paise(open),
+                fmt_paise(high),
+                fmt_paise(low),
+                fmt_paise(close),
+                vol
+            ])
+        };
+        candles.push(row);
+    }
+    CliOutput::ok(format!("{}\n", Value::Array(candles)))
+}
+
+fn handle_stream_ticks(
+    symbols: &[&str],
+    token_flags: &[String],
+    flags: &Map<String, Value>,
+) -> CliOutput {
+    if symbols.is_empty() && token_flags.is_empty() {
+        return CliOutput::usage_error("error: stream ticks requires at least one symbol or --token");
+    }
+    let mode = flags.get("mode").and_then(Value::as_str).unwrap_or("full");
+    let limit: u64 = flags
+        .get("limit")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+
+    let env_count = std::env::var("MOCK_KITE_STREAM_COUNT")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(25);
+    let count = if limit == 0 { env_count } else { limit };
+    let token: u32 = token_flags
+        .first()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(408_065);
+
+    let mut ticks = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let base_paise = 152_000 + ((i as i64 % 20) - 10) * 10;
+        let tick = if mode == "full" {
+            json!({
+                "instrument_token": token,
+                "mode": mode,
+                "last_price": fmt_paise(base_paise),
+                "last_traded_quantity": 10 + (i % 5),
+                "volume_traded": 1_200_000 + i * 50,
+                "oi": 50_000 + i * 10,
+                "exchange_timestamp": format!("2026-12-25T09:30:{:02}Z", i % 60),
+                "depth": {
+                    "buy": [
+                        { "price": fmt_paise(base_paise - 5), "quantity": 120, "orders": 4 },
+                        { "price": fmt_paise(base_paise - 10), "quantity": 240, "orders": 6 },
+                        { "price": fmt_paise(base_paise - 15), "quantity": 360, "orders": 8 },
+                        { "price": fmt_paise(base_paise - 20), "quantity": 480, "orders": 7 },
+                        { "price": fmt_paise(base_paise - 25), "quantity": 600, "orders": 9 }
+                    ],
+                    "sell": [
+                        { "price": fmt_paise(base_paise + 5), "quantity": 110, "orders": 3 },
+                        { "price": fmt_paise(base_paise + 10), "quantity": 220, "orders": 5 },
+                        { "price": fmt_paise(base_paise + 15), "quantity": 330, "orders": 7 },
+                        { "price": fmt_paise(base_paise + 20), "quantity": 440, "orders": 6 },
+                        { "price": fmt_paise(base_paise + 25), "quantity": 550, "orders": 10 }
+                    ]
+                }
+            })
+        } else {
+            json!({
+                "instrument_token": token,
+                "mode": mode,
+                "last_price": fmt_paise(base_paise),
+                "volume_traded": 1_200_000 + i * 50,
+                "oi": 50_000 + i * 10,
+                "exchange_timestamp": format!("2026-12-25T09:30:{:02}Z", i % 60)
+            })
+        };
+        ticks.push(tick);
+    }
+
+    if limit == 0 {
+        let mut ndjson = String::new();
+        for t in &ticks {
+            ndjson.push_str(&t.to_string());
+            ndjson.push('\n');
+        }
+        CliOutput {
+            exit_code: EXIT_OK,
+            stdout: ndjson,
+            stderr: format!(
+                "mock-kite stream ticks started: mode={mode} count={count}\n"
+            ),
+        }
+    } else {
+        let summary = json!({
+            "count": count,
+            "mode": mode,
+            "ticks": ticks
+        });
+        CliOutput::ok(format!("{summary}\n"))
+    }
+}
+
+fn fmt_paise(paise: i64) -> String {
+    let abs = i128::from(paise).unsigned_abs();
+    let r = abs / 100;
+    let p = abs % 100;
+    if paise < 0 {
+        format!("-{r}.{p:02}")
+    } else {
+        format!("{r}.{p:02}")
+    }
 }

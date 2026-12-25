@@ -232,3 +232,7 @@ __marimo__/
 *.parquet
 *.thlog
 /data/
+
+# UI dependencies
+ui/node_modules/
+ui/dist/

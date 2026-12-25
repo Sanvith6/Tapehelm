@@ -1,0 +1,344 @@
+//! Axum router, authenticated API handlers, WebSocket stream, and embedded `ui/dist` assets.
+
+use crate::security::{apply_security_headers, check_host_and_origin, is_authorized};
+use crate::state::{AppState, PaperOrderParams};
+use axum::body::Body;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{header, StatusCode, Uri};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use rust_embed::Embed;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use th_audit::{from_kite_trade, parse_console_csv_str, run_audit, AuditConfig};
+use th_core::{OrderType, Price, Qty};
+use th_kite::{parse_product, parse_side, validate_param};
+
+const MAX_CSV_BYTES: usize = 10 * 1024 * 1024;
+
+#[derive(Embed)]
+#[folder = "../../ui/dist"]
+struct UiAssets;
+
+/// Builds the complete authenticated Axum [`Router`] with strict localhost security guards.
+pub fn build_router(state: AppState) -> Router {
+    let api = Router::new()
+        .route("/health", get(api_health))
+        .route("/paper", get(api_paper))
+        .route("/paper/order", post(api_paper_order))
+        .route("/risk/kill-switch", post(api_kill_switch))
+        .route("/risk/feed", get(api_risk_feed))
+        .route("/gex", get(api_gex))
+        .route("/audit", get(api_audit))
+        .route(
+            "/audit/csv",
+            post(api_audit_csv).layer(DefaultBodyLimit::max(MAX_CSV_BYTES)),
+        )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_auth_middleware,
+        ));
+
+    let ws = Router::new()
+        .route("/stream", get(ws_stream))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_auth_middleware,
+        ));
+
+    Router::new()
+        .nest("/api", api)
+        .nest("/ws", ws)
+        .fallback(static_handler)
+        .layer(middleware::from_fn(host_origin_and_headers_middleware))
+        .with_state(state)
+}
+
+async fn host_origin_and_headers_middleware(req: Request, next: Next) -> Response {
+    if let Err(code) = check_host_and_origin(req.headers()) {
+        let mut resp = (code, "forbidden: localhost only").into_response();
+        apply_security_headers(resp.headers_mut());
+        return resp;
+    }
+    let mut resp = next.run(req).await;
+    apply_security_headers(resp.headers_mut());
+    resp
+}
+
+async fn require_auth_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let query = req.uri().query();
+    if !is_authorized(req.headers(), query, &state.token) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    next.run(req).await
+}
+
+async fn static_handler(uri: Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    let lookup = if path.is_empty() { "index.html" } else { path };
+
+    let asset = UiAssets::get(lookup).or_else(|| UiAssets::get("index.html"));
+    match asset {
+        Some(content) => {
+            let mime = mime_guess::from_path(if UiAssets::get(lookup).is_some() {
+                lookup
+            } else {
+                "index.html"
+            })
+            .first_or_octet_stream();
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, mime.as_ref())
+                .body(Body::from(content.data.into_owned()))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        None => (StatusCode::NOT_FOUND, "ui asset not found").into_response(),
+    }
+}
+
+async fn api_health(State(state): State<AppState>) -> Response {
+    let Ok(guard) = state.engine.lock() else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+    };
+    Json(guard.build_health_json()).into_response()
+}
+
+async fn api_paper(State(state): State<AppState>) -> Response {
+    let Ok(guard) = state.engine.lock() else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+    };
+    let ticks: Vec<Value> = guard
+        .matcher
+        .iter_books()
+        .map(|(_, t)| {
+            json!({
+                "instrument_token": t.instrument_token.0,
+                "ts_ns": t.ts_ns,
+                "last_price": t.last_price.raw(),
+                "last_qty": t.last_qty.raw(),
+                "volume": t.volume,
+                "oi": t.oi,
+                "bids": t.bids.iter().map(|l| json!({ "price": l.price.raw(), "quantity": l.quantity.raw(), "orders": l.orders })).collect::<Vec<_>>(),
+                "asks": t.asks.iter().map(|l| json!({ "price": l.price.raw(), "quantity": l.quantity.raw(), "orders": l.orders })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let positions: Vec<Value> = guard
+        .ledger
+        .positions()
+        .map(|(tok, pos)| {
+            json!({
+                "instrument_token": tok.0,
+                "symbol": guard.token_symbols.get(tok).cloned().unwrap_or_default(),
+                "qty": pos.qty,
+                "avg_entry_price_e4": pos.avg_entry_price.raw()
+            })
+        })
+        .collect();
+    let sym_map: serde_json::Map<String, Value> = guard
+        .symbol_tokens
+        .iter()
+        .map(|(k, v)| (k.clone(), Value::Number(v.0.into())))
+        .collect();
+    let fills: Vec<Value> = guard
+        .recent_fills
+        .iter()
+        .filter_map(|f| serde_json::to_value(f).ok())
+        .collect();
+
+    Json(json!({
+        "ticks": ticks,
+        "symbol_tokens": sym_map,
+        "cash_paise": guard.ledger.cash_paise(),
+        "realized_pnl_paise": guard.ledger.realized_pnl_paise(),
+        "unrealized_mtm_paise": guard.ledger.unrealized_mtm_paise(&guard.marks),
+        "fees_paid_paise": guard.ledger.fees_paid_paise(),
+        "equity_paise": guard.ledger.equity_paise(&guard.marks),
+        "positions": positions,
+        "recent_fills": fills
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct PaperOrderRequest {
+    symbol: String,
+    #[serde(default = "default_exchange")]
+    exchange: String,
+    side: String,
+    #[serde(default = "default_order_type")]
+    order_type: String,
+    #[serde(default = "default_product")]
+    product: String,
+    quantity: i64,
+    limit_price: Option<String>,
+    client_order_id: Option<String>,
+}
+
+fn default_exchange() -> String {
+    "NSE".to_owned()
+}
+fn default_order_type() -> String {
+    "MARKET".to_owned()
+}
+fn default_product() -> String {
+    "NRML".to_owned()
+}
+
+async fn api_paper_order(
+    State(state): State<AppState>,
+    Json(req): Json<PaperOrderRequest>,
+) -> Response {
+    if validate_param("symbol", &req.symbol).is_err()
+        || validate_param("exchange", &req.exchange).is_err()
+    {
+        return (StatusCode::BAD_REQUEST, "invalid symbol or exchange").into_response();
+    }
+    let Ok(side) = parse_side(&req.side) else {
+        return (StatusCode::BAD_REQUEST, "invalid side").into_response();
+    };
+    let Ok(product) = parse_product(&req.product) else {
+        return (StatusCode::BAD_REQUEST, "invalid product").into_response();
+    };
+    let Ok(qty) = Qty::new_positive(req.quantity) else {
+        return (StatusCode::BAD_REQUEST, "quantity must be positive").into_response();
+    };
+    let order_type = match req.order_type.trim().to_ascii_uppercase().as_str() {
+        "MARKET" => OrderType::Market,
+        "LIMIT" => OrderType::Limit,
+        _ => return (StatusCode::BAD_REQUEST, "unsupported order_type").into_response(),
+    };
+    let limit_price = match req.limit_price.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => match Price::from_decimal_str(raw) {
+            Ok(p) => Some(p),
+            Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        },
+        _ => None,
+    };
+
+    let result = {
+        let Ok(mut guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        guard.submit_paper_order(PaperOrderParams {
+            symbol: req.symbol,
+            exchange: req.exchange,
+            side,
+            order_type,
+            product,
+            qty,
+            limit_price,
+            client_order_id: req.client_order_id,
+        })
+    };
+
+    match result {
+        Ok(val) => {
+            let _ = state.events_tx.send(
+                json!({ "type": "PaperUpdate", "data": val }).to_string(),
+            );
+            Json(val).into_response()
+        }
+        Err(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+    }
+}
+
+async fn api_kill_switch(State(state): State<AppState>) -> Response {
+    {
+        let Ok(mut guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        guard.risk.trigger_manual_kill_switch();
+    }
+    let _ = state.events_tx.send(
+        json!({ "type": "RiskEvent", "kill_switch_tripped": true }).to_string(),
+    );
+    Json(json!({ "kill_switch_tripped": true })).into_response()
+}
+
+async fn api_risk_feed(State(state): State<AppState>) -> Response {
+    let Ok(guard) = state.engine.lock() else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+    };
+    let (p50_ns, p95_ns, p99_ns) = guard.latency_percentiles();
+    let events: Vec<Value> = guard
+        .risk_feed
+        .iter()
+        .filter_map(|e| serde_json::to_value(e).ok())
+        .collect();
+    Json(json!({
+        "kill_switch_tripped": guard.risk.is_kill_switch_tripped(),
+        "p50_ns": p50_ns,
+        "p95_ns": p95_ns,
+        "p99_ns": p99_ns,
+        "events": events
+    }))
+    .into_response()
+}
+
+async fn api_gex(State(state): State<AppState>) -> Response {
+    let res = {
+        let Ok(mut guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        guard.refresh_gex()
+    };
+    match res {
+        Ok(report) => Json(report).into_response(),
+        Err(msg) => (StatusCode::BAD_GATEWAY, msg).into_response(),
+    }
+}
+
+async fn api_audit(State(state): State<AppState>) -> Response {
+    let Ok(mut guard) = state.engine.lock() else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+    };
+    if let Some(ref cached) = guard.cached_audit {
+        return Json(cached.clone()).into_response();
+    }
+    let trades = match guard.kite.list_trades() {
+        Ok(t) => t,
+        Err(e) => return (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+    };
+    let mut fills = Vec::with_capacity(trades.len());
+    for t in &trades {
+        if let Ok(f) = from_kite_trade(t) {
+            fills.push(f);
+        }
+    }
+    let report = run_audit(&fills, AuditConfig::default());
+    guard.cached_audit = Some(report.clone());
+    Json(report).into_response()
+}
+
+async fn api_audit_csv(State(state): State<AppState>, body: String) -> Response {
+    let fills = match parse_console_csv_str(&body) {
+        Ok(f) => f,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    let report = run_audit(&fills, AuditConfig::default());
+    if let Ok(mut guard) = state.engine.lock() {
+        guard.cached_audit = Some(report.clone());
+    }
+    Json(report).into_response()
+}
+
+async fn ws_stream(State(state): State<AppState>, ws: WebSocketUpgrade) -> Response {
+    let rx = state.events_tx.subscribe();
+    ws.on_upgrade(move |socket| handle_ws(socket, rx))
+}
+
+async fn handle_ws(mut socket: WebSocket, mut rx: tokio::sync::broadcast::Receiver<String>) {
+    while let Ok(msg) = rx.recv().await {
+        if socket.send(Message::Text(msg)).await.is_err() {
+            break;
+        }
+    }
+}

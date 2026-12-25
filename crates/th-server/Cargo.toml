@@ -1,0 +1,32 @@
+[package]
+name = "th-server"
+description = "Localhost-only authenticated Axum server embedding the Tapehelm monochrome console."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+th-core.workspace = true
+th-wal.workspace = true
+th-book.workspace = true
+th-risk.workspace = true
+th-kite.workspace = true
+th-audit.workspace = true
+th-store.workspace = true
+axum.workspace = true
+tokio.workspace = true
+rust-embed.workspace = true
+mime_guess.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
