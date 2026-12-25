@@ -5,6 +5,18 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    groups:
+      arrow-parquet:
+        patterns:
+          - "arrow-*"
+          - "parquet"
+      rustls:
+        patterns:
+          - "rustls*"
+          - "tokio-rustls"
+      tokio:
+        patterns:
+          - "tokio*"
 
   - package-ecosystem: "npm"
     directory: "/ui"

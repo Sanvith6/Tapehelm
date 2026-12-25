@@ -274,10 +274,10 @@ pub fn analyze_option_chain_gex_with_units(
 
         total_net_gex_inr = total_net_gex_inr.saturating_add(net_gex);
 
-        if top_call_wall.map_or(true, |(_, oi)| row.call.oi > oi) {
+        if top_call_wall.is_none_or(|(_, oi)| row.call.oi > oi) {
             top_call_wall = Some((row.strike, row.call.oi));
         }
-        if top_put_wall.map_or(true, |(_, oi)| row.put.oi > oi) {
+        if top_put_wall.is_none_or(|(_, oi)| row.put.oi > oi) {
             top_put_wall = Some((row.strike, row.put.oi));
         }
 

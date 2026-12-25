@@ -6,7 +6,7 @@
   <a href="https://github.com/Sanvith6/Tapehelm/actions/workflows/ci.yml"><img src="https://github.com/Sanvith6/Tapehelm/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/Sanvith6/Tapehelm/releases"><img src="https://img.shields.io/github/v/release/Sanvith6/Tapehelm?style=flat-square&color=111114&labelColor=09090B" alt="Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-111114?style=flat-square&labelColor=09090B" alt="License" /></a>
-  <img src="https://img.shields.io/badge/rust-1.80%2B-111114?style=flat-square&labelColor=09090B" alt="Rust MSRV 1.80+" />
+  <img src="https://img.shields.io/badge/rust-1.88%2B-111114?style=flat-square&labelColor=09090B" alt="Rust MSRV 1.88+" />
   <img src="https://img.shields.io/badge/unsafe-0%20lines-10B981?style=flat-square&labelColor=09090B" alt="Zero unsafe" />
 </p>
 

@@ -3,7 +3,7 @@ name = "th-py"
 description = "PyO3 abi3-py310 Python Strategy SDK for Tapehelm."
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.88"
 license = "Apache-2.0"
 
 [lib]

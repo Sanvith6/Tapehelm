@@ -9,7 +9,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the 16-crate map (15 worksp
 ## Local Setup
 
 Prerequisites:
-- Rust `1.80+` (`rustup`, `clippy`)
+- Rust `1.88+` (`rustup`, `clippy`)
 - Node.js `22+` (`npm`) for `ui/`
 - Python `3.10+` (`uv` recommended for `crates/th-py`)
 

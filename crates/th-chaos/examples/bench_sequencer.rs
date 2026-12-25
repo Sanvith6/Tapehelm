@@ -76,7 +76,7 @@ fn run_once(
         let t0 = Instant::now();
         seq.process_tick(tick)?;
         if i > 0 && i % ORDER_EVERY == 0 {
-            let side = if (i / ORDER_EVERY) % 2 == 0 {
+            let side = if (i / ORDER_EVERY).is_multiple_of(2) {
                 Side::Sell
             } else {
                 Side::Buy

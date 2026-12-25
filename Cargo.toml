@@ -22,7 +22,7 @@ exclude = ["crates/th-py"]
 [workspace.package]
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.88"
 license = "Apache-2.0"
 repository = "https://github.com/Sanvith6/Tapehelm"
 homepage = "https://github.com/Sanvith6/Tapehelm"
@@ -60,9 +60,9 @@ hkdf = "0.12"
 chacha20poly1305 = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "blocking"] }
 tempfile = "3"
-arrow-array = "53"
-arrow-schema = "53"
-parquet = { version = "53", default-features = false, features = ["arrow", "zstd"] }
+arrow-array = "60"
+arrow-schema = "60"
+parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
 axum = { version = "0.7", features = ["ws"] }
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
