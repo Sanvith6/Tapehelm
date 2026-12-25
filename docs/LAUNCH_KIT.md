@@ -9,7 +9,7 @@ Every metric below is copied verbatim from verified `scripts/verify_all.ps1 -Ful
 ```markdown
 ## Tapehelm v0.2.0
 
-Phase 5 release of **Tapehelm** — an Apache-2.0, single-binary (`16.94 MB`) Rust deterministic trading OS, 1000x L2 chaos engine, counterfactual trade autopsy, and fail-closed AI risk kernel built for Zerodha `kite-cli` v0.2.9/v0.2.10+ and DhanHQ API v2.
+Phase 5 release of **Tapehelm** — an Apache-2.0, single-binary (`17.47 MB`) Rust deterministic trading OS, 1000x L2 chaos engine, counterfactual trade autopsy, and fail-closed AI risk kernel built for Zerodha `kite-cli` v0.2.9/v0.2.10+ and DhanHQ API v2.
 
 ### Highlights
 - **Real Resting Order Book & OpenAlgo v1 OMS:** `MARKET`, `LIMIT`, `SL`, `SL-M`, and `TRAILING_SL` resting orders with real `modifyorder`, `cancelorder` (`404` on unknown ID), `cancelallorder`, and `orderbook` states (`open`, `trigger pending`, `complete`, `cancelled`).
@@ -26,7 +26,7 @@ Phase 5 release of **Tapehelm** — an Apache-2.0, single-binary (`16.94 MB`) Ru
 - Differential fuzz (with resting orders): `100k` (`seed=42`) & `1M × 2` (`seed=2026`) → **`0 paise` drift**, `determinism=PASS`
 - 15s concurrent soak: **`56,278` HTTP reqs**, **`0` `5xx`**, **`141,100` WS frames**, `relatch=true`, `http_order_us=p50:832/p95:2793/p99:4487`
 - Dual-process `daemon` + `connect` burst: `200` RPCs, `314/314` frames, byte-identical WAL SHA-256
-- Automated tests: **`112` total (`14/14` gates PASS)** (`98` Rust + `7` UI + `1` live console + `4` Python SDK + `2` release soak) · `clippy -D warnings`: clean
+- Automated tests: **`115` total (`14/14` gates PASS)** (`101` Rust + `7` UI + `1` live console + `4` Python SDK + `2` release soak) · `clippy -D warnings`: clean
 
 ### Verify Checksums
 ```bash
@@ -66,7 +66,7 @@ Get-FileHash .\tapehelm-v0.2.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 1. **Post 1:**
    > Retail trading tools are usually either bloated Python monoliths or thin MCP wrappers that can accidentally send live orders.
    >
-   > I built **Tapehelm** — an Apache-2.0, single 16.94 MB Rust binary combining a deterministic L2 chaos engine, 60-second tradebook autopsy, and fail-closed AI risk kernel.
+   > I built **Tapehelm** — an Apache-2.0, single 17.47 MB Rust binary combining a deterministic L2 chaos engine, 60-second tradebook autopsy, and fail-closed AI risk kernel.
 2. **Post 2:**
    > Numbers from `--release` (no tick dilution):
    > - `1.09–1.97M ticks/s` ingestion (`p99 = 0.4–1.1 μs`)
@@ -99,7 +99,7 @@ Get-FileHash .\tapehelm-v0.2.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 **Body:**
 > Most open-source setups around Kite/Dhan either ignore statutory charges, use `float` for prices, or let scripts/MCP agents hit live endpoints way too easily.
 >
-> **Tapehelm** is a single `16.94 MB` Rust binary aimed specifically at local-first verification and discipline analytics:
+> **Tapehelm** is a single `17.47 MB` Rust binary aimed specifically at local-first verification and discipline analytics:
 > 1. **60-second Console CSV autopsy (`tapehelm audit --csv ...`):** Console tradebook CSVs omit brokerage/STT. Tapehelm runs FIFO matching, adds post-April 2026 Zerodha/NSE charges (Futures STT `0.05%` sell, Options STT `0.15%` sell, nearest-rupee rounding, GST, stamp duty), flags revenge entries opened within 5 min of a loss (and size-ups), and shows how `DailyLossCap`, `MaxDailyTrades`, and `NoLateEntries (14:30 IST)` would have changed your P&L.
 > 2. **Fail-closed safety for MCP & OpenAlgo migrations:** Both `tapehelm mcp serve` and `tapehelm up --compat openalgo-v1` route strictly to `RiskKernel` -> 5-level `L2Matcher` -> `PaperLedger` -> binary WAL. `--confirm`, `request post|put|delete`, and Dhan `POST`/`PUT`/`DELETE` are physically blocked in safe modes.
 > 3. **Deterministic chaos replay & Parquet Time-Machine:** Replays 100k ticks across expiry gamma spikes, 429 storms, and 12s WS blackouts in ~51–54 ms per scenario, and archives ticks/candles/options OI + Black-Scholes Greeks/GEX as Zstd Parquet (DuckDB-ready).

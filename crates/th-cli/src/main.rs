@@ -18,7 +18,8 @@ use th_mcp::{render_mcp_configs, McpServer};
 use th_risk::{RiskConfig, RiskKernel};
 use th_compat::build_openalgo_router;
 use th_server::{
-    bind_localhost, build_daemon_router, build_router_with_compat, generate_session_token,
+    bind_localhost, build_daemon_router_for_bind, build_router_with_compat, generate_session_token,
+    is_loopback_bind,
     serve_tls, validate_daemon_bind_security, AppState, EngineState, RpcState,
 };
 use th_store::{analyze_option_chain_gex, read_ticks_parquet_path, Warehouse};
@@ -160,9 +161,10 @@ fn print_subcommand_usage(sub: &str) -> bool {
                --force        Overwrite an existing file\n"
         }
         "doctor" => {
-            "Usage: tapehelm doctor [--broker kite|dhan] [--json]\n\
+            "Usage: tapehelm doctor [--config <path>] [--broker kite|dhan] [--json]\n\
              Checks broker CLI/API health and authentication state (read-only).\n\
              Flags:\n\
+               --config <path>  Path to tapehelm.toml config file\n\
                --broker <name>  Broker adapter: kite or dhan (default: kite)\n\
                --json           Emit machine-readable JSON\n"
         }
@@ -218,22 +220,36 @@ fn print_subcommand_usage(sub: &str) -> bool {
 
 fn cmd_doctor(args: &[String]) -> Result<(), String> {
     let mut json_mode = false;
-    let mut broker = String::from("kite");
+    let mut broker_arg: Option<String> = None;
+    let mut config_override: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json_mode = true,
+            "--config" => {
+                config_override = Some(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "missing value after --config".to_owned())?,
+                ));
+                i += 1;
+            }
             "--broker" => {
-                broker = args
-                    .get(i + 1)
-                    .ok_or_else(|| "missing value after --broker".to_owned())?
-                    .to_ascii_lowercase();
+                broker_arg = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "missing value after --broker".to_owned())?
+                        .to_ascii_lowercase(),
+                );
                 i += 1;
             }
             other => return Err(format!("unknown doctor flag '{other}'")),
         }
         i += 1;
     }
+
+    let (cfg, _) = config::load_config(config_override.as_deref())?;
+    let broker = broker_arg
+        .or_else(|| cfg.broker.map(|s| s.to_ascii_lowercase()))
+        .unwrap_or_else(|| String::from("kite"));
 
     match broker.as_str() {
         "kite" => {
@@ -1658,7 +1674,11 @@ fn cmd_daemon(args: &[String]) -> Result<(), String> {
             Some(other) => return Err(format!("unsupported --compat value '{other}'")),
         };
 
-        let router = build_daemon_router(rpc_state, compat_router);
+        let router = build_daemon_router_for_bind(
+            rpc_state,
+            compat_router,
+            !is_loopback_bind(&bind_addr),
+        );
         if let (Some(cert), Some(key)) = (tls_cert.as_deref(), tls_key.as_deref()) {
             serve_tls(listener, router, cert, key)
                 .await

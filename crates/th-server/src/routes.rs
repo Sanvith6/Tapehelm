@@ -617,16 +617,20 @@ async fn api_audit(State(state): State<AppState>) -> Response {
 }
 
 async fn api_audit_csv(State(state): State<AppState>, body: String) -> Response {
-    let fills = match parse_console_csv_str(&body) {
-        Ok(f) => f,
-        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-    };
     let audit_cfg = state
         .engine
         .lock()
         .map(|g| g.audit_config)
         .unwrap_or_default();
-    let report = run_audit(&fills, audit_cfg);
+    let res = tokio::task::spawn_blocking(move || {
+        parse_console_csv_str(&body).map(|fills| run_audit(&fills, audit_cfg))
+    })
+    .await;
+    let report = match res {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
     if let Ok(mut guard) = state.engine.lock() {
         guard.cached_audit = Some(report.clone());
     }

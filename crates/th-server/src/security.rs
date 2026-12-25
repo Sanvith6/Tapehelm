@@ -57,14 +57,41 @@ pub fn is_localhost_host(host: &str) -> bool {
     false
 }
 
-/// Returns `true` iff `origin` is `http://127.0.0.1[:port]` or `http://localhost[:port]`.
+/// Returns `true` iff `origin` is `http://` or `https://` targeting a loopback host.
 #[must_use]
 pub fn is_localhost_origin(origin: &str) -> bool {
     let o = origin.trim().to_ascii_lowercase();
-    if let Some(rest) = o.strip_prefix("http://") {
+    if let Some(rest) = o.strip_prefix("http://").or_else(|| o.strip_prefix("https://")) {
         return is_localhost_host(rest);
     }
     false
+}
+
+/// Returns `true` iff `host` is a well-formed non-empty ASCII host (optionally with `:port`).
+#[must_use]
+pub fn is_valid_ascii_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 255 {
+        return false;
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && b != b'/' && b != b'\\' && b != b'@')
+    {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((ip6, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if ip6.is_empty() {
+            return false;
+        }
+        return tail.is_empty() || tail.strip_prefix(':').is_some_and(is_valid_port);
+    }
+    if let Some((name, port)) = host.rsplit_once(':') {
+        return !name.is_empty() && !name.contains(':') && is_valid_port(port);
+    }
+    true
 }
 
 fn is_valid_port(port: &str) -> bool {
@@ -73,12 +100,29 @@ fn is_valid_port(port: &str) -> bool {
 
 /// Validates `Host` (required, fail-closed) and `Origin` (when present) against loopback rules.
 pub fn check_host_and_origin(headers: &HeaderMap) -> Result<(), StatusCode> {
+    check_daemon_host_and_origin(headers, false)
+}
+
+/// Validates `Host` (required, fail-closed) and `Origin` (when present).
+///
+/// When `allow_non_loopback_host` is `true` (used only by a headless daemon explicitly bound to a
+/// non-loopback address), valid ASCII domain/IP `Host` headers are permitted while cross-site
+/// browser `Origin` headers remain hard-rejected with `403`.
+pub fn check_daemon_host_and_origin(
+    headers: &HeaderMap,
+    allow_non_loopback_host: bool,
+) -> Result<(), StatusCode> {
     let host = headers
         .get(header::HOST)
         .ok_or(StatusCode::FORBIDDEN)?
         .to_str()
         .map_err(|_| StatusCode::FORBIDDEN)?;
-    if !is_localhost_host(host) {
+    let host_ok = if allow_non_loopback_host {
+        is_valid_ascii_host(host)
+    } else {
+        is_localhost_host(host)
+    };
+    if !host_ok {
         return Err(StatusCode::FORBIDDEN);
     }
     if let Some(origin_hdr) = headers.get(header::ORIGIN) {

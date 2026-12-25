@@ -7,7 +7,10 @@ pub mod security;
 pub mod state;
 
 pub use routes::{build_router, build_router_with_compat};
-pub use rpc::{build_daemon_router, is_loopback_bind, serve_tls, validate_daemon_bind_security, RpcState, MAX_SESSIONS};
+pub use rpc::{
+    build_daemon_router, build_daemon_router_for_bind, is_loopback_bind, serve_tls,
+    validate_daemon_bind_security, RpcState, MAX_SESSIONS,
+};
 pub use security::{
     apply_security_headers, check_host_and_origin, constant_time_eq, generate_session_token,
     is_authorized, is_localhost_host, is_localhost_origin, ServerError,

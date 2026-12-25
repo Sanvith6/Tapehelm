@@ -1038,7 +1038,8 @@ fn infer_segment(exchange: &str, product: Product, symbol: &str) -> Segment {
 }
 
 fn sanitize_note(raw: Option<&str>) -> Option<String> {
-    let trimmed = raw?.trim();
+    let cleaned: String = raw?.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -1061,4 +1062,24 @@ fn wal_has_latched_kill_switch(path: &std::path::Path) -> bool {
         }
     }
     latched
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_note_strips_control_chars_and_caps_length() {
+        assert_eq!(
+            sanitize_note(Some("\x1b[31mhi\r\n\0")),
+            Some("[31mhi".to_owned())
+        );
+        assert_eq!(sanitize_note(Some("\x00\r\n\t   ")), None);
+        let long = "a".repeat(MAX_ORDER_NOTE_CHARS + 25);
+        assert_eq!(
+            sanitize_note(Some(&long)).map(|s| s.chars().count()),
+            Some(MAX_ORDER_NOTE_CHARS)
+        );
+    }
 }

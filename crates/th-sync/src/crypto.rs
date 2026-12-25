@@ -213,6 +213,13 @@ impl ReplayGuard {
         self.last_seen = Some(counter);
     }
 
+    /// Validates that `counter` strictly exceeds the last authenticated counter, then commits it.
+    pub fn accept_counter(&mut self, counter: u64) -> Result<(), SyncError> {
+        self.check_pre(counter)?;
+        self.commit(counter);
+        Ok(())
+    }
+
     /// Returns the highest authenticated counter seen so far.
     #[must_use]
     pub const fn last_seen(&self) -> Option<u64> {
@@ -257,6 +264,12 @@ impl<T: Default> SessionLruTable<T> {
     #[must_use]
     pub fn contains(&self, session_id: &[u8; SESSION_ID_LEN]) -> bool {
         self.entries.contains_key(session_id)
+    }
+
+    /// Looks up `session_id` without mutating LRU recency or inserting an entry.
+    #[must_use]
+    pub fn get(&self, session_id: &[u8; SESSION_ID_LEN]) -> Option<&T> {
+        self.entries.get(session_id).map(|(_, v)| v)
     }
 
     /// Retrieves (or inserts default for) `session_id`, refreshing its LRU timestamp

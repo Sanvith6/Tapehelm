@@ -5,7 +5,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [0.2.0] - 2026-12-25
 
-Major feature and hardening release closing Phase 5 (`16.94 MB` single binary with pure-Rust TLS, `14/14` verification gates, `112` total automated tests).
+Major feature and hardening release closing Phase 5 (`17.47 MB` single binary with pure-Rust TLS, `14/14` verification gates, `115` total automated tests).
 
 ### Added
 - **Resting Order Book & Real OpenAlgo v1 OMS (`th-book`, `th-server`, `th-compat`):**
@@ -31,12 +31,19 @@ Major feature and hardening release closing Phase 5 (`16.94 MB` single binary wi
 
 ### Changed
 - Extended `diff_fuzz` to exercise resting `LIMIT`, `SL`, `SL-M`, `TRAILING_SL`, modify, and cancel paths (`0 paise` drift across 100k and 1M×2 runs).
-- Verified **`14/14`** gates in `scripts/verify_all.ps1 -Full` (`98` Rust workspace + `7` UI + `1` live console + `4` Python SDK + `2` release soak = `112` tests).
+- Verified **`14/14`** gates in `scripts/verify_all.ps1 -Full` (`101` Rust workspace + `7` UI + `1` live console + `4` Python SDK + `2` release soak = `115` tests).
 
 ### Fixed
 - Fixed `scripts/verify_all.ps1` PowerShell 5.1 single-failure `.Count` handling.
 - Fixed Upstox ISO-8601 `Trade Time` detection in `th-audit`.
-- Fixed MSRV 1.80 compatibility in `th-compat` (replaced `Option::is_none_or` with `match`).
+- Upgraded `arrow-array`, `arrow-schema`, and `parquet` to `60.2.0` (removing `thrift` and updating `zstd 0.14.6` / `zstd-safe 8.5.0` / `zstd-sys 2.2.1`), setting **MSRV `1.88+`** to resolve all RustSec advisories cleanly.
+
+### Hardening Patch (Post-Audit `v0.2.0`)
+- **F1 (`th-server` / `th-sync`):** Authenticate AEAD Poly1305 tag + full header AAD on a peeked/ephemeral `ReplayGuard` **before** calling `SessionLruTable::touch_or_insert` (zero unauthenticated LRU eviction).
+- **F4 (`th-server` / `th-cli`):** Support `https://` loopback `Origin`s and direct non-loopback VPS `Host` headers on `build_daemon_router_for_bind(..., true)` while keeping strict loopback-only `Host` on console routers and rejecting missing/malformed `Host` or cross-site `Origin` (`403`).
+- **F5 (`th-cli`):** Added `--config <path>` support to `tapehelm doctor` (fails closed on forbidden secret keys).
+- **F7 (`th-server`):** `sanitize_note` now strips all ASCII/Unicode control characters (`\x00`, `\r`, `\n`, `\x1b` ANSI escapes) before trimming and capping at 160 chars.
+- **F8 (`th-server`):** Offloaded `api_audit_csv` parsing and audit computation to `tokio::task::spawn_blocking`.
 
 ## [0.1.0] - 2026-12-25
 

@@ -2,7 +2,7 @@
 //! and pure-Rust `tokio-rustls` TLS serving for split VPS/desktop operation.
 
 use crate::routes::host_origin_and_headers_middleware;
-use crate::security::ServerError;
+use crate::security::{apply_security_headers, check_daemon_host_and_origin, ServerError};
 use crate::state::{AppState, ExtendedOrderMeta, PaperOrderParams};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
@@ -156,9 +156,22 @@ pub async fn serve_tls(
     Ok(())
 }
 
+/// Builds the headless daemon router with strict loopback `Host` enforcement.
+pub fn build_daemon_router(rpc: RpcState, compat_v1: Option<Router>) -> Router {
+    build_daemon_router_for_bind(rpc, compat_v1, false)
+}
+
 /// Builds the headless daemon router mounting `POST /rpc/v1/sync` (NO static browser UI)
 /// plus an optional OpenAlgo v1 compatibility sub-router at `/api/v1`.
-pub fn build_daemon_router(rpc: RpcState, compat_v1: Option<Router>) -> Router {
+///
+/// When `allow_non_loopback_host` is `true` (explicit non-loopback `--bind`), valid ASCII VPS
+/// domain/IP `Host` headers are permitted while missing/malformed `Host` and cross-site `Origin`
+/// headers remain hard-rejected with `403`.
+pub fn build_daemon_router_for_bind(
+    rpc: RpcState,
+    compat_v1: Option<Router>,
+    allow_non_loopback_host: bool,
+) -> Router {
     let base = Router::new()
         .route(
             "/rpc/v1/sync",
@@ -169,7 +182,25 @@ pub fn build_daemon_router(rpc: RpcState, compat_v1: Option<Router>) -> Router {
         Some(compat) => base.nest("/api/v1", compat),
         None => base,
     };
-    router.layer(middleware::from_fn(host_origin_and_headers_middleware))
+    if allow_non_loopback_host {
+        router.layer(middleware::from_fn(daemon_host_origin_and_headers_middleware))
+    } else {
+        router.layer(middleware::from_fn(host_origin_and_headers_middleware))
+    }
+}
+
+async fn daemon_host_origin_and_headers_middleware(
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    if let Err(code) = check_daemon_host_and_origin(req.headers(), true) {
+        let mut resp = (code, "forbidden: invalid host or cross-site origin").into_response();
+        apply_security_headers(resp.headers_mut());
+        return resp;
+    }
+    let mut resp = next.run(req).await;
+    apply_security_headers(resp.headers_mut());
+    resp
 }
 
 async fn handle_rpc_sync(State(rpc): State<RpcState>, body: Bytes) -> Response {
@@ -179,20 +210,38 @@ async fn handle_rpc_sync(State(rpc): State<RpcState>, body: Bytes) -> Response {
     let session_id: [u8; SESSION_ID_LEN] = [
         body[1], body[2], body[3], body[4], body[5], body[6], body[7], body[8],
     ];
+    let counter_le: [u8; 8] = [
+        body[9], body[10], body[11], body[12], body[13], body[14], body[15], body[16],
+    ];
+    let counter = u64::from_le_bytes(counter_le);
+
     let Ok(cipher) = SyncCipher::from_token(&rpc.app.token, session_id) else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "cipher init failed").into_response();
     };
 
-    let plaintext = {
+    // Peek existing ReplayGuard WITHOUT mutating LRU recency or inserting unauthenticated entries.
+    let mut candidate_guard = {
+        let Ok(guards) = rpc.guards.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "guard lock poisoned").into_response();
+        };
+        guards.get(&session_id).copied().unwrap_or_default()
+    };
+
+    // Verify Poly1305 tag + full header AAD BEFORE touching SessionLruTable.
+    let Ok(plaintext) = cipher.open(DIR_C2S, &body, &mut candidate_guard) else {
+        return (StatusCode::FORBIDDEN, "AEAD auth or replay rejected").into_response();
+    };
+
+    // Frame is cryptographically authenticated; now safely update LRU recency & commit counter.
+    {
         let Ok(mut guards) = rpc.guards.lock() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "guard lock poisoned").into_response();
         };
         let guard = guards.touch_or_insert(session_id);
-        match cipher.open(DIR_C2S, &body, guard) {
-            Ok(pt) => pt,
-            Err(_) => return (StatusCode::FORBIDDEN, "AEAD auth or replay rejected").into_response(),
+        if guard.accept_counter(counter).is_err() {
+            return (StatusCode::FORBIDDEN, "AEAD auth or replay rejected").into_response();
         }
-    };
+    }
 
     let req: SyncRequest = match serde_json::from_slice(&plaintext) {
         Ok(r) => r,
