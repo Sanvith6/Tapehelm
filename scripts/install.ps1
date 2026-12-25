@@ -84,8 +84,39 @@ try {
     $DestExe = Join-Path $InstallDir 'tapehelm.exe'
     Copy-Item -Path $SrcExe -Destination $DestExe -Force
 
+    # Add InstallDir to persistent User PATH and current session PATH (idempotent).
+    $NormDir = $InstallDir.TrimEnd('\')
+    $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $UserEntries = if ($UserPath) { $UserPath -split ';' | Where-Object { $_ } } else { @() }
+    $InUserPath = $UserEntries | Where-Object { $_.TrimEnd('\') -ieq $NormDir }
+    if (-not $InUserPath) {
+        $NewUserPath = if ($UserEntries.Count -gt 0) {
+            ($UserEntries + $InstallDir) -join ';'
+        } else {
+            $InstallDir
+        }
+        [Environment]::SetEnvironmentVariable('Path', $NewUserPath, 'User')
+        Write-Host "Added $InstallDir to User PATH."
+    }
+
+    $SessEntries = if ($env:Path) { $env:Path -split ';' | Where-Object { $_ } } else { @() }
+    $InSessPath = $SessEntries | Where-Object { $_.TrimEnd('\') -ieq $NormDir }
+    if (-not $InSessPath) {
+        $env:Path = if ($env:Path) { "$InstallDir;$env:Path" } else { $InstallDir }
+        Write-Host "Updated current session PATH (tapehelm is ready to run immediately)."
+    }
+
     Write-Host "Installed $DestExe"
-    & $DestExe --help | Select-Object -First 1
+    $OrigOutEnc = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+        $FirstLine = (& $DestExe --help | Select-Object -First 1)
+        if ($FirstLine) {
+            Write-Host ($FirstLine -replace [char]0x2014, '-')
+        }
+    } finally {
+        [Console]::OutputEncoding = $OrigOutEnc
+    }
 } finally {
     Remove-Item -Path $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
 }
