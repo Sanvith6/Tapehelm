@@ -11,9 +11,11 @@ members = [
     "crates/th-audit",
     "crates/th-mcp",
     "crates/th-store",
+    "crates/th-compat",
     "crates/th-server",
     "crates/th-cli",
 ]
+exclude = ["crates/th-py"]
 
 [workspace.package]
 version = "0.1.0"
@@ -41,6 +43,7 @@ th-kite = { path = "crates/th-kite" }
 th-audit = { path = "crates/th-audit" }
 th-mcp = { path = "crates/th-mcp" }
 th-store = { path = "crates/th-store" }
+th-compat = { path = "crates/th-compat" }
 th-server = { path = "crates/th-server" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

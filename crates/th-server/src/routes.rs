@@ -8,7 +8,7 @@ use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use rust_embed::Embed;
 use serde::Deserialize;
@@ -23,8 +23,10 @@ const MAX_CSV_BYTES: usize = 10 * 1024 * 1024;
 #[folder = "../../ui/dist"]
 struct UiAssets;
 
-/// Builds the complete authenticated Axum [`Router`] with strict localhost security guards.
-pub fn build_router(state: AppState) -> Router {
+/// Builds the complete authenticated Axum [`Router`] with optional compatibility sub-router.
+///
+/// When `compat_v1` is `None`, all `/api/v1/*` routes return `404 Not Found`.
+pub fn build_router_with_compat(state: AppState, compat_v1: Option<Router>) -> Router {
     let api = Router::new()
         .route("/health", get(api_health))
         .route("/paper", get(api_paper))
@@ -49,12 +51,25 @@ pub fn build_router(state: AppState) -> Router {
             require_auth_middleware,
         ));
 
-    Router::new()
+    let base = Router::new()
         .nest("/api", api)
         .nest("/ws", ws)
         .fallback(static_handler)
-        .layer(middleware::from_fn(host_origin_and_headers_middleware))
-        .with_state(state)
+        .with_state(state);
+    let with_compat = match compat_v1 {
+        Some(compat) => base.nest("/api/v1", compat),
+        None => base.route(
+            "/api/v1/*rest",
+            any(|| async { (StatusCode::NOT_FOUND, "compat shim disabled") }),
+        ),
+    };
+
+    with_compat.layer(middleware::from_fn(host_origin_and_headers_middleware))
+}
+
+/// Builds the complete authenticated Axum [`Router`] with compatibility shims disabled.
+pub fn build_router(state: AppState) -> Router {
+    build_router_with_compat(state, None)
 }
 
 async fn host_origin_and_headers_middleware(req: Request, next: Next) -> Response {

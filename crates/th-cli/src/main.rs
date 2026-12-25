@@ -11,7 +11,10 @@ use th_core::{DepthLevel, Event, ExecutionMode, L2Tick, Price, Qty, SimulatedClo
 use th_kite::{session_nudge_message, KiteAdapter, KiteRatePacer, SessionState, StreamHandle};
 use th_mcp::{render_mcp_configs, McpServer};
 use th_risk::{RiskConfig, RiskKernel};
-use th_server::{bind_localhost, build_router, generate_session_token, AppState, EngineState};
+use th_compat::build_openalgo_router;
+use th_server::{
+    bind_localhost, build_router_with_compat, generate_session_token, AppState, EngineState,
+};
 use th_store::{analyze_option_chain_gex, Warehouse};
 use th_wal::{hash_to_hex, SyncPolicy, WalWriter};
 use std::sync::{Arc, Mutex};
@@ -56,7 +59,7 @@ fn print_usage() {
            tapehelm replay --chaos <expiry-gamma-spike|rate-limit-429-storm|ws-blackout-partial-race|all> [--ticks <n>] [--seed <u64>] [--json]\n\
            tapehelm record --symbols <EXCHANGE:SYMBOL,...> [--max-ticks <N>] [--out-dir <path>] [--wal <path>]\n\
            tapehelm archive --underlying <NIFTY|BANKNIFTY> [--expiry <YYYY-MM-DD>] [--strikes <N>] [--candles-token <T> --from <ts> --to <ts>] [--out-dir <path>]\n\
-           tapehelm up [--port <7700>] [--mode paper-only|read-only] [--symbols <EXCH:SYM,...>] [--underlying <NIFTY>] [--csv <path>] [--demo-replay] [--wal <path>]\n\
+           tapehelm up [--port <7700>] [--mode paper-only|read-only] [--symbols <EXCH:SYM,...>] [--underlying <NIFTY>] [--csv <path>] [--demo-replay] [--compat openalgo-v1] [--compat-apikey <key>] [--wal <path>]\n\
            tapehelm mcp serve [--mode read-only|paper-only]\n\
            tapehelm mcp config"
     );
@@ -634,6 +637,8 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
     let mut wal_path: Option<PathBuf> = None;
     let mut symbols: Vec<String> = Vec::new();
     let mut demo_replay = false;
+    let mut compat: Option<String> = None;
+    let mut compat_apikey: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -691,6 +696,22 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
                 i += 1;
             }
             "--demo-replay" => demo_replay = true,
+            "--compat" => {
+                compat = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "missing value after --compat".to_owned())?
+                        .clone(),
+                );
+                i += 1;
+            }
+            "--compat-apikey" => {
+                compat_apikey = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "missing key after --compat-apikey".to_owned())?
+                        .clone(),
+                );
+                i += 1;
+            }
             other => return Err(format!("unknown up flag '{other}'")),
         }
         i += 1;
@@ -770,7 +791,16 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
             });
         }
 
-        let router = build_router(app_state);
+        let compat_router = match compat.as_deref() {
+            None => None,
+            Some("openalgo-v1") => {
+                let key = compat_apikey.clone().unwrap_or_else(|| token.clone());
+                println!("OpenAlgo v1 shim enabled at http://127.0.0.1:{local_port}/api/v1");
+                Some(build_openalgo_router(app_state.clone(), key))
+            }
+            Some(other) => return Err(format!("unsupported --compat value '{other}'")),
+        };
+        let router = build_router_with_compat(app_state, compat_router);
         axum::serve(listener, router)
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;

@@ -4,7 +4,7 @@ pub mod routes;
 pub mod security;
 pub mod state;
 
-pub use routes::build_router;
+pub use routes::{build_router, build_router_with_compat};
 pub use security::{
     apply_security_headers, check_host_and_origin, constant_time_eq, generate_session_token,
     is_authorized, is_localhost_host, is_localhost_origin, ServerError,

@@ -23,6 +23,7 @@ th-kite.workspace = true
 th-audit.workspace = true
 th-mcp.workspace = true
 th-store.workspace = true
+th-compat.workspace = true
 th-server.workspace = true
 axum.workspace = true
 tokio.workspace = true

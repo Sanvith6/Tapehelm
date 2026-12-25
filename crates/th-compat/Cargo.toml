@@ -1,0 +1,29 @@
+[package]
+name = "th-compat"
+description = "Wire-exact OpenAlgo v1 migration shim mounted at /api/v1 over Tapehelm EngineState."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+th-core.workspace = true
+th-book.workspace = true
+th-risk.workspace = true
+th-kite.workspace = true
+th-server.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+th-wal.workspace = true
+th-store.workspace = true
+tokio.workspace = true
+tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

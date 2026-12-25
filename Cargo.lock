@@ -1317,6 +1317,7 @@ dependencies = [
  "th-audit",
  "th-book",
  "th-chaos",
+ "th-compat",
  "th-core",
  "th-kite",
  "th-mcp",
@@ -1325,6 +1326,27 @@ dependencies = [
  "th-store",
  "th-wal",
  "tokio",
+]
+
+[[package]]
+name = "th-compat"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "th-book",
+ "th-core",
+ "th-kite",
+ "th-risk",
+ "th-server",
+ "th-store",
+ "th-wal",
+ "thiserror 2.0.24",
+ "tokio",
+ "tower",
 ]
 
 [[package]]
