@@ -230,12 +230,22 @@ pub fn run_cli_with_options(args: &[String], opts: RunOptions) -> CliOutput {
     let effective_confirm = confirm && !dry_run_flag;
     let output = match positional.as_slice() {
         ["doctor"] => {
-            let _ = no_live;
             CliOutput::ok(format!(
                 "{}\n",
                 json!({
                     "ok": true,
                     "version": MOCK_CLI_VERSION,
+                    "api": {
+                        "checked": !no_live,
+                        "endpoint": "/user/margins",
+                        "ok": true
+                    },
+                    "auth": {
+                        "access_token": { "present": true, "value": "mock...redacted" },
+                        "api_key": "kitecli",
+                        "user_id": { "present": true, "value": "AB1234" }
+                    },
+                    "config": { "exists": true, "path": "mock-config.json" },
                     "session": {
                         "authenticated": true,
                         "user_id": "AB1234"
@@ -713,15 +723,15 @@ fn handle_market_resolve(symbol: &str) -> CliOutput {
 
 fn handle_options_chain(underlying: &str, flags: &Map<String, Value>) -> CliOutput {
     let upper = underlying.to_ascii_uppercase();
-    let (spot_paise, step_paise, lot_size, base_token): (i64, i64, i64, u32) =
+    let (spot_paise, step_paise, exchange_prefix, base_token): (i64, i64, &str, u32) =
         if upper.contains("SENSEX") {
-            (7_850_000, 10_000, 10, 14_100_000)
+            (7_850_000, 10_000, "BFO", 14_100_000)
         } else if upper.contains("BANKEX") {
-            (5_800_000, 10_000, 15, 14_200_000)
+            (5_800_000, 10_000, "BFO", 14_200_000)
         } else if upper.contains("BANKNIFTY") {
-            (5_200_000, 10_000, 15, 13_600_000)
+            (5_200_000, 10_000, "NFO", 13_600_000)
         } else {
-            (2_450_000, 5_000, 25, 13_500_000)
+            (2_450_000, 5_000, "NFO", 13_500_000)
         };
     let expiry = flags
         .get("expiry")
@@ -758,22 +768,31 @@ fn handle_options_chain(underlying: &str, flags: &Map<String, Value>) -> CliOutp
         };
         let tok_idx = (offset + strikes_each_side) as u32;
         rows.push(json!({
+            "atm": offset == 0,
             "strike": strike_rupees,
             "expiry": expiry,
             "call": {
+                "ask": null,
+                "bid": null,
+                "instrument": format!("{exchange_prefix}:{upper}{expiry}{strike_rupees}CE"),
                 "instrument_token": base_token + tok_idx * 2,
                 "tradingsymbol": format!("{upper}{expiry}{strike_rupees}CE"),
                 "last_price": fmt_paise(call_price),
                 "oi": call_oi,
                 "oi_change": 12_000 + offset * 1_000,
+                "spread": null,
                 "volume": call_oi / 3
             },
             "put": {
+                "ask": null,
+                "bid": null,
+                "instrument": format!("{exchange_prefix}:{upper}{expiry}{strike_rupees}PE"),
                 "instrument_token": base_token + tok_idx * 2 + 1,
                 "tradingsymbol": format!("{upper}{expiry}{strike_rupees}PE"),
                 "last_price": fmt_paise(put_price),
                 "oi": put_oi,
                 "oi_change": 9_500 - offset * 800,
+                "spread": null,
                 "volume": put_oi / 3
             }
         }));
@@ -781,10 +800,9 @@ fn handle_options_chain(underlying: &str, flags: &Map<String, Value>) -> CliOutp
 
     let body = json!({
         "underlying": upper,
-        "spot_price": fmt_paise(spot_paise),
+        "spot": fmt_paise(spot_paise),
         "expiry": expiry,
-        "lot_size": lot_size,
-        "strikes": rows
+        "rows": rows
     });
     CliOutput::ok(format!("{body}\n"))
 }

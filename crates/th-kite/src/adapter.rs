@@ -153,12 +153,7 @@ impl KiteAdapter {
             args.push("--no-live".to_owned());
         }
         let v = self.run_checked(&args)?;
-        Ok(DoctorReport {
-            ok: v["ok"].as_bool().unwrap_or(false),
-            version: v["version"].as_str().unwrap_or("unknown").to_owned(),
-            authenticated: v["session"]["authenticated"].as_bool().unwrap_or(false),
-            user_id: v["session"]["user_id"].as_str().map(str::to_owned),
-        })
+        Ok(parse_doctor_report(&v))
     }
 
     /// Runs `upgrade --check`.
@@ -379,8 +374,160 @@ fn parse_depth_side(value: &Value) -> Result<[DepthLevel; 5], KiteError> {
     Ok(out)
 }
 
+/// Parses a `kite --json doctor` payload supporting both `kite 0.3.0` (`api`, `auth`)
+/// and legacy (`session`, flat `authenticated`/`user_id`) schemas.
+/// Never reads or logs `auth.access_token.value`.
+#[must_use]
+pub fn parse_doctor_report(v: &Value) -> DoctorReport {
+    let ok = v["ok"].as_bool().unwrap_or(false);
+    let version = v["version"].as_str().unwrap_or("unknown").to_owned();
+    let auth_access_present = v["auth"]["access_token"]["present"]
+        .as_bool()
+        .unwrap_or(false);
+    let api_ok = v["api"]["ok"].as_bool();
+
+    let authenticated = if ok || (auth_access_present && api_ok != Some(false)) {
+        true
+    } else if let Some(a) = v["session"]["authenticated"].as_bool() {
+        a
+    } else {
+        v["authenticated"].as_bool().unwrap_or(false)
+    };
+
+    let user_id = if v["auth"]["user_id"]["present"].as_bool() == Some(true) {
+        let val = v["auth"]["user_id"]["value"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        Some(val.unwrap_or("********").to_owned())
+    } else {
+        v["auth"]["user_id"]
+            .as_str()
+            .or_else(|| v["session"]["user_id"].as_str())
+            .or_else(|| v["user_id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+
+    DoctorReport {
+        ok,
+        version,
+        authenticated,
+        user_id,
+    }
+}
+
+/// Parses a JSON integer that may be encoded as a whole number or decimal (e.g. `1901380.0`)
+/// into `u64` without using IEEE-754 floats.
+fn parse_json_u64(v: &Value) -> Option<u64> {
+    match v {
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                return Some(u);
+            }
+            let s = n.to_string();
+            let int_part = s.split('.').next().unwrap_or("");
+            int_part.parse::<u64>().ok()
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            let int_part = trimmed.split('.').next().unwrap_or("");
+            int_part.parse::<u64>().ok()
+        }
+        _ => None,
+    }
+}
+
+/// Parses a JSON signed integer that may be encoded as a whole number or decimal (e.g. `1901380.0`)
+/// into `i64` without using IEEE-754 floats.
+fn parse_json_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                return Some(i);
+            }
+            if let Some(u) = n.as_u64() {
+                return i64::try_from(u).ok();
+            }
+            let s = n.to_string();
+            let int_part = s.split('.').next().unwrap_or("");
+            int_part.parse::<i64>().ok()
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            let int_part = trimmed.split('.').next().unwrap_or("");
+            int_part.parse::<i64>().ok()
+        }
+        _ => None,
+    }
+}
+
+/// Infers default NSE/BSE F&O lot size when omitted by `kite 0.3.0` `options chain`.
+#[must_use]
+pub fn infer_default_lot_size(underlying: &str) -> i64 {
+    match underlying.trim().to_ascii_uppercase().as_str() {
+        "NIFTY" | "NIFTY 50" | "NIFTY50" => 65,
+        "BANKNIFTY" | "NIFTY BANK" => 30,
+        "FINNIFTY" | "NIFTY FIN SERVICE" => 60,
+        "MIDCPNIFTY" | "NIFTY MID SELECT" => 120,
+        "SENSEX" => 20,
+        "BANKEX" => 30,
+        _ => 1,
+    }
+}
+
+/// Converts a civil Gregorian date (`year`, `month`, `day`) to days since Unix epoch (`1970-01-01`).
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = u64::try_from(y - era * 400).ok()?;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let doe_i64 = i64::try_from(doe).ok()?;
+    Some(era * 146_097 + doe_i64 - 719_468)
+}
+
+fn days_to_expiry_from_epoch_day(today_ist_days: i64, expiry: &str) -> Option<u32> {
+    let trimmed = expiry.trim();
+    let mut parts = trimmed.split('-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: u32 = parts.next()?.parse().ok()?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let exp_days = days_from_civil(year, month, day)?;
+    let diff = exp_days.saturating_sub(today_ist_days).max(1);
+    Some(u32::try_from(diff).unwrap_or(u32::MAX))
+}
+
+/// Computes days to expiry from an ISO `YYYY-MM-DD` date relative to the current IST (`UTC+05:30`)
+/// civil date, clamped to `>= 1`. Falls back to `7` if `expiry` is empty or invalid.
+#[must_use]
+pub fn days_to_expiry_from_ist(expiry: &str) -> u32 {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0_i64, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    let ist_secs = now_secs.saturating_add(19_800);
+    let today_ist_days = ist_secs.div_euclid(86_400);
+    days_to_expiry_from_epoch_day(today_ist_days, expiry).unwrap_or(7)
+}
+
 fn map_api_error(stdout: &str, stderr: &str) -> KiteError {
     if let Ok(v) = serde_json::from_str::<Value>(stdout) {
+        if v["ok"].as_bool() == Some(false)
+            && v["auth"]["access_token"]["present"].as_bool() == Some(false)
+        {
+            return KiteError::MissingSession(
+                "not logged in; run 'kite auth login'".to_owned(),
+            );
+        }
         let err_type = v["error"]["type"]
             .as_str()
             .unwrap_or("UnknownError")
@@ -646,29 +793,7 @@ impl KiteAdapter {
             args.push(n.to_string());
         }
         let v = self.run_checked(&args)?;
-        let spot_price = parse_json_price(&v["spot_price"])?;
-        let expiry_str = v["expiry"].as_str().unwrap_or("").to_owned();
-        let lot_size = v["lot_size"].as_i64().unwrap_or(25);
-        let raw_strikes = v["strikes"]
-            .as_array()
-            .ok_or_else(|| KiteError::Parse("option chain missing strikes array".to_owned()))?;
-
-        let mut rows = Vec::with_capacity(raw_strikes.len());
-        for row in raw_strikes {
-            rows.push(OptionStrikeRow {
-                strike: parse_json_price(&row["strike"])?,
-                expiry: row["expiry"].as_str().unwrap_or(&expiry_str).to_owned(),
-                call: parse_option_leg(&row["call"])?,
-                put: parse_option_leg(&row["put"])?,
-            });
-        }
-        Ok(OptionChain {
-            underlying: v["underlying"].as_str().unwrap_or(underlying).to_owned(),
-            spot_price,
-            expiry: expiry_str,
-            lot_size,
-            strikes: rows,
-        })
+        parse_option_chain(&v, underlying)
     }
 
     /// Fetches historical OHLCV+OI candles via `historical candles`.
@@ -723,26 +848,275 @@ impl KiteAdapter {
     }
 }
 
+/// Parses a `kite --json options chain` payload supporting both `kite 0.3.0` (`spot`, `rows`,
+/// decimal `oi`, `instrument`, omitted `lot_size`) and legacy (`spot_price`, `strikes`,
+/// `instrument_token`, `tradingsymbol`) schemas with strictly zero IEEE-754 floats.
+pub fn parse_option_chain(v: &Value, fallback_underlying: &str) -> Result<OptionChain, KiteError> {
+    let spot_val = v
+        .get("spot")
+        .or_else(|| v.get("spot_price"))
+        .ok_or_else(|| KiteError::Parse("option chain missing spot/spot_price".to_owned()))?;
+    let spot_price = parse_json_price(spot_val)?;
+    let underlying_str = v["underlying"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(fallback_underlying)
+        .to_owned();
+    let expiry_str = v["expiry"].as_str().unwrap_or("").to_owned();
+    let lot_size = v
+        .get("lot_size")
+        .and_then(parse_json_i64)
+        .filter(|&l| l > 0)
+        .unwrap_or_else(|| infer_default_lot_size(&underlying_str));
+    let raw_strikes = v
+        .get("rows")
+        .or_else(|| v.get("strikes"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| KiteError::Parse("option chain missing rows/strikes array".to_owned()))?;
+
+    let mut rows = Vec::with_capacity(raw_strikes.len());
+    for row in raw_strikes {
+        rows.push(OptionStrikeRow {
+            strike: parse_json_price(&row["strike"])?,
+            expiry: row["expiry"].as_str().unwrap_or(&expiry_str).to_owned(),
+            call: parse_option_leg(&row["call"])?,
+            put: parse_option_leg(&row["put"])?,
+        });
+    }
+    Ok(OptionChain {
+        underlying: underlying_str,
+        spot_price,
+        expiry: expiry_str,
+        lot_size,
+        strikes: rows,
+    })
+}
+
 fn parse_option_leg(v: &Value) -> Result<OptionLeg, KiteError> {
-    let token = u32::try_from(
-        v["instrument_token"]
-            .as_u64()
-            .ok_or_else(|| KiteError::Parse("option leg missing instrument_token".to_owned()))?,
-    )
-    .map_err(|_| KiteError::Parse("instrument_token overflow".to_owned()))?;
+    let token = v
+        .get("instrument_token")
+        .and_then(parse_json_u64)
+        .and_then(|t| u32::try_from(t).ok())
+        .unwrap_or(0);
+    let tradingsymbol = v["tradingsymbol"]
+        .as_str()
+        .or_else(|| v["instrument"].as_str())
+        .unwrap_or("")
+        .to_owned();
+    let last_price = if v["last_price"].is_null() {
+        Price::ZERO
+    } else {
+        parse_json_price(&v["last_price"])?
+    };
     Ok(OptionLeg {
         instrument_token: token,
-        tradingsymbol: v["tradingsymbol"].as_str().unwrap_or("").to_owned(),
-        last_price: parse_json_price(&v["last_price"])?,
-        oi: v["oi"].as_i64().unwrap_or(0),
-        oi_change: v["oi_change"].as_i64().unwrap_or(0),
-        volume: v["volume"].as_u64().unwrap_or(0),
+        tradingsymbol,
+        last_price,
+        oi: parse_json_i64(&v["oi"]).unwrap_or(0),
+        oi_change: parse_json_i64(&v["oi_change"]).unwrap_or(0),
+        volume: parse_json_u64(&v["volume"]).unwrap_or(0),
     })
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_doctor_kite_030_logged_in_and_legacy_shapes() {
+        let v030: Value = serde_json::json!({
+            "api": { "checked": true, "endpoint": "/user/margins", "ok": true },
+            "auth": {
+                "access_token": { "present": true, "value": "SbCV...LGbg" },
+                "api_key": "kitecli",
+                "user_id": { "present": true, "value": "********" }
+            },
+            "config": { "exists": true, "path": "C:\\Users\\test\\.kite\\config.json" },
+            "ok": true,
+            "version": "0.3.0"
+        });
+        let rep = parse_doctor_report(&v030);
+        assert!(rep.ok);
+        assert_eq!(rep.version, "0.3.0");
+        assert!(rep.authenticated);
+        assert_eq!(rep.user_id.as_deref(), Some("********"));
+
+        // --no-live with ok=false but access_token present and api.ok absent -> authenticated=true
+        let v030_nolive: Value = serde_json::json!({
+            "auth": {
+                "access_token": { "present": true, "value": "redacted" },
+                "user_id": { "present": true, "value": "" }
+            },
+            "ok": false,
+            "version": "0.3.0"
+        });
+        let rep_nl = parse_doctor_report(&v030_nolive);
+        assert!(rep_nl.authenticated);
+        assert_eq!(rep_nl.user_id.as_deref(), Some("********"));
+
+        // Legacy session shape
+        let legacy: Value = serde_json::json!({
+            "ok": true,
+            "version": "0.2.9-mock",
+            "session": { "authenticated": true, "user_id": "AB1234" }
+        });
+        let rep_leg = parse_doctor_report(&legacy);
+        assert!(rep_leg.authenticated);
+        assert_eq!(rep_leg.user_id.as_deref(), Some("AB1234"));
+
+        // Legacy flat shape
+        let flat: Value = serde_json::json!({
+            "ok": false,
+            "version": "0.2.8",
+            "authenticated": true,
+            "user_id": "XY9999"
+        });
+        let rep_flat = parse_doctor_report(&flat);
+        assert!(rep_flat.authenticated);
+        assert_eq!(rep_flat.user_id.as_deref(), Some("XY9999"));
+    }
+
+    #[test]
+    fn map_api_error_detects_kite_030_logged_out_doctor() {
+        let logged_out = r#"{
+            "api": { "checked": false, "ok": false },
+            "auth": {
+                "access_token": { "present": false, "value": "" },
+                "api_key": "kitecli",
+                "user_id": { "present": false, "value": "" }
+            },
+            "ok": false,
+            "version": "0.3.0"
+        }"#;
+        let err = map_api_error(logged_out, "");
+        assert_eq!(
+            err,
+            KiteError::MissingSession("not logged in; run 'kite auth login'".to_owned())
+        );
+    }
+
+    #[test]
+    fn parse_option_chain_kite_030_exact_live_payload() {
+        let raw: Value = serde_json::json!({
+            "expiry": "2026-12-29",
+            "rows": [
+                {
+                    "atm": false,
+                    "call": {
+                        "ask": null,
+                        "bid": null,
+                        "instrument": "NFO:NIFTY26DEC25200CE",
+                        "last_price": 146.8,
+                        "oi": 1901380.0,
+                        "oi_change": null,
+                        "spread": null,
+                        "volume": 0
+                    },
+                    "put": {
+                        "ask": null,
+                        "bid": null,
+                        "instrument": "NFO:NIFTY26DEC25200PE",
+                        "last_price": 72.55,
+                        "oi": 5761730.0,
+                        "oi_change": null,
+                        "spread": null,
+                        "volume": 0
+                    },
+                    "strike": 25200.0
+                },
+                {
+                    "atm": true,
+                    "call": {
+                        "ask": null,
+                        "bid": null,
+                        "instrument": "NFO:NIFTY26DEC25300CE",
+                        "last_price": 94.3,
+                        "oi": 7643935.0,
+                        "oi_change": null,
+                        "spread": null,
+                        "volume": 0
+                    },
+                    "put": {
+                        "ask": null,
+                        "bid": null,
+                        "instrument": "NFO:NIFTY26DEC25300PE",
+                        "last_price": 121.15,
+                        "oi": 6028555.0,
+                        "oi_change": null,
+                        "spread": null,
+                        "volume": 0
+                    },
+                    "strike": 25300.0
+                },
+                {
+                    "atm": false,
+                    "call": {
+                        "ask": null,
+                        "bid": null,
+                        "instrument": "NFO:NIFTY26DEC25400CE",
+                        "last_price": 56.4,
+                        "oi": 15748785.0,
+                        "oi_change": null,
+                        "spread": null,
+                        "volume": 0
+                    },
+                    "put": {
+                        "ask": null,
+                        "bid": null,
+                        "instrument": "NFO:NIFTY26DEC25400PE",
+                        "last_price": 182.0,
+                        "oi": 7223320.0,
+                        "oi_change": null,
+                        "spread": null,
+                        "volume": 0
+                    },
+                    "strike": 25400.0
+                }
+            ],
+            "spot": 25280.4,
+            "underlying": "NIFTY",
+            "window_pcr": 0.735853500209783
+        });
+
+        let chain = parse_option_chain(&raw, "NIFTY").unwrap();
+        assert_eq!(chain.underlying, "NIFTY");
+        assert_eq!(chain.expiry, "2026-12-29");
+        assert_eq!(chain.spot_price, Price::from_raw(252_804_000));
+        assert_eq!(chain.lot_size, 65);
+        assert_eq!(chain.strikes.len(), 3);
+
+        assert_eq!(chain.strikes[0].strike, Price::from_raw(252_000_000));
+        assert_eq!(chain.strikes[0].call.tradingsymbol, "NFO:NIFTY26DEC25200CE");
+        assert_eq!(chain.strikes[0].call.instrument_token, 0);
+        assert_eq!(chain.strikes[0].call.last_price, Price::from_raw(1_468_000));
+        assert_eq!(chain.strikes[0].call.oi, 1_901_380);
+        assert_eq!(chain.strikes[0].call.oi_change, 0);
+        assert_eq!(chain.strikes[0].call.volume, 0);
+        assert_eq!(chain.strikes[0].put.last_price, Price::from_raw(725_500));
+        assert_eq!(chain.strikes[0].put.oi, 5_761_730);
+
+        assert_eq!(chain.strikes[2].call.oi, 15_748_785);
+        assert_eq!(chain.strikes[2].put.last_price, Price::from_raw(1_820_000));
+    }
+
+    #[test]
+    fn infer_default_lot_size_and_dynamic_dte() {
+        assert_eq!(infer_default_lot_size("NIFTY"), 65);
+        assert_eq!(infer_default_lot_size("BANKNIFTY"), 30);
+        assert_eq!(infer_default_lot_size("FINNIFTY"), 60);
+        assert_eq!(infer_default_lot_size("MIDCPNIFTY"), 120);
+        assert_eq!(infer_default_lot_size("SENSEX"), 20);
+        assert_eq!(infer_default_lot_size("BANKEX"), 30);
+        assert_eq!(infer_default_lot_size("RELIANCE"), 1);
+
+        let dec26 = days_from_civil(2026, 12, 26).unwrap();
+        assert_eq!(days_to_expiry_from_epoch_day(dec26, "2026-12-29"), Some(3));
+        assert_eq!(days_to_expiry_from_epoch_day(dec26, "2026-12-26"), Some(1));
+        assert_eq!(days_to_expiry_from_epoch_day(dec26, "2026-12-20"), Some(1));
+        assert_eq!(days_to_expiry_from_epoch_day(dec26, "invalid"), None);
+        assert_eq!(days_to_expiry_from_ist("not-a-date"), 7);
+    }
 
     #[test]
     fn map_api_error_detects_v0210_session_expired_variants() {

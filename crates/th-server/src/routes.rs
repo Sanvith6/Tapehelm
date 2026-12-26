@@ -562,7 +562,8 @@ async fn api_gex(State(state): State<AppState>) -> Response {
         let chain = kite
             .options_chain(&ul_for_fetch, None, Some(6))
             .map_err(|e| e.to_string())?;
-        Ok::<_, String>(th_store::analyze_option_chain_gex(&chain, 7, 650))
+        let dte = th_kite::days_to_expiry_from_ist(&chain.expiry);
+        Ok::<_, String>(th_store::analyze_option_chain_gex(&chain, dte, 650))
     })
     .await
     .map_err(|e| e.to_string())

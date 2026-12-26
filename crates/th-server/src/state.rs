@@ -757,7 +757,8 @@ impl EngineState {
             .kite
             .options_chain(&self.underlying, None, Some(6))
             .map_err(|e| e.to_string())?;
-        let report = analyze_option_chain_gex(&chain, 7, 650);
+        let dte = th_kite::days_to_expiry_from_ist(&chain.expiry);
+        let report = analyze_option_chain_gex(&chain, dte, 650);
         self.cached_gex = Some(report.clone());
         Ok(report)
     }

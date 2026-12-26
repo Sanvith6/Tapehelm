@@ -1089,7 +1089,8 @@ fn cmd_archive(args: &[String]) -> Result<(), String> {
     let chain = kite
         .options_chain(&underlying, expiry.as_deref(), strikes)
         .map_err(|e| e.to_string())?;
-    let gex = analyze_option_chain_gex(&chain, 7, 650);
+    let dte = th_kite::days_to_expiry_from_ist(&chain.expiry);
+    let gex = analyze_option_chain_gex(&chain, dte, 650);
 
     let wh = Warehouse::new(&out_dir);
     let (date_str, snap_id) = current_ist_date_and_run_id("snap");
