@@ -3,6 +3,19 @@
 All notable changes to **Tapehelm** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-26
+
+Dual-theme UI elevation, WCAG 2.1 AA compliance, and real-browser Playwright E2E suite (`15/15` gates PASS, `131` automated tests).
+
+### Added
+- **Dual-Theme Engine (`ui/`):** Obsidian Dark & Alabaster Daylight (`data-theme="dark" | "light"`), persisted in `localStorage` before first paint, Sun/Moon toggle + `Alt+T` shortcut, and `1`–`4` global workspace tab shortcuts.
+- **Playwright + `@axe-core/playwright` Browser E2E Suite (`ui/e2e/`):** 10 end-to-end tests against the real compiled `tapehelm` binary covering auth hash stripping, Dark/Light persistence, live chart sync, full order lifecycle (`Limit` → `Modify` → `Cancel` → `Market` → `Flatten`), 2-step Kill Switch firewall block, synthetic GEX, 4-broker CSV uploads, 4-viewport mobile/desktop overflow checks, and zero critical/serious WCAG 2.1 AA violations. Wired into `scripts/verify_all.ps1` (`-Browser` / `-Full`) and `.github/workflows/ci.yml` (`ui-browser-e2e`).
+
+### Fixed
+- **Synthetic NIFTY Lot Size (`th-server`):** Updated `build_demo_option_chain` NIFTY `lot_size` to `65` (current NSE F&O spec).
+- **L2 Chart Legend Sync & GEX Put Wall (`ui/`):** Synchronized non-hovering chart readout via `resolveChartReadout` and added matching `SUPPORT` badge on `Top Put OI Wall`.
+- **Multi-Broker CSV Badge & Mobile/WCAG Polish (`ui/`):** Fixed spaced Dhan/Upstox CSV header detection (`DHAN HQ` / `UPSTOX`), fixed `390px` mobile topbar overflow, and deepened Dark/Light semantic tokens for `>= 4.5:1` WCAG 2.1 AA contrast.
+
 ## [0.2.1] - 2026-12-25
 
 Patch release polishing the embedded obsidian trading terminal (`ui/`), offline demo GEX rendering, and Windows installer UX (`17.54 MB` single binary, `12/12` standard gates, `120` total automated tests).

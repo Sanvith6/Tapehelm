@@ -29,7 +29,7 @@ Indian retail systematic traders face two bad defaults: Python monoliths that su
 
 **Tapehelm** replaces both with a single **`17.54 MB`** Apache-2.0 Rust binary built around Zerodha `kite-cli` v0.2.9/v0.2.10+ and DhanHQ API v2: fixed-point integer math (zero floats on the hot path), 5-level L2 depth slippage with resting Limit/SL/Trailing-SL orders, post-April 2026 NSE/Zerodha statutory fees, a 26-byte CRC32 Write-Ahead Log, an embedded obsidian monochrome console, and a fail-closed AI risk kernel that physically blocks live mutations in safe modes.
 
-| Capability | Python Monoliths (e.g. OpenAlgo) | Raw CLI / MCP Wrappers | Tapehelm (`v0.2.1`) |
+| Capability | Python Monoliths (e.g. OpenAlgo) | Raw CLI / MCP Wrappers | Tapehelm (`v0.2.2`) |
 | --- | --- | --- | --- |
 | Isolated order hot-path `p99` | ~5–50 ms (GIL + ORM) | Network-bound | **`2.5–6.2 μs`** (`SyncPolicy::Never`) |
 | Price & P&L arithmetic | IEEE-754 `float` | Pass-through | Fixed-point `Price(i64)` (`0 paise` drift) |
@@ -181,7 +181,7 @@ Measured on Windows x86_64 (`rustc 1.99.1`, `--release`, single-machine snapshot
 
 ---
 
-## What Shipped in `v0.2.1`
+## What Shipped in `v0.2.2`
 
 - **Institutional Obsidian Terminal UI (`ui/`):** Modular `TopBar`, `L2Workspace` (proportional depth bars, imbalance meter, click-to-load Limit Price, wrap-safe synced LTP+VWAP chart, unified tabbed blotter with inline modify/cancel/flatten), `GexWorkspace`, `RiskWorkspace`, and full-width `AuditWorkspace`.
 - **Offline Demo Synthetic GEX (`th-server` + `th-cli`):** Deterministic 11-strike integer-only Black-76 synthetic option chain (`DEMO SYNTHETIC` badge) for `GET /api/gex` in `--demo-replay` when `kite` is offline/absent (non-demo preserves `502`).

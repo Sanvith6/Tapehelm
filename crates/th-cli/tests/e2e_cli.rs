@@ -74,7 +74,7 @@ fn cli_version_completions_doctor_audit_replay_record_and_archive() {
     for flag in ["--version", "-V"] {
         let out = Command::new(&bin).arg(flag).output().unwrap();
         assert_eq!(out.status.code(), Some(0));
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tapehelm 0.2.1");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tapehelm 0.2.2");
     }
 
     // completions for all 4 shells
