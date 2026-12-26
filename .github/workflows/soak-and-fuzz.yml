@@ -56,7 +56,7 @@ jobs:
           cat artifacts/bench_latency.json
 
       - name: Upload latency benchmark artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: bench-latency-json
           path: artifacts/bench_latency.json
