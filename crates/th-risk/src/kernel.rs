@@ -99,6 +99,11 @@ impl RiskKernel {
         self.kill_switch_tripped = true;
     }
 
+    /// Resets the manual kill switch latch (restricted by callers to `PaperOnly` mode).
+    pub fn reset_manual_kill_switch(&mut self) {
+        self.kill_switch_tripped = false;
+    }
+
     /// Returns `true` if the kill switch is currently latched.
     #[must_use]
     pub const fn is_kill_switch_tripped(&self) -> bool {

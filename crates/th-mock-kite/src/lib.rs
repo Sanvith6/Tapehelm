@@ -352,7 +352,7 @@ pub fn run_cli_with_options(args: &[String], opts: RunOptions) -> CliOutput {
                 }
             })
         )),
-        ["market", "quote", symbol] => handle_market_quote(symbol),
+        ["market", "quote", symbols @ ..] if !symbols.is_empty() => handle_market_quotes(symbols),
         ["market", "resolve", symbol] => handle_market_resolve(symbol),
         ["market", "cache", "info"] => CliOutput::ok(format!(
             "{}\n",
@@ -486,40 +486,50 @@ fn handle_orders_trades(flags: &Map<String, Value>) -> CliOutput {
     CliOutput::ok(format!("{}\n", Value::Array(filtered)))
 }
 
-fn handle_market_quote(symbol: &str) -> CliOutput {
-    let Some((exchange, _tradingsymbol)) = symbol.split_once(':') else {
-        return CliOutput::usage_error(format!(
-            "error: expected EXCHANGE:SYMBOL for `market quote`, got '{symbol}'"
-        ));
-    };
-    if exchange.is_empty() {
-        return CliOutput::usage_error("error: empty exchange in quote symbol");
-    }
-    let body = json!({
-        symbol: {
-            "instrument_token": 408065,
-            "last_price": 1520,
-            "volume": 1245600,
-            "oi": 0,
-            "depth": {
-                "buy": [
-                    { "price": "1519.95", "quantity": 120, "orders": 4 },
-                    { "price": "1519.90", "quantity": 250, "orders": 6 },
-                    { "price": "1519.85", "quantity": 400, "orders": 9 },
-                    { "price": "1519.80", "quantity": 310, "orders": 5 },
-                    { "price": "1519.75", "quantity": 520, "orders": 8 }
-                ],
-                "sell": [
-                    { "price": "1520.05", "quantity": 100, "orders": 3 },
-                    { "price": "1520.10", "quantity": 210, "orders": 5 },
-                    { "price": "1520.15", "quantity": 350, "orders": 7 },
-                    { "price": "1520.20", "quantity": 480, "orders": 6 },
-                    { "price": "1520.25", "quantity": 600, "orders": 11 }
-                ]
-            }
+fn handle_market_quotes(symbols: &[&str]) -> CliOutput {
+    let mut map = Map::new();
+    for &symbol in symbols {
+        let Some((exchange, tradingsymbol)) = symbol.split_once(':') else {
+            return CliOutput::usage_error(format!(
+                "error: expected EXCHANGE:SYMBOL for `market quote`, got '{symbol}'"
+            ));
+        };
+        if exchange.is_empty() {
+            return CliOutput::usage_error("error: empty exchange in quote symbol");
         }
-    });
-    CliOutput::ok(format!("{body}\n"))
+        let token: u32 = match tradingsymbol.to_ascii_uppercase().as_str() {
+            "INFY" => 408_065,
+            "RELIANCE" => 738_561,
+            "TCS" => 2_953_217,
+            _ => 408_065,
+        };
+        map.insert(
+            symbol.to_owned(),
+            json!({
+                "instrument_token": token,
+                "last_price": 1520,
+                "volume": 1245600,
+                "oi": 0,
+                "depth": {
+                    "buy": [
+                        { "price": "1519.95", "quantity": 120, "orders": 4 },
+                        { "price": "1519.90", "quantity": 250, "orders": 6 },
+                        { "price": "1519.85", "quantity": 400, "orders": 9 },
+                        { "price": "1519.80", "quantity": 310, "orders": 5 },
+                        { "price": "1519.75", "quantity": 520, "orders": 8 }
+                    ],
+                    "sell": [
+                        { "price": "1520.05", "quantity": 100, "orders": 3 },
+                        { "price": "1520.10", "quantity": 210, "orders": 5 },
+                        { "price": "1520.15", "quantity": 350, "orders": 7 },
+                        { "price": "1520.20", "quantity": 480, "orders": 6 },
+                        { "price": "1520.25", "quantity": 600, "orders": 11 }
+                    ]
+                }
+            }),
+        );
+    }
+    CliOutput::ok(format!("{}\n", Value::Object(map)))
 }
 
 fn req_str<'a>(flags: &'a Map<String, Value>, key: &str) -> Result<&'a str, CliOutput> {

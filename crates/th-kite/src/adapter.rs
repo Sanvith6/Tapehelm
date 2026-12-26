@@ -10,6 +10,9 @@ use th_core::{
     InstrumentToken, L2Tick, OrderIntent, Price, Product, Qty, Side,
 };
 
+/// Mapping from numeric instrument token (`u32`) to `(exchange, tradingsymbol)`.
+pub type TokenSymbolMap = std::collections::HashMap<u32, (String, String)>;
+
 /// Environment variable overriding the `kite` CLI binary path.
 pub const ENV_KITE_BIN: &str = "TAPEHELM_KITE_BIN";
 
@@ -240,30 +243,73 @@ impl KiteAdapter {
         let entry = v
             .get(symbol)
             .ok_or_else(|| KiteError::Parse(format!("quote missing key '{symbol}'")))?;
+        parse_quote_entry(entry)
+    }
 
-        let token = u32::try_from(
-            entry["instrument_token"]
-                .as_u64()
-                .ok_or_else(|| KiteError::Parse("missing instrument_token".to_owned()))?,
-        )
-        .map_err(|_| KiteError::Parse("instrument_token overflow".to_owned()))?;
+    /// Fetches 5-level L2 quotes for one or more `EXCHANGE:SYMBOL` instruments in a single
+    /// `kite --json market quote <SYMBOLS...>` invocation (zero floats).
+    pub fn market_quotes(
+        &self,
+        symbols: &[String],
+    ) -> Result<std::collections::BTreeMap<String, L2Tick>, KiteError> {
+        if symbols.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        let mut args = vec!["market".to_owned(), "quote".to_owned()];
+        for sym in symbols {
+            validate_param("symbol", sym)?;
+            args.push(sym.clone());
+        }
+        let v = self.run_checked(&args)?;
+        let obj = v
+            .as_object()
+            .ok_or_else(|| KiteError::Parse("market quote output must be a JSON object".to_owned()))?;
+        let mut out = std::collections::BTreeMap::new();
+        for (key, entry) in obj {
+            if let Ok(tick) = parse_quote_entry(entry) {
+                out.insert(key.clone(), tick);
+            }
+        }
+        Ok(out)
+    }
 
-        let last_price = parse_json_price(&entry["last_price"])?;
-        let volume = entry["volume"].as_u64().unwrap_or(0);
-        let oi = entry["oi"].as_u64().unwrap_or(0);
-        let bids = parse_depth_side(&entry["depth"]["buy"])?;
-        let asks = parse_depth_side(&entry["depth"]["sell"])?;
+    /// Resolves a list of `EXCHANGE:SYMBOL` strings into `token -> (exchange, tradingsymbol)`
+    /// plus any initial quote snapshots via `market quote`, falling back per-symbol to
+    /// `market resolve` if quote data is unavailable.
+    pub fn resolve_symbols_via_quote(
+        &self,
+        symbols: &[String],
+    ) -> (TokenSymbolMap, Vec<(String, L2Tick)>) {
+        let mut token_to_symbol = std::collections::HashMap::new();
+        let mut initial_ticks = Vec::new();
 
-        Ok(L2Tick {
-            instrument_token: InstrumentToken(token),
-            ts_ns: 0,
-            last_price,
-            last_qty: Qty::ZERO,
-            volume,
-            oi,
-            bids,
-            asks,
-        })
+        if let Ok(quotes) = self.market_quotes(symbols) {
+            for (key, tick) in quotes {
+                let (exch, sym) = split_exchange_symbol(&key);
+                let display = format!("{exch}:{sym}");
+                token_to_symbol.insert(tick.instrument_token.0, (exch, sym));
+                initial_ticks.push((display, tick));
+            }
+        }
+
+        for raw in symbols {
+            let (req_exch, req_sym) = split_exchange_symbol(raw);
+            let already_mapped = token_to_symbol
+                .values()
+                .any(|(e, s)| e == &req_exch && s == &req_sym);
+            if !already_mapped {
+                if let Ok(resolved) = self.market_resolve(raw) {
+                    let ex = resolved.exchange.trim().to_ascii_uppercase();
+                    let sy = resolved.tradingsymbol.trim().to_ascii_uppercase();
+                    token_to_symbol.insert(
+                        resolved.instrument_token,
+                        (if ex.is_empty() { req_exch } else { ex }, sy),
+                    );
+                }
+            }
+        }
+
+        (token_to_symbol, initial_ticks)
     }
 
     /// Executes a strictly dry-run order preview (always appends `--dry-run`).
@@ -351,6 +397,59 @@ pub fn parse_json_price(value: &Value) -> Result<Price, KiteError> {
         }
     };
     Price::from_decimal_str(&raw_str).map_err(|e| KiteError::Parse(e.to_string()))
+}
+
+fn split_exchange_symbol(raw: &str) -> (String, String) {
+    let trimmed = raw.trim();
+    if let Some((ex, sym)) = trimmed.split_once(':') {
+        let ex_up = ex.trim().to_ascii_uppercase();
+        let sym_up = sym.trim().to_ascii_uppercase();
+        (
+            if ex_up.is_empty() {
+                "NSE".to_owned()
+            } else {
+                ex_up
+            },
+            sym_up,
+        )
+    } else {
+        let sym_up = trimmed.to_ascii_uppercase();
+        let inferred = if sym_up.ends_with("CE")
+            || sym_up.ends_with("PE")
+            || sym_up.ends_with("FUT")
+        {
+            "NFO"
+        } else {
+            "NSE"
+        };
+        (inferred.to_owned(), sym_up)
+    }
+}
+
+fn parse_quote_entry(entry: &Value) -> Result<L2Tick, KiteError> {
+    let token = u32::try_from(
+        parse_json_u64(&entry["instrument_token"])
+            .ok_or_else(|| KiteError::Parse("missing instrument_token".to_owned()))?,
+    )
+    .map_err(|_| KiteError::Parse("instrument_token overflow".to_owned()))?;
+
+    let last_price = parse_json_price(&entry["last_price"])?;
+    let last_qty = Qty::from_raw(parse_json_i64(&entry["last_quantity"]).unwrap_or(0));
+    let volume = parse_json_u64(&entry["volume"]).unwrap_or(0);
+    let oi = parse_json_u64(&entry["oi"]).unwrap_or(0);
+    let bids = parse_depth_side(&entry["depth"]["buy"])?;
+    let asks = parse_depth_side(&entry["depth"]["sell"])?;
+
+    Ok(L2Tick {
+        instrument_token: InstrumentToken(token),
+        ts_ns: 0,
+        last_price,
+        last_qty,
+        volume,
+        oi,
+        bids,
+        asks,
+    })
 }
 
 fn parse_depth_side(value: &Value) -> Result<[DepthLevel; 5], KiteError> {
@@ -753,21 +852,11 @@ pub fn parse_ndjson_tick(line: &str) -> Result<L2Tick, KiteError> {
 
 impl KiteAdapter {
     /// Resolves a symbol string into its instrument token via `market resolve`.
+    /// Supports both `kite 0.3.0` (`{"matches": [{...}]}`) and legacy flat objects.
     pub fn market_resolve(&self, symbol: &str) -> Result<ResolvedInstrument, KiteError> {
         validate_param("symbol", symbol)?;
         let v = self.run_checked(&["market".to_owned(), "resolve".to_owned(), symbol.to_owned()])?;
-        let token = u32::try_from(
-            v["instrument_token"]
-                .as_u64()
-                .ok_or_else(|| KiteError::Parse("missing instrument_token".to_owned()))?,
-        )
-        .map_err(|_| KiteError::Parse("instrument_token overflow".to_owned()))?;
-        Ok(ResolvedInstrument {
-            instrument_token: token,
-            exchange: v["exchange"].as_str().unwrap_or("NSE").to_owned(),
-            tradingsymbol: v["tradingsymbol"].as_str().unwrap_or(symbol).to_owned(),
-            lot_size: v["lot_size"].as_i64().unwrap_or(1),
-        })
+        parse_resolved_instrument(&v, symbol)
     }
 
     /// Fetches an option-chain snapshot via `options chain`.
@@ -846,6 +935,39 @@ impl KiteAdapter {
         }
         Ok(out)
     }
+}
+
+/// Parses a `kite --json market resolve` payload supporting both `kite 0.3.0` (`matches[0]`)
+/// and legacy flat instrument payloads.
+pub fn parse_resolved_instrument(
+    v: &Value,
+    fallback_symbol: &str,
+) -> Result<ResolvedInstrument, KiteError> {
+    let node = v
+        .get("matches")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .unwrap_or(v);
+    let token = u32::try_from(
+        parse_json_u64(&node["instrument_token"])
+            .ok_or_else(|| KiteError::Parse("missing instrument_token".to_owned()))?,
+    )
+    .map_err(|_| KiteError::Parse("instrument_token overflow".to_owned()))?;
+    let (fb_exch, fb_sym) = split_exchange_symbol(fallback_symbol);
+    Ok(ResolvedInstrument {
+        instrument_token: token,
+        exchange: node["exchange"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&fb_exch)
+            .to_owned(),
+        tradingsymbol: node["tradingsymbol"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&fb_sym)
+            .to_owned(),
+        lot_size: parse_json_i64(&node["lot_size"]).unwrap_or(1),
+    })
 }
 
 /// Parses a `kite --json options chain` payload supporting both `kite 0.3.0` (`spot`, `rows`,
@@ -1116,6 +1238,28 @@ mod tests {
         assert_eq!(days_to_expiry_from_epoch_day(dec26, "2026-12-20"), Some(1));
         assert_eq!(days_to_expiry_from_epoch_day(dec26, "invalid"), None);
         assert_eq!(days_to_expiry_from_ist("not-a-date"), 7);
+    }
+
+    #[test]
+    fn parse_resolved_instrument_supports_kite_030_matches_envelope() {
+        let v: Value = serde_json::json!({
+            "exchange": null,
+            "matches": [
+                {
+                    "exchange": "NSE",
+                    "instrument_token": 408_065,
+                    "instrument_type": "EQ",
+                    "lot_size": 1,
+                    "tradingsymbol": "INFY"
+                }
+            ],
+            "symbol": "NSE:INFY"
+        });
+        let res = parse_resolved_instrument(&v, "NSE:INFY").unwrap();
+        assert_eq!(res.instrument_token, 408_065);
+        assert_eq!(res.exchange, "NSE");
+        assert_eq!(res.tradingsymbol, "INFY");
+        assert_eq!(res.lot_size, 1);
     }
 
     #[test]

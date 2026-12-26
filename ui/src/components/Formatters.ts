@@ -1,5 +1,6 @@
 export {
   appendSparkSample,
+  buildGexRegimeSummary,
   computeAuditChart,
   computeAuditCurves,
   computeDepthMetrics,
@@ -8,6 +9,7 @@ export {
   detectBrokerCsvLabel,
   estimateNotionalPaise,
   extractTokenFromHash,
+  formatCompactInr,
   formatE4,
   formatInr,
   formatInrPaise,

@@ -76,9 +76,17 @@ export interface PaperFill {
   note?: string | null;
 }
 
+export interface TokenSymbolInfo {
+  exchange: string;
+  symbol: string;
+  display: string;
+}
+
 export interface PaperResponse {
+  demo_replay?: boolean;
   ticks: L2Tick[];
   symbol_tokens: Record<string, number>;
+  token_to_symbol?: Record<string, TokenSymbolInfo>;
   cash_paise: number;
   realized_pnl_paise: number;
   unrealized_mtm_paise: number;
@@ -162,6 +170,7 @@ export interface AuditRoundTrip {
 }
 
 export interface AuditReport {
+  is_sample?: boolean;
   total_fills: number;
   broker_format?: string | null;
   round_trip_count: number;

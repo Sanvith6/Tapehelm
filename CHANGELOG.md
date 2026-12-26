@@ -3,6 +3,20 @@
 All notable changes to **Tapehelm** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-26
+
+Live Zerodha `kite 0.3.0` production wire compatibility, guided terminal UX, and quant-display precision (`17.64 MB` single binary, `15/15` gates PASS, `138` automated tests).
+
+### Added
+- **Live Zerodha `kite 0.3.0` Wire Compatibility (`th-kite`, `th-server`, `th-cli`, `th-mock-kite`):**
+  - `doctor` parser supporting `kite 0.3.0` (`ok`, `api.ok`, `auth.access_token.present`, redacted `auth.user_id`) and mapping non-zero logged-out responses cleanly to `KiteError::MissingSession`.
+  - Zero-float `options chain` parser supporting `kite 0.3.0` `rows`/`spot` schemas, decimal-encoded `oi` (`1901380.0`), dynamic IST `days_to_expiry`, and default NSE/BSE lot sizes (`NIFTY=65`, `BANKNIFTY=30`, `FINNIFTY=60`, `MIDCPNIFTY=120`, `SENSEX=20`, `BANKEX=30`).
+  - Batch `kite --json market quote <SYMBOLS...>` startup resolution (`resolve_symbols_via_quote` + `kite 0.3.0` `matches[0]` fallback) populating `token_to_symbol` (`408065 -> NSE:INFY`) and auto-syncing the Paper Order Ticket `Symbol` + `Exchange`.
+- **Guided Terminal UX & Quant-Display Precision (`ui/`, `th-server`, `th-risk`):**
+  - Pure `BigInt` Crores formatter (`formatCompactInr`: `+₹19,315.8 Cr` with exact rupee `title` tooltips), 4-regime Spot-vs-Flip directional summary banner (`buildGexRegimeSummary`), accessible `?` KPI tooltips, explicit `Gamma (×10⁻⁶)` + `Call Θ` units, and live `/api/gex?underlying=` selector (`NIFTY`, `BANKNIFTY`, `FINNIFTY`, `SENSEX`).
+  - Paper-only WAL-audited `POST /api/risk/kill-switch/reset` (`KILL_SWITCH:RESET_PAPER`, `403` outside `PAPER_ONLY`) wired to a single canonical `TopBar` `Disarm (Paper)` control.
+  - Calm NSE market-closed L2 depth notice fitting cleanly above the fold, interactive Risk Kernel empty state (`Fire Test Order` / `Test Firewall Block` + accessible `Connect Bot / MCP` modal), and `Sample Tradebook — upload your CSV` → `Uploaded CSV` source pill.
+
 ## [0.2.2] - 2026-12-26
 
 Dual-theme UI elevation, WCAG 2.1 AA compliance, and real-browser Playwright E2E suite (`15/15` gates PASS, `131` automated tests).

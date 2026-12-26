@@ -60,6 +60,108 @@ export function formatInrSymbol(val, signed = false) {
   return `${prefix}₹${groupIndianInteger(Math.round(Math.abs(val)))}`;
 }
 
+/**
+ * Pure BigInt integer-math compact INR formatter for large rupee exposures:
+ * - >= 1 Crore (1,00,00,000): "+₹19,315.8 Cr", "-₹5,423.5 Cr"
+ * - >= 1 Lakh (1,00,000): "+₹42.5 L"
+ * - < 1 Lakh: "+₹85,400"
+ */
+export function formatCompactInr(rupees, signed = false) {
+  let rawInt = 0n;
+  if (typeof rupees === 'bigint') {
+    rawInt = rupees;
+  } else if (typeof rupees === 'string' && /^-?\d+$/.test(rupees.trim())) {
+    rawInt = BigInt(rupees.trim());
+  } else if (Number.isFinite(rupees)) {
+    rawInt = BigInt(Math.trunc(Math.round(rupees)));
+  }
+  const neg = rawInt < 0n;
+  const pos = rawInt > 0n;
+  const abs = neg ? -rawInt : rawInt;
+  const prefix = neg ? '-' : signed && pos ? '+' : '';
+
+  if (abs >= 10_000_000n) {
+    const tenthsCr = (abs * 10n + 5_000_000n) / 10_000_000n;
+    const wholeCr = Number(tenthsCr / 10n);
+    const decCr = Number(tenthsCr % 10n);
+    return `${prefix}₹${groupIndianInteger(wholeCr)}.${decCr} Cr`;
+  }
+  if (abs >= 100_000n) {
+    const tenthsL = (abs * 10n + 50_000n) / 100_000n;
+    if (tenthsL >= 1000n) {
+      return `${prefix}₹1.0 Cr`;
+    }
+    const wholeL = Number(tenthsL / 10n);
+    const decL = Number(tenthsL % 10n);
+    return `${prefix}₹${groupIndianInteger(wholeL)}.${decL} L`;
+  }
+  return `${prefix}₹${groupIndianInteger(Number(abs))}`;
+}
+
+/**
+ * Generates a directionally accurate, plain-English dealer gamma regime summary across all 4
+ * Spot-vs-Flip regimes from live GEX fields.
+ */
+export function buildGexRegimeSummary(gex) {
+  if (!gex || !Array.isArray(gex.rows) || gex.rows.length === 0) {
+    return null;
+  }
+  const netGex = gex.total_net_gex_inr ?? 0;
+  const netCompact = formatCompactInr(netGex, true);
+  const spotE4 = typeof gex.spot_price === 'number' ? gex.spot_price : 0;
+  const flipE4 =
+    typeof gex.gamma_flip_price === 'number' && gex.gamma_flip_price > 0
+      ? gex.gamma_flip_price
+      : null;
+  const support =
+    Array.isArray(gex.top_put_wall) && gex.top_put_wall[0]
+      ? formatInrSymbol(Math.round(gex.top_put_wall[0] / 10000))
+      : null;
+  const resistance =
+    Array.isArray(gex.top_call_wall) && gex.top_call_wall[0]
+      ? formatInrSymbol(Math.round(gex.top_call_wall[0] / 10000))
+      : null;
+  const flip = flipE4 !== null ? formatInrSymbol(Math.round(flipE4 / 10000)) : null;
+
+  // Case 1: Unbounded (single-signed regime, gamma_flip == null)
+  if (flipE4 === null || flip === null) {
+    if (netGex >= 0) {
+      const bounds =
+        support && resistance ? ` between ${support} Support and ${resistance} Resistance` : '';
+      return `Long Gamma (${netCompact}): Single-signed positive dealer gamma — dealers hedge against price swings, favoring range-bound pinning${bounds}.`;
+    }
+    const bounds =
+      support && resistance ? ` across ${support} Support and ${resistance} Resistance` : '';
+    return `Short Gamma (${netCompact}): Single-signed negative dealer gamma — dealers amplify directional swings${bounds}.`;
+  }
+
+  // Case 2: Net GEX >= 0 and Spot >= Gamma Flip
+  if (netGex >= 0 && spotE4 >= flipE4) {
+    const bounds =
+      support && resistance ? ` between ${support} Support and ${resistance} Resistance` : '';
+    return `Long Gamma (${netCompact}): Spot is above ${flip} Flip — dealers hedge against moves, favoring range-bound action${bounds}. Volatility expands if Spot breaks below ${flip}.`;
+  }
+
+  // Case 3: Net GEX >= 0 and Spot < Gamma Flip (Transitional)
+  if (netGex >= 0 && spotE4 < flipE4) {
+    const supPart = support ? ` toward ${support} Support` : '';
+    const resPart = resistance ? ` toward ${resistance} Resistance` : '';
+    return `Transitional Gamma (${netCompact} net, Spot below ${flip} Flip): Expect wider swings below Flip${supPart}; reclaiming above ${flip} enters the stabilizing Long Gamma zone${resPart}.`;
+  }
+
+  // Case 4a: Net GEX < 0 and Spot < Gamma Flip
+  if (spotE4 < flipE4) {
+    const bounds =
+      support && resistance ? ` between ${support} Support and ${resistance} Resistance` : '';
+    return `Short Gamma (${netCompact}): Spot is below ${flip} Flip — dealers amplify directional moves${bounds}. Reclaiming above ${flip} stabilizes volatility.`;
+  }
+
+  // Case 4b: Net GEX < 0 and Spot >= Gamma Flip
+  const bounds =
+    support && resistance ? ` beyond ${support} Support or ${resistance} Resistance` : '';
+  return `Short Gamma (${netCompact}): Net dealer exposure is short gamma near ${flip} Flip — watch for wider swings${bounds}.`;
+}
+
 /** Fixed-point e4 price formatter (15204500 -> "1520.45"). */
 export function formatE4(raw) {
   const neg = raw < 0;

@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   appendSparkSample,
+  buildGexRegimeSummary,
   computeAuditChart,
   computeAuditCurves,
   computeDepthMetrics,
@@ -14,6 +15,7 @@ import {
   detectBrokerCsvLabel,
   estimateNotionalPaise,
   extractTokenFromHash,
+  formatCompactInr,
   formatE4,
   formatInr,
   formatInrPaise,
@@ -211,4 +213,87 @@ test('detectBrokerCsvLabel identifies Zerodha, Dhan, Fyers, and Upstox formats',
     'ZERODHA CONSOLE',
   );
   assert.equal(detectBrokerCsvLabel(null, 'scrip_code,trade_num,side,qty,price'), 'UPSTOX');
+});
+
+test('formatCompactInr and buildGexRegimeSummary cover all 4 Spot-vs-Flip regimes accurately', () => {
+  assert.equal(formatCompactInr(193_157_924_900, true), '+₹19,315.8 Cr');
+  assert.equal(formatCompactInr(-54_235_076_048, true), '-₹5,423.5 Cr');
+  assert.equal(formatCompactInr(4_250_000, true), '+₹42.5 L');
+  assert.equal(formatCompactInr(85_400, true), '+₹85,400');
+  assert.equal(formatCompactInr(0, true), '₹0');
+
+  // Case 1: gamma_flip == null (unbounded single-signed Long & Short Gamma)
+  const unboundedLong = buildGexRegimeSummary({
+    spot_price: 252_804_000,
+    total_net_gex_inr: 120_000_000_000,
+    gamma_flip_price: null,
+    top_put_wall: [250_000_000, 5_000_000],
+    top_call_wall: [255_000_000, 8_000_000],
+    rows: [{}],
+  });
+  assert.match(unboundedLong, /^Long Gamma \(\+₹12,000\.0 Cr\): Single-signed positive/);
+  assert.doesNotMatch(unboundedLong, /Flip/);
+
+  const unboundedShort = buildGexRegimeSummary({
+    spot_price: 252_804_000,
+    total_net_gex_inr: -45_000_000_000,
+    gamma_flip_price: null,
+    top_put_wall: [250_000_000, 5_000_000],
+    top_call_wall: [255_000_000, 8_000_000],
+    rows: [{}],
+  });
+  assert.match(unboundedShort, /^Short Gamma \(-₹4,500\.0 Cr\): Single-signed negative/);
+  assert.doesNotMatch(unboundedShort, /Flip/);
+
+  // Case 2: net_gex >= 0 AND spot >= gamma_flip
+  const longAboveFlip = buildGexRegimeSummary({
+    spot_price: 254_500_000,
+    total_net_gex_inr: 193_157_924_900,
+    gamma_flip_price: 253_864_200,
+    top_put_wall: [250_000_000, 5_000_000],
+    top_call_wall: [255_000_000, 8_000_000],
+    rows: [{}],
+  });
+  assert.match(longAboveFlip, /^Long Gamma \(\+₹19,315\.8 Cr\): Spot is above ₹25,386 Flip/);
+  assert.match(longAboveFlip, /breaks below ₹25,386/);
+
+  // Case 3: Exact live NIFTY case — net_gex > 0 AND spot (25,280.40) < flip (25,386.42)
+  const transitional = buildGexRegimeSummary({
+    spot_price: 252_804_000,
+    total_net_gex_inr: 193_157_924_900,
+    gamma_flip_price: 253_864_200,
+    top_put_wall: [250_000_000, 5_000_000],
+    top_call_wall: [255_000_000, 8_000_000],
+    rows: [{}],
+  });
+  assert.match(
+    transitional,
+    /^Transitional Gamma \(\+₹19,315\.8 Cr net, Spot below ₹25,386 Flip\):/,
+  );
+  assert.match(transitional, /reclaiming above ₹25,386 enters the stabilizing Long Gamma zone/);
+
+  // Case 4a & 4b: net_gex < 0 (spot < flip and spot >= flip)
+  const shortBelowFlip = buildGexRegimeSummary({
+    spot_price: 249_500_000,
+    total_net_gex_inr: -54_235_076_048,
+    gamma_flip_price: 251_000_000,
+    top_put_wall: [248_000_000, 4_000_000],
+    top_call_wall: [252_000_000, 6_000_000],
+    rows: [{}],
+  });
+  assert.match(shortBelowFlip, /^Short Gamma \(-₹5,423\.5 Cr\): Spot is below ₹25,100 Flip/);
+  assert.match(shortBelowFlip, /Reclaiming above ₹25,100 stabilizes volatility/);
+
+  const shortAboveFlip = buildGexRegimeSummary({
+    spot_price: 251_500_000,
+    total_net_gex_inr: -54_235_076_048,
+    gamma_flip_price: 251_000_000,
+    top_put_wall: [248_000_000, 4_000_000],
+    top_call_wall: [252_000_000, 6_000_000],
+    rows: [{}],
+  });
+  assert.match(
+    shortAboveFlip,
+    /^Short Gamma \(-₹5,423\.5 Cr\): Net dealer exposure is short gamma near ₹25,100 Flip/,
+  );
 });

@@ -23,6 +23,8 @@ import {
 
 interface L2WorkspaceProps {
   paper: PaperResponse | null;
+  selectedBookToken: number | null;
+  onSelectBookToken: (tok: number) => void;
   priceHistory: Record<string, SparkSample[]>;
   killSwitchTripped: boolean;
   maxDailyLossPaise: number;
@@ -74,39 +76,66 @@ export function L2Workspace(props: L2WorkspaceProps) {
   const [editLimit, setEditLimit] = useState('');
   const [editTrigger, setEditTrigger] = useState('');
 
-  const availableSymbols = useMemo(() => {
-    const out: string[] = [];
-    const tickTokens = new Set<number>((paper?.ticks ?? []).map((t) => t.instrument_token));
-    const seen = new Set<number>();
+  const availableBooks = useMemo(() => {
+    const ticks = paper?.ticks ?? [];
+    const revSym = new Map<number, string>();
     for (const [sym, tok] of Object.entries(paper?.symbol_tokens ?? {})) {
-      if (tickTokens.has(tok)) {
-        out.push(sym);
-        seen.add(tok);
-      }
+      revSym.set(tok, sym);
     }
-    for (const tok of tickTokens) {
-      if (!seen.has(tok)) {
-        out.push(String(tok));
+    return ticks.map((t) => {
+      const tok = t.instrument_token;
+      const meta = paper?.token_to_symbol?.[String(tok)];
+      if (meta) {
+        return {
+          token: tok,
+          symbol: meta.symbol,
+          exchange: meta.exchange,
+          display: paper?.demo_replay ? meta.symbol : meta.display,
+        };
       }
-    }
-    return out;
+      const fallbackSym = revSym.get(tok);
+      if (fallbackSym) {
+        const ex =
+          fallbackSym.endsWith('CE') || fallbackSym.endsWith('PE') || fallbackSym.endsWith('FUT')
+            ? 'NFO'
+            : 'NSE';
+        return {
+          token: tok,
+          symbol: fallbackSym,
+          exchange: ex,
+          display: paper?.demo_replay ? fallbackSym : `${ex}:${fallbackSym}`,
+        };
+      }
+      const raw = String(tok);
+      return { token: tok, symbol: raw, exchange: 'NSE', display: raw };
+    });
   }, [paper]);
 
-  const activeSymbol = availableSymbols.includes(props.symbol)
-    ? props.symbol
-    : availableSymbols[0] ?? props.symbol;
+  const activeBook = useMemo(() => {
+    if (availableBooks.length === 0) return null;
+    if (props.selectedBookToken !== null) {
+      const found = availableBooks.find((b) => b.token === props.selectedBookToken);
+      if (found) return found;
+    }
+    return availableBooks[0];
+  }, [availableBooks, props.selectedBookToken]);
+
+  const activeSymbol = activeBook?.display ?? props.symbol;
 
   const activeTick = useMemo(() => {
     const ticks = paper?.ticks ?? [];
     if (ticks.length === 0) return null;
-    const mappedTok = paper?.symbol_tokens?.[activeSymbol];
-    if (mappedTok !== undefined) {
-      return ticks.find((t) => t.instrument_token === mappedTok) ?? ticks[0];
+    if (activeBook) {
+      return ticks.find((t) => t.instrument_token === activeBook.token) ?? ticks[0];
     }
-    return ticks.find((t) => String(t.instrument_token) === activeSymbol) ?? ticks[0];
-  }, [paper, activeSymbol]);
+    return ticks[0];
+  }, [paper, activeBook]);
 
-  const activeSamples = props.priceHistory[activeSymbol];
+  const activeSamples = activeTick
+    ? props.priceHistory[String(activeTick.instrument_token)] ??
+      props.priceHistory[activeSymbol] ??
+      props.priceHistory[activeBook?.symbol ?? '']
+    : props.priceHistory[activeSymbol];
   const syncedSamples = useMemo(() => {
     return syncSamplesWithTick(activeSamples ?? [], activeTick, 120);
   }, [activeSamples, activeTick]);
@@ -132,6 +161,13 @@ export function L2Workspace(props: L2WorkspaceProps) {
   const depth = useMemo(() => {
     return computeDepthMetrics(activeTick?.bids ?? [], activeTick?.asks ?? []);
   }, [activeTick]);
+
+  const isLiveMarketClosed = useMemo(() => {
+    if (!paper || paper.demo_replay || !activeTick) return false;
+    const bidsZero = (activeTick.bids ?? []).every((b) => b.price === 0 && b.quantity === 0);
+    const asksZero = (activeTick.asks ?? []).every((a) => a.price === 0 && a.quantity === 0);
+    return bidsZero && asksZero;
+  }, [paper, activeTick]);
 
   const markMap = useMemo(() => {
     const m = new Map<number, number>();
@@ -223,16 +259,21 @@ export function L2Workspace(props: L2WorkspaceProps) {
         <section className="th-panel">
           <div className="th-panel-header">
             <div className="flex items-center gap-2.5 min-w-0">
-              {availableSymbols.length > 0 ? (
+              {availableBooks.length > 0 ? (
                 <select
                   aria-label="Active symbol"
-                  value={activeSymbol}
-                  onChange={(e) => props.setSymbol(e.target.value)}
-                  className="th-select font-mono-num font-semibold !h-[28px] !py-0 !w-auto max-w-[180px]"
+                  value={String(activeBook?.token ?? availableBooks[0].token)}
+                  onChange={(e) => {
+                    const tok = Number.parseInt(e.target.value, 10);
+                    if (Number.isFinite(tok)) {
+                      props.onSelectBookToken(tok);
+                    }
+                  }}
+                  className="th-select font-mono-num font-semibold !h-[28px] !py-0 !w-auto max-w-[196px]"
                 >
-                  {availableSymbols.map((s) => (
-                    <option key={s} value={s}>
-                      {s}
+                  {availableBooks.map((b) => (
+                    <option key={b.token} value={String(b.token)}>
+                      {b.display}
                     </option>
                   ))}
                 </select>
@@ -265,10 +306,14 @@ export function L2Workspace(props: L2WorkspaceProps) {
             </div>
           </div>
 
-          <div className="th-panel-body">
+          <div className={`th-panel-body ${isLiveMarketClosed ? '!gap-2.5 !py-2.5' : ''}`}>
             {/* TradingView-Style Intraday LTP + Running VWAP Chart */}
-            <div className="th-chart-well">
-              <div className="flex items-center justify-between gap-2 text-[12px] mb-1.5 flex-wrap">
+            <div className={`th-chart-well ${isLiveMarketClosed ? '!py-1.5 !px-2.5' : ''}`}>
+              <div
+                className={`flex items-center justify-between gap-2 text-[12px] flex-wrap ${
+                  isLiveMarketClosed ? 'mb-1' : 'mb-1.5'
+                }`}
+              >
                 <div className="flex items-center gap-3 font-mono-num">
                   <span
                     className="inline-flex items-center gap-1.5 font-medium"
@@ -300,7 +345,9 @@ export function L2Workspace(props: L2WorkspaceProps) {
 
               <svg
                 viewBox="0 0 468 138"
-                className="w-full h-[126px] block select-none"
+                className={`w-full block select-none ${
+                  isLiveMarketClosed ? 'h-[112px]' : 'h-[126px]'
+                }`}
                 role="img"
                 aria-label={`Intraday LTP and VWAP chart for ${activeSymbol}`}
                 onMouseLeave={() => setHoverIdx(null)}
@@ -447,112 +494,141 @@ export function L2Workspace(props: L2WorkspaceProps) {
               </svg>
             </div>
 
-            {/* Slim Spread & Bid/Ask Liquidity Imbalance Strip */}
-            <div className="flex flex-col gap-1.5">
-              <div className="flex items-center justify-between text-[12px] font-mono-num">
-                <span style={{ color: 'var(--bid-fg)' }}>
-                  {depth.bidSharePct}% ({groupIndianInteger(depth.totalBidQty)})
-                </span>
-                <span style={{ color: 'var(--text-secondary)' }}>
-                  Spread{' '}
-                  <strong style={{ color: 'var(--text-primary)' }}>
-                    {depth.spreadE4 !== null ? `₹${formatE4(depth.spreadE4)}` : '—'}
-                  </strong>
-                  {depth.spreadBps !== null ? ` · ${depth.spreadBps} bps` : ''}
-                </span>
-                <span style={{ color: 'var(--ask-fg)' }}>
-                  ({groupIndianInteger(depth.totalAskQty)}) {depth.askSharePct}%
-                </span>
-              </div>
+            {isLiveMarketClosed && activeTick ? (
               <div
-                className="h-1.5 w-full rounded-full overflow-hidden flex"
-                style={{ background: 'var(--bg-elevated)' }}
+                className="rounded-md px-3 py-2 text-[12px] leading-snug border flex items-start gap-2"
+                style={{
+                  background: 'var(--bg-elevated)',
+                  borderColor: 'var(--border-hairline)',
+                  color: 'var(--text-secondary)',
+                }}
+                role="status"
               >
-                <div
-                  style={{
-                    width: `${depth.bidSharePct}%`,
-                    background: 'var(--bid-fg)',
-                    opacity: 0.82,
-                  }}
-                />
-                <div
-                  style={{
-                    width: `${depth.askSharePct}%`,
-                    background: 'var(--ask-fg)',
-                    opacity: 0.82,
-                  }}
-                />
+                <span className="mt-0.5 shrink-0" style={{ color: 'var(--vwap-fg)' }}>
+                  <IconActivity size={15} />
+                </span>
+                <span>
+                  NSE market closed — showing last traded price{' '}
+                  <strong className="font-mono-num" style={{ color: 'var(--text-primary)' }}>
+                    {formatPriceE4Inr(activeTick.last_price)}
+                  </strong>
+                  . Live 5-level depth streams 09:15–15:30 IST, or restart with{' '}
+                  <code className="font-mono-num" style={{ color: 'var(--text-primary)' }}>
+                    --demo-replay
+                  </code>{' '}
+                  to simulate active ticks.
+                </span>
               </div>
-            </div>
+            ) : (
+              <>
+                {/* Slim Spread & Bid/Ask Liquidity Imbalance Strip */}
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between text-[12px] font-mono-num">
+                    <span style={{ color: 'var(--bid-fg)' }}>
+                      {depth.bidSharePct}% ({groupIndianInteger(depth.totalBidQty)})
+                    </span>
+                    <span style={{ color: 'var(--text-secondary)' }}>
+                      Spread{' '}
+                      <strong style={{ color: 'var(--text-primary)' }}>
+                        {depth.spreadE4 !== null ? `₹${formatE4(depth.spreadE4)}` : '—'}
+                      </strong>
+                      {depth.spreadBps !== null ? ` · ${depth.spreadBps} bps` : ''}
+                    </span>
+                    <span style={{ color: 'var(--ask-fg)' }}>
+                      ({groupIndianInteger(depth.totalAskQty)}) {depth.askSharePct}%
+                    </span>
+                  </div>
+                  <div
+                    className="h-1.5 w-full rounded-full overflow-hidden flex"
+                    style={{ background: 'var(--bg-elevated)' }}
+                  >
+                    <div
+                      style={{
+                        width: `${depth.bidSharePct}%`,
+                        background: 'var(--bid-fg)',
+                        opacity: 0.82,
+                      }}
+                    />
+                    <div
+                      style={{
+                        width: `${depth.askSharePct}%`,
+                        background: 'var(--ask-fg)',
+                        opacity: 0.82,
+                      }}
+                    />
+                  </div>
+                </div>
 
-            {/* 5-Level Proportional Depth Ladder */}
-            <div className="th-depth-grid">
-              <div>
-                <div className="th-depth-head">
-                  <span>Qty (Ord)</span>
-                  <span>Bid ₹</span>
-                </div>
-                <div className="flex flex-col gap-0.5 mt-1">
-                  {depth.bidRows.map((b, i) => {
-                    const pStr = formatE4(b.price);
-                    return (
-                      <button
-                        key={`bid-${i}`}
-                        type="button"
-                        onClick={() => b.price > 0 && props.onPickDepthPrice(pStr)}
-                        className="th-depth-row"
-                        title={`Use ₹${pStr} as Limit Price`}
-                      >
-                        <span className="th-depth-bar-bid" style={{ width: `${b.widthPct}%` }} />
-                        <span className="th-depth-cell" style={{ color: 'var(--text-secondary)' }}>
-                          {groupIndianInteger(b.quantity)}{' '}
-                          <span style={{ color: 'var(--text-muted)' }}>({b.orders})</span>
-                        </span>
-                        <span
-                          className="th-depth-cell font-medium"
-                          style={{ color: 'var(--bid-fg)' }}
-                        >
-                          {pStr}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
+                {/* 5-Level Proportional Depth Ladder */}
+                <div className="th-depth-grid">
+                  <div>
+                    <div className="th-depth-head">
+                      <span>Qty (Ord)</span>
+                      <span>Bid ₹</span>
+                    </div>
+                    <div className="flex flex-col gap-0.5 mt-1">
+                      {depth.bidRows.map((b, i) => {
+                        const pStr = formatE4(b.price);
+                        return (
+                          <button
+                            key={`bid-${i}`}
+                            type="button"
+                            onClick={() => b.price > 0 && props.onPickDepthPrice(pStr)}
+                            className="th-depth-row"
+                            title={`Use ₹${pStr} as Limit Price`}
+                          >
+                            <span className="th-depth-bar-bid" style={{ width: `${b.widthPct}%` }} />
+                            <span className="th-depth-cell" style={{ color: 'var(--text-secondary)' }}>
+                              {groupIndianInteger(b.quantity)}{' '}
+                              <span style={{ color: 'var(--text-muted)' }}>({b.orders})</span>
+                            </span>
+                            <span
+                              className="th-depth-cell font-medium"
+                              style={{ color: 'var(--bid-fg)' }}
+                            >
+                              {pStr}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
 
-              <div>
-                <div className="th-depth-head">
-                  <span>Ask ₹</span>
-                  <span>Qty (Ord)</span>
+                  <div>
+                    <div className="th-depth-head">
+                      <span>Ask ₹</span>
+                      <span>Qty (Ord)</span>
+                    </div>
+                    <div className="flex flex-col gap-0.5 mt-1">
+                      {depth.askRows.map((a, i) => {
+                        const pStr = formatE4(a.price);
+                        return (
+                          <button
+                            key={`ask-${i}`}
+                            type="button"
+                            onClick={() => a.price > 0 && props.onPickDepthPrice(pStr)}
+                            className="th-depth-row"
+                            title={`Use ₹${pStr} as Limit Price`}
+                          >
+                            <span className="th-depth-bar-ask" style={{ width: `${a.widthPct}%` }} />
+                            <span
+                              className="th-depth-cell font-medium"
+                              style={{ color: 'var(--ask-fg)' }}
+                            >
+                              {pStr}
+                            </span>
+                            <span className="th-depth-cell" style={{ color: 'var(--text-secondary)' }}>
+                              {groupIndianInteger(a.quantity)}{' '}
+                              <span style={{ color: 'var(--text-muted)' }}>({a.orders})</span>
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                 </div>
-                <div className="flex flex-col gap-0.5 mt-1">
-                  {depth.askRows.map((a, i) => {
-                    const pStr = formatE4(a.price);
-                    return (
-                      <button
-                        key={`ask-${i}`}
-                        type="button"
-                        onClick={() => a.price > 0 && props.onPickDepthPrice(pStr)}
-                        className="th-depth-row"
-                        title={`Use ₹${pStr} as Limit Price`}
-                      >
-                        <span className="th-depth-bar-ask" style={{ width: `${a.widthPct}%` }} />
-                        <span
-                          className="th-depth-cell font-medium"
-                          style={{ color: 'var(--ask-fg)' }}
-                        >
-                          {pStr}
-                        </span>
-                        <span className="th-depth-cell" style={{ color: 'var(--text-secondary)' }}>
-                          {groupIndianInteger(a.quantity)}{' '}
-                          <span style={{ color: 'var(--text-muted)' }}>({a.orders})</span>
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
+              </>
+            )}
 
             {activeTick && (
               <div

@@ -108,11 +108,23 @@ export function AuditWorkspace({
         </div>
       )}
 
-      {/* Clean Header Bar: Broker Pill + Upload CSV */}
+      {/* Clean Header Bar: Broker Pill + Sample/Uploaded Source Pill + Upload CSV */}
       <div className="th-panel px-4 py-2.5 flex flex-row items-center justify-between gap-3 flex-wrap">
         <div className="flex items-center gap-2.5 flex-wrap">
           <h2 className="th-panel-title">Tradebook Autopsy</h2>
           <span className="th-badge">{brokerLabel}</span>
+          {uploadedBrokerHint !== null ? (
+            <span className="th-badge th-badge-bid">Uploaded CSV</span>
+          ) : (
+            audit?.is_sample && (
+              <span
+                className="th-badge th-badge-info"
+                title="Showing the bundled sample tradebook fixture. Upload your own Zerodha, Dhan, Fyers, or Upstox CSV on the right."
+              >
+                Sample Tradebook — upload your CSV
+              </span>
+            )
+          )}
           {audit && (
             <span className="text-[12px] font-mono-num" style={{ color: 'var(--text-muted)' }}>
               {groupIndianInteger(audit.total_fills)} fills ·{' '}

@@ -23,7 +23,9 @@ const MAX_ORDER_NOTE_CHARS: usize = 160;
 
 /// Durable WAL `SessionMarker` note written when the manual kill switch is latched.
 pub const KILL_SWITCH_LATCHED_MARKER: &str = "KILL_SWITCH:LATCHED";
-/// Durable WAL `SessionMarker` note for explicit future reset support.
+/// Durable WAL `SessionMarker` note for explicit paper-only reset.
+pub const KILL_SWITCH_RESET_PAPER_MARKER: &str = "KILL_SWITCH:RESET_PAPER";
+/// Legacy durable WAL `SessionMarker` note recognized during replay.
 pub const KILL_SWITCH_RESET_MARKER: &str = "KILL_SWITCH:RESET";
 
 /// Recorded risk evaluation verdict for the live AI Risk Kernel feed.
@@ -188,10 +190,14 @@ pub struct EngineState {
     pub audit_config: AuditConfig,
     /// Latest mark prices keyed by token.
     pub marks: BTreeMap<InstrumentToken, Price>,
+    /// Mapping from numeric instrument token to `(exchange, tradingsymbol)` (e.g. `408065 -> ("NSE", "INFY")`).
+    pub token_to_symbol: std::collections::HashMap<u32, (String, String)>,
     /// Mapping between token and symbol name.
     pub token_symbols: BTreeMap<InstrumentToken, String>,
     /// Reverse mapping between symbol and token.
     pub symbol_tokens: BTreeMap<String, InstrumentToken>,
+    /// Whether `cached_audit` was preloaded from the bundled sample tradebook fixture.
+    pub audit_is_sample: bool,
     /// Active resting paper orders (`LIMIT`, `SL`, `SL-M`, `TRAILING_SL`).
     pub open_orders: Vec<OpenPaperOrder>,
     /// Recently cancelled paper orders (newest first, bounded to `MAX_RECENT_FILLS`).
@@ -275,8 +281,10 @@ impl EngineState {
             underlying,
             audit_config: AuditConfig::default(),
             marks: BTreeMap::new(),
+            token_to_symbol: std::collections::HashMap::new(),
             token_symbols: BTreeMap::new(),
             symbol_tokens: BTreeMap::new(),
+            audit_is_sample: false,
             open_orders: Vec::new(),
             cancelled_orders: VecDeque::new(),
             recent_fills: VecDeque::new(),
@@ -306,15 +314,82 @@ impl EngineState {
         Ok(seq)
     }
 
+    /// Disarms the manual kill switch ONLY in `PaperOnly` mode and appends an auditable
+    /// `KILL_SWITCH:RESET_PAPER` marker to the WAL so the audit trail remains tamper-evident.
+    pub fn reset_paper_kill_switch(&mut self) -> Result<u64, String> {
+        if !matches!(self.mode, ExecutionMode::PaperOnly) {
+            return Err("kill-switch reset is strictly restricted to PAPER_ONLY mode".to_owned());
+        }
+        self.risk.reset_manual_kill_switch();
+        let now_ns = self.clock.now_ns();
+        let seq = self
+            .wal
+            .append_at(
+                now_ns,
+                &Event::SessionMarker {
+                    note: KILL_SWITCH_RESET_PAPER_MARKER.to_owned(),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        self.wal.flush_and_sync().map_err(|e| e.to_string())?;
+        Ok(seq)
+    }
+
+    /// Registers an explicit `instrument_token -> (exchange, tradingsymbol)` mapping.
+    pub fn register_token_symbol(
+        &mut self,
+        token: InstrumentToken,
+        exchange: &str,
+        symbol: &str,
+    ) {
+        let (exch, sym) = if let Some((pfx, rest)) = symbol.trim().split_once(':') {
+            (
+                pfx.trim().to_ascii_uppercase(),
+                rest.trim().to_ascii_uppercase(),
+            )
+        } else {
+            (
+                exchange.trim().to_ascii_uppercase(),
+                symbol.trim().to_ascii_uppercase(),
+            )
+        };
+        if sym.is_empty() {
+            return;
+        }
+        let clean_exch = if exch.is_empty() {
+            if sym.ends_with("CE") || sym.ends_with("PE") || sym.ends_with("FUT") {
+                "NFO".to_owned()
+            } else {
+                "NSE".to_owned()
+            }
+        } else {
+            exch
+        };
+        self.token_to_symbol
+            .insert(token.0, (clean_exch, sym.clone()));
+        self.token_symbols.insert(token, sym.clone());
+        self.symbol_tokens.insert(sym, token);
+    }
+
     /// Ingests a live or replayed `L2Tick`, updates book + marks, appends to WAL,
     /// and updates/triggers any resting paper orders on this instrument.
     pub fn ingest_tick(&mut self, symbol: Option<&str>, tick: L2Tick) {
         self.marks.insert(tick.instrument_token, tick.last_price);
-        if let Some(sym) = symbol {
-            self.token_symbols
-                .insert(tick.instrument_token, sym.to_owned());
-            self.symbol_tokens
-                .insert(sym.to_owned(), tick.instrument_token);
+        if let Some(raw) = symbol {
+            if let Some((exch, sym)) = raw.trim().split_once(':') {
+                self.register_token_symbol(tick.instrument_token, exch, sym);
+            } else {
+                let existing_exch = self
+                    .token_to_symbol
+                    .get(&tick.instrument_token.0)
+                    .map(|(e, _)| e.clone())
+                    .unwrap_or_default();
+                self.register_token_symbol(tick.instrument_token, &existing_exch, raw);
+            }
+        } else if let Some((_exch, sym)) = self.token_to_symbol.get(&tick.instrument_token.0).cloned()
+        {
+            self.token_symbols.insert(tick.instrument_token, sym.clone());
+            self.symbol_tokens.insert(sym, tick.instrument_token);
         }
         self.matcher.update_tick(tick);
         let _ = self.wal.append_at(tick.ts_ns, &Event::Tick(tick));
@@ -539,6 +614,17 @@ impl EngineState {
             .to_ascii_uppercase();
         let clean_note = sanitize_note(meta.note.as_deref());
 
+        let (exchange, symbol) = if let Some((pfx, rest)) = symbol.trim().split_once(':') {
+            let ex = if pfx.trim().is_empty() {
+                exchange
+            } else {
+                pfx.trim().to_ascii_uppercase()
+            };
+            (ex, rest.trim().to_ascii_uppercase())
+        } else {
+            (exchange, symbol.trim().to_owned())
+        };
+
         let t0 = Instant::now();
         let now_ns = self.clock.now_ns();
 
@@ -546,6 +632,19 @@ impl EngineState {
             .symbol_tokens
             .get(symbol.as_str())
             .copied()
+            .or_else(|| {
+                self.token_to_symbol
+                    .iter()
+                    .find(|(_, (ex, sy))| {
+                        sy.eq_ignore_ascii_case(&symbol) && ex.eq_ignore_ascii_case(&exchange)
+                    })
+                    .or_else(|| {
+                        self.token_to_symbol
+                            .iter()
+                            .find(|(_, (_, sy))| sy.eq_ignore_ascii_case(&symbol))
+                    })
+                    .map(|(&tok, _)| InstrumentToken(tok))
+            })
             .or_else(|| self.matcher.iter_books().next().map(|(tok, _)| *tok))
             .ok_or_else(|| format!("no L2 liquidity cached for symbol '{symbol}'"))?;
         let mark_price = self.marks.get(&token).copied().unwrap_or(Price::ZERO);
@@ -1061,7 +1160,7 @@ fn wal_has_latched_kill_switch(path: &std::path::Path) -> bool {
         if let Event::SessionMarker { note } = rec.event {
             if note == KILL_SWITCH_LATCHED_MARKER {
                 latched = true;
-            } else if note == KILL_SWITCH_RESET_MARKER {
+            } else if note == KILL_SWITCH_RESET_MARKER || note == KILL_SWITCH_RESET_PAPER_MARKER {
                 latched = false;
             }
         }

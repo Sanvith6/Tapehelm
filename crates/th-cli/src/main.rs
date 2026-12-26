@@ -1322,8 +1322,14 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
     engine.audit_config.max_daily_loss_paise = max_daily_loss_inr.max(1).saturating_mul(100);
 
     if let Some(path) = csv_path {
+        let is_sample = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("sample_console_tradebook.csv"))
+            .unwrap_or(false);
         let fills = parse_console_csv(&path).map_err(|e| e.to_string())?;
         engine.cached_audit = Some(run_audit(&fills, engine.audit_config));
+        engine.audit_is_sample = is_sample;
     }
 
     // Seed initial tick immediately only in demo mode so L2 view is populated on first paint.
@@ -1340,11 +1346,12 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
         Vec::new()
     };
     if let Some(first) = demo_ticks.first() {
-        engine.ingest_tick(Some("NIFTY26DECCE"), *first);
+        engine.register_token_symbol(first.instrument_token, "NFO", "NIFTY26DECCE");
+        engine.ingest_tick(Some("NFO:NIFTY26DECCE"), *first);
     }
 
     // Spawn live stream upfront (strictly READ_ONLY feed; never invokes --confirm or POST /orders).
-    let mut live_kite_stream: Option<(StreamHandle, std::collections::BTreeMap<u32, String>)> = None;
+    let mut live_kite_stream: Option<(StreamHandle, th_kite::TokenSymbolMap)> = None;
     let mut live_dhan_stream: Option<DhanStreamHandle> = None;
     if !use_demo {
         if broker == "dhan" {
@@ -1352,15 +1359,16 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
             live_dhan_stream =
                 Some(DhanStreamHandle::spawn(dhan, &symbols, 1_024).map_err(|e| e.to_string())?);
         } else {
-            let mut token_names = std::collections::BTreeMap::new();
-            for sym in &symbols {
-                if let Ok(resolved) = engine.kite.market_resolve(sym) {
-                    token_names.insert(resolved.instrument_token, resolved.tradingsymbol);
-                }
+            let (token_to_symbol, initial_ticks) = engine.kite.resolve_symbols_via_quote(&symbols);
+            for (&tok, (exch, sym)) in &token_to_symbol {
+                engine.register_token_symbol(th_core::InstrumentToken(tok), exch, sym);
+            }
+            for (display, tick) in initial_ticks {
+                engine.ingest_tick(Some(&display), tick);
             }
             let handle = StreamHandle::spawn(kite_bin, ExecutionMode::ReadOnly, &symbols, 1_024)
                 .map_err(|e| e.to_string())?;
-            live_kite_stream = Some((handle, token_names));
+            live_kite_stream = Some((handle, token_to_symbol));
         }
     }
 
@@ -1438,7 +1446,7 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
                 }
                 handle.stop();
             }));
-        } else if let Some((mut handle, token_names)) = live_kite_stream.take() {
+        } else if let Some((mut handle, token_to_symbol)) = live_kite_stream.take() {
             stream_killer = Some(handle.kill_handle());
             let eng = Arc::clone(&shared_engine);
             let tx = events_tx.clone();
@@ -1447,10 +1455,11 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
                 while !stop_c.load(Ordering::Relaxed) {
                     match handle.recv_tick() {
                         Some(tick) => {
-                            let sym_name =
-                                token_names.get(&tick.instrument_token.0).map(String::as_str);
+                            let display = token_to_symbol
+                                .get(&tick.instrument_token.0)
+                                .map(|(exch, sym)| format!("{exch}:{sym}"));
                             if let Ok(mut g) = eng.lock() {
-                                g.ingest_tick(sym_name, tick);
+                                g.ingest_tick(display.as_deref(), tick);
                             }
                             let _ = tx.send(
                                 json!({

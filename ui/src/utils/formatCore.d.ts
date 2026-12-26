@@ -104,6 +104,15 @@ export function formatPaise(paise: number): string;
 export function formatInrPaise(paise: number, signed?: boolean): string;
 export function formatInr(val: number): string;
 export function formatInrSymbol(val: number, signed?: boolean): string;
+export function formatCompactInr(rupees: number | bigint | string, signed?: boolean): string;
+export function buildGexRegimeSummary(gex: {
+  spot_price?: number;
+  total_net_gex_inr?: number;
+  gamma_flip_price?: number | null;
+  top_call_wall?: [number, number] | null;
+  top_put_wall?: [number, number] | null;
+  rows?: unknown[];
+} | null): string | null;
 export function formatE4(raw: number): string;
 export function formatPriceE4Inr(raw: number, signed?: boolean): string;
 export function formatLatencyNs(ns: number): string;

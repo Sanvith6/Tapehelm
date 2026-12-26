@@ -35,6 +35,8 @@ export default function App() {
   const [paper, setPaper] = useState<PaperResponse | null>(null);
   const [risk, setRisk] = useState<RiskFeedResponse | null>(null);
   const [gex, setGex] = useState<GexResponse | null>(null);
+  const [gexUnderlying, setGexUnderlying] = useState<string>('NIFTY');
+  const gexUnderlyingRef = useRef<string>('NIFTY');
   const [audit, setAudit] = useState<AuditReport | null>(null);
   const [priceHistory, setPriceHistory] = useState<Record<string, SparkSample[]>>({});
 
@@ -43,9 +45,12 @@ export default function App() {
   const [submittingOrder, setSubmittingOrder] = useState(false);
   const [uploadedBrokerHint, setUploadedBrokerHint] = useState<string | null>(null);
 
-  // Paper Order Ticket State
+  // Selected L2 Book Instrument & Paper Order Ticket State
+  const [selectedBookToken, setSelectedBookToken] = useState<number | null>(null);
   const [symbol, setSymbol] = useState('NIFTY26DECCE');
   const [exchange, setExchange] = useState('NFO');
+  const ticketEditedRef = useRef(false);
+  const lastSyncedBookKeyRef = useRef<string | null>(null);
   const [side, setSide] = useState<'BUY' | 'SELL'>('BUY');
   const [orderType, setOrderType] = useState<UiOrderType>('MARKET');
   const [qty, setQty] = useState('10');
@@ -158,21 +163,17 @@ export default function App() {
       setRisk(r);
       setPriceHistory((prev) => {
         const next: Record<string, SparkSample[]> = { ...prev };
-        const tokToSym = new Map<number, string>();
-        for (const [sym, tok] of Object.entries(p.symbol_tokens || {})) {
-          tokToSym.set(tok, sym);
-        }
         let changed = false;
         for (const t of p.ticks || []) {
-          const sym = tokToSym.get(t.instrument_token) ?? String(t.instrument_token);
-          const current = next[sym] ?? [];
+          const tokKey = String(t.instrument_token);
+          const current = next[tokKey] ?? [];
           const updated = appendSparkSample(
             current,
             { ts_ns: t.ts_ns, price: t.last_price, qty: Math.max(1, t.last_qty) },
             MAX_SPARKLINE_SAMPLES,
           );
           if (updated !== current) {
-            next[sym] = updated;
+            next[tokKey] = updated;
             changed = true;
           }
         }
@@ -192,10 +193,15 @@ export default function App() {
     }
   }, []);
 
-  const refreshGex = useCallback(async () => {
+  const refreshGex = useCallback(async (overrideUnderlying?: string) => {
+    const target = (overrideUnderlying ?? gexUnderlyingRef.current ?? 'NIFTY').trim().toUpperCase();
+    gexUnderlyingRef.current = target;
+    setGexUnderlying(target);
     setGexLoading(true);
     try {
-      setGex(await apiFetch<GexResponse>('/api/gex'));
+      setGex(
+        await apiFetch<GexResponse>(`/api/gex?underlying=${encodeURIComponent(target)}`),
+      );
     } catch {
       // Offline non-demo Kite CLI may return 502; preserve existing state quietly.
     } finally {
@@ -261,6 +267,69 @@ export default function App() {
       window.clearInterval(pollTimer);
     };
   }, [token, refreshCore, refreshGex, refreshAudit, pushToast]);
+
+  // Resolve active L2 book instrument and auto-sync Order Ticket Symbol + Exchange
+  // whenever the active book loads or switches (unless user manually edited the ticket).
+  useEffect(() => {
+    const ticks = paper?.ticks ?? [];
+    if (ticks.length === 0) return;
+
+    const activeTok =
+      selectedBookToken !== null && ticks.some((t) => t.instrument_token === selectedBookToken)
+        ? selectedBookToken
+        : ticks[0].instrument_token;
+    if (selectedBookToken !== activeTok) {
+      setSelectedBookToken(activeTok);
+    }
+
+    const meta = paper?.token_to_symbol?.[String(activeTok)];
+    let resolvedSym = meta?.symbol ?? '';
+    let resolvedExch = meta?.exchange ?? '';
+
+    if (!resolvedSym) {
+      for (const [sym, tok] of Object.entries(paper?.symbol_tokens ?? {})) {
+        if (tok === activeTok) {
+          resolvedSym = sym;
+          break;
+        }
+      }
+    }
+    if (!resolvedSym) {
+      resolvedSym = String(activeTok);
+    }
+    if (!resolvedExch) {
+      resolvedExch =
+        resolvedSym.endsWith('CE') || resolvedSym.endsWith('PE') || resolvedSym.endsWith('FUT')
+          ? 'NFO'
+          : 'NSE';
+    }
+
+    const syncKey = `${activeTok}:${resolvedExch}:${resolvedSym}`;
+    if (!ticketEditedRef.current && lastSyncedBookKeyRef.current !== syncKey) {
+      lastSyncedBookKeyRef.current = syncKey;
+      setSymbol(resolvedSym);
+      setExchange(resolvedExch);
+    }
+  }, [paper, selectedBookToken]);
+
+  const handleSelectBookToken = useCallback(
+    (tok: number) => {
+      ticketEditedRef.current = false;
+      lastSyncedBookKeyRef.current = null;
+      setSelectedBookToken(tok);
+    },
+    [],
+  );
+
+  const handleUserEditSymbol = useCallback((val: string) => {
+    ticketEditedRef.current = true;
+    setSymbol(val);
+  }, []);
+
+  const handleUserEditExchange = useCallback((val: string) => {
+    ticketEditedRef.current = true;
+    setExchange(val);
+  }, []);
 
   const submitPaperOrder = async () => {
     setSubmittingOrder(true);
@@ -405,6 +474,56 @@ export default function App() {
     }
   };
 
+  const resetKillSwitch = async () => {
+    try {
+      await apiFetch('/api/risk/kill-switch/reset', { method: 'POST' });
+      pushToast(
+        'success',
+        'Kill Switch Disarmed (Paper)',
+        'Appended KILL_SWITCH:RESET_PAPER to WAL.',
+      );
+      await refreshCore();
+    } catch (e) {
+      pushToast('error', 'Disarm rejected', e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const fireTestOrder = async () => {
+    try {
+      const testSym = symbol.trim() || 'NIFTY26DECCE';
+      const res = await apiFetch<{
+        status: string;
+        order_id?: string;
+        rule?: string;
+        reason?: string;
+        filled_qty?: number;
+      }>('/api/paper/order', {
+        method: 'POST',
+        body: JSON.stringify({
+          exchange,
+          symbol: testSym,
+          side: 'BUY',
+          order_type: 'MARKET',
+          product: 'NRML',
+          quantity: 1,
+          note: 'firewall self-test',
+        }),
+      });
+      if (res.status === 'blocked') {
+        pushToast('error', `Test Order Blocked [${res.rule ?? 'RISK'}]`, res.reason);
+      } else {
+        pushToast(
+          'success',
+          'Test Order Evaluated (ALLOWED)',
+          `BUY 1 ${testSym} cleared all 6 pre-trade risk gates.`,
+        );
+      }
+      await refreshCore();
+    } catch (e) {
+      pushToast('error', 'Test order failed', e instanceof Error ? e.message : String(e));
+    }
+  };
+
   const uploadCsv = async (file: File) => {
     setCsvUploading(true);
     try {
@@ -491,19 +610,22 @@ export default function App() {
         openOrdersCount={openOrdersCount}
         blockedRiskCount={blockedRiskCount}
         onTriggerKillSwitch={triggerKillSwitch}
+        onResetKillSwitch={resetKillSwitch}
       />
 
       <main className="th-workspace">
         {tab === 'l2' && (
           <L2Workspace
             paper={paper}
+            selectedBookToken={selectedBookToken}
+            onSelectBookToken={handleSelectBookToken}
             priceHistory={priceHistory}
             killSwitchTripped={killTripped}
             maxDailyLossPaise={audit?.max_daily_loss_paise ?? 300_000}
             symbol={symbol}
-            setSymbol={setSymbol}
+            setSymbol={handleUserEditSymbol}
             exchange={exchange}
-            setExchange={setExchange}
+            setExchange={handleUserEditExchange}
             side={side}
             setSide={setSide}
             orderType={orderType}
@@ -528,7 +650,13 @@ export default function App() {
         )}
 
         {tab === 'gex' && (
-          <GexWorkspace gex={gex} loading={gexLoading} onRefresh={refreshGex} />
+          <GexWorkspace
+            gex={gex}
+            selectedUnderlying={gexUnderlying}
+            onSelectUnderlying={refreshGex}
+            loading={gexLoading}
+            onRefresh={() => refreshGex()}
+          />
         )}
 
         {tab === 'risk' && (
@@ -536,6 +664,7 @@ export default function App() {
             risk={risk}
             mode={modeLabel}
             onTriggerKillSwitch={triggerKillSwitch}
+            onFireTestOrder={fireTestOrder}
           />
         )}
 

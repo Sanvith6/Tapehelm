@@ -186,3 +186,22 @@ export function IconAlert({ size = 14, ...props }: IconProps) {
     </svg>
   );
 }
+
+export function IconHelpCircle({ size = 13, ...props }: IconProps) {
+  return (
+    <svg {...baseProps(size, props)}>
+      <circle cx="12" cy="12" r="9.25" />
+      <path d="M9.6 9.3a2.4 2.4 0 0 1 4.65.8c0 1.5-2.25 2.05-2.25 3.15" />
+      <circle cx="12" cy="16.8" r="0.65" fill="currentColor" />
+    </svg>
+  );
+}
+
+export function IconTerminal({ size = 14, ...props }: IconProps) {
+  return (
+    <svg {...baseProps(size, props)}>
+      <polyline points="4 17 10 11 4 5" />
+      <line x1="12" y1="19" x2="20" y2="19" />
+    </svg>
+  );
+}

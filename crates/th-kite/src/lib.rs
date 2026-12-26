@@ -7,9 +7,10 @@ pub mod stream;
 
 pub use adapter::{
     days_to_expiry_from_ist, infer_default_lot_size, parse_doctor_report, parse_exchange,
-    parse_json_price, parse_ndjson_tick, parse_option_chain, parse_product, parse_side, Candle,
-    DoctorReport, KiteAdapter, KiteRatePacer, KiteTrade, OptionChain, OptionLeg, OptionStrikeRow,
-    ResolvedInstrument, UpgradeInfo, ENV_KITE_BIN,
+    parse_json_price, parse_ndjson_tick, parse_option_chain, parse_product,
+    parse_resolved_instrument, parse_side, Candle, DoctorReport, KiteAdapter, KiteRatePacer,
+    KiteTrade, OptionChain, OptionLeg, OptionStrikeRow, ResolvedInstrument, TokenSymbolMap,
+    UpgradeInfo, ENV_KITE_BIN,
 };
 pub use guard::{validate_args, validate_param, KiteError};
 pub use stream::{session_nudge_message, SessionState, StreamHandle, StreamKiller};

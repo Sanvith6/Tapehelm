@@ -28,6 +28,7 @@ interface TopBarProps {
   openOrdersCount: number;
   blockedRiskCount: number;
   onTriggerKillSwitch: () => Promise<void>;
+  onResetKillSwitch: () => Promise<void>;
 }
 
 const NAV_ITEMS: { id: WorkspaceTab; label: string; keyHint: string }[] = [
@@ -48,9 +49,11 @@ export function TopBar({
   openOrdersCount,
   blockedRiskCount,
   onTriggerKillSwitch,
+  onResetKillSwitch,
 }: TopBarProps) {
   const [confirmArm, setConfirmArm] = useState(false);
   const [tripping, setTripping] = useState(false);
+  const [disarming, setDisarming] = useState(false);
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
@@ -231,13 +234,33 @@ export function TopBar({
           </button>
 
           {killLatched ? (
-            <span
-              className="th-badge th-badge-ask !py-1 !px-2.5"
-              title="Kill switch latched in WAL. Risk-increasing orders are blocked across restarts."
-            >
-              <IconShieldAlert size={13} />
-              Kill Switch Latched
-            </span>
+            <div className="inline-flex items-center gap-1.5">
+              <span
+                className="th-badge th-badge-ask !py-1 !px-2.5"
+                title="Kill switch latched in WAL. Risk-increasing orders are blocked across restarts."
+              >
+                <IconShieldAlert size={13} />
+                Kill Switch Latched
+              </span>
+              {health?.mode !== 'READ_ONLY' && (
+                <button
+                  type="button"
+                  disabled={disarming}
+                  onClick={async () => {
+                    setDisarming(true);
+                    try {
+                      await onResetKillSwitch();
+                    } finally {
+                      setDisarming(false);
+                    }
+                  }}
+                  className="th-chip-btn !h-[26px] !px-2 text-[11.5px] font-medium"
+                  title="Disarm kill switch in PAPER_ONLY mode (appends KILL_SWITCH:RESET_PAPER to WAL)"
+                >
+                  {disarming ? 'Disarming…' : 'Disarm (Paper)'}
+                </button>
+              )}
+            </div>
           ) : (
             <div className="inline-flex items-center gap-1">
               <button

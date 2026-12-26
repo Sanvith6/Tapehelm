@@ -245,6 +245,18 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
     await expect(gexPanel).toContainText('RESISTANCE');
     await expect(gexPanel).toContainText('SUPPORT');
     await expect(gexPanel).toContainText('Zero-Gamma Flip');
+    await expect(gexPanel).toContainText('Gamma (×10⁻⁶)');
+    await expect(gexPanel).toContainText('Call Θ');
+
+    // Verify plain-English Market Regime Takeaway banner and compact Cr/L formatting + accessible `?` tooltip
+    const regimeBanner = gexPanel.getByRole('region', { name: 'Market regime takeaway' });
+    await expect(regimeBanner).toBeVisible();
+    await expect(regimeBanner).toContainText(/Long Gamma|Transitional Gamma|Short Gamma/);
+
+    const explainBtn = gexPanel.getByRole('button', { name: 'Explain Net Dealer GEX' });
+    await explainBtn.click();
+    await expect(gexPanel.getByRole('tooltip')).toContainText('delta hedging flow');
+    await page.keyboard.press('Escape');
 
     // Assert 11 diverging GEX strike rows + 11 Option Chain table rows
     const strikeButtons = gexPanel.locator('[data-strike-row]');
@@ -258,10 +270,20 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
     await gexPanel.getByRole('button', { name: 'Refresh option chain' }).click();
     await expect(strikeButtons).toHaveCount(11);
 
+    // Switch underlying via `<select aria-label="Select GEX underlying">` -> BANKNIFTY -> NIFTY
+    const ulSelect = gexPanel.getByLabel('Select GEX underlying');
+    await expect(ulSelect).toHaveValue('NIFTY');
+    await ulSelect.selectOption('BANKNIFTY');
+    await expect(gexPanel).toContainText('₹52,000.00');
+    await expect(gexPanel).toContainText('Lot 30');
+    await ulSelect.selectOption('NIFTY');
+    await expect(gexPanel).toContainText('₹24,500.00');
+    await expect(gexPanel).toContainText('Lot 65');
+
     guard.assertZeroErrors();
   });
 
-  test('7. Tab 3 (Risk Kernel) + 2-step Kill Switch latch & firewall block verification (isolated fresh server)', async ({
+  test('7. Tab 3 (Risk Kernel) — deduplicated buttons, Test Firewall Block state, modal & TopBar Disarm (Paper)', async ({
     page,
   }) => {
     const freshSrv = await startTapehelmServer();
@@ -269,37 +291,58 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
       const guard = attachStrictErrorGuards(page);
       await page.goto(freshSrv.authUrl, { waitUntil: 'domcontentloaded' });
 
-      // On fresh session (0 orders): Firewall Armed + `—` / `No intents yet`
+      // Verify Order Ticket auto-synced to demo NIFTY26DECCE + NFO
+      await expect(page.locator('#ticket-symbol')).toHaveValue('NIFTY26DECCE');
+      await expect(page.locator('#ticket-exchange')).toHaveValue('NFO');
+
+      // On fresh session (0 orders): Firewall Armed + `—` / `No intents yet` + single Connect Bot / MCP button
       await page.getByRole('tab', { name: 'Risk Kernel' }).click();
       const riskPanel = page.locator('#panel-risk');
       await expect(riskPanel).toContainText('Firewall Armed');
       await expect(riskPanel.getByText('No intents yet')).toHaveCount(3);
+      await expect(riskPanel.getByRole('button', { name: 'Connect Bot / MCP' })).toHaveCount(1);
+      await expect(riskPanel.getByRole('button', { name: 'Fire Test Order' })).toBeVisible();
 
-      // Submit 1 market order and immediately flatten so latency populates and position returns to 0
+      // Open Connect Bot / MCP modal -> verify live OpenAlgo /api/v1 URL & MCP snippet -> close
+      await riskPanel.getByRole('button', { name: 'Connect Bot / MCP' }).click();
+      const dialog = page.getByRole('dialog', { name: 'Connect Strategy Bot or AI MCP Agent' });
+      await expect(dialog).toBeVisible();
+      await expect(dialog).toContainText('/api/v1');
+      await expect(dialog).toContainText('tapehelm mcp config');
+      await page.keyboard.press('Escape');
+      await expect(dialog).toBeHidden();
+
+      // Latch Kill Switch while Verdict Log is still empty -> verify `Test Firewall Block` CTA & single TopBar `Disarm (Paper)`
+      await page.getByRole('button', { name: 'Kill Switch' }).click();
+      await page.getByRole('button', { name: 'Confirm Latch?' }).click();
+      await expect(page.locator('header')).toContainText('Kill Switch Latched');
+      await expect(page.getByRole('button', { name: 'Disarm (Paper)' })).toHaveCount(1);
+      await expect(riskPanel.getByRole('button', { name: 'Test Firewall Block' })).toBeVisible();
+      await expect(riskPanel.getByRole('button', { name: 'Fire Test Order' })).toHaveCount(0);
+
+      // Disarm from canonical TopBar button -> reverts to `Fire Test Order`
+      await page.locator('header').getByRole('button', { name: 'Disarm (Paper)' }).click();
+      await expect(riskPanel).toContainText('Firewall Armed');
+      await expect(riskPanel.getByRole('button', { name: 'Fire Test Order' })).toBeVisible();
+
+      // Click `Fire Test Order` -> populates ALLOWED verdict + real µs/ns latency + single header Connect Bot / MCP button
+      await riskPanel.getByRole('button', { name: 'Fire Test Order' }).click();
+      await expect(riskPanel.getByText('No intents yet')).toHaveCount(0);
+      await expect(riskPanel).toContainText(/µs|ns|ms/);
+      await expect(riskPanel.locator('table tbody')).toContainText('ALLOWED');
+      await expect(riskPanel.getByRole('button', { name: 'Connect Bot / MCP' })).toHaveCount(1);
+
+      // Flatten the 1-lot test position on L2 Shadow so position returns to 0
       await page.getByRole('tab', { name: 'L2 Shadow' }).click();
-      await page.locator('form button[type="submit"]').click();
-      await expect(page.getByRole('tab', { name: /Positions\s*1/ })).toBeVisible();
       await page.getByRole('tab', { name: /Positions/ }).click();
       await page.locator('#blotter-panel-positions').getByRole('button', { name: 'Flatten' }).click();
       await expect(page.getByRole('tab', { name: /Positions\s*0/ })).toBeVisible();
 
-      // Verify Risk Kernel now shows formatted µs / ns latency (no longer `No intents yet`)
-      await page.getByRole('tab', { name: 'Risk Kernel' }).click();
-      await expect(riskPanel.getByText('No intents yet')).toHaveCount(0);
-      await expect(riskPanel).toContainText(/µs|ns|ms/);
-
-      // 2-step Kill Switch: click once -> `Confirm Latch?` (not yet latched); click again -> latched
+      // Latch Kill Switch on Tab 1 -> confirm single `Disarm (Paper)` (only in header, 0 duplicates in ticket)
       await page.getByRole('button', { name: 'Kill Switch' }).click();
-      const confirmBtn = page.getByRole('button', { name: 'Confirm Latch?' });
-      await expect(confirmBtn).toBeVisible();
-      await expect(riskPanel).toContainText('Firewall Armed');
+      await page.getByRole('button', { name: 'Confirm Latch?' }).click();
+      await expect(page.getByRole('button', { name: 'Disarm (Paper)' })).toHaveCount(1);
 
-      await confirmBtn.click();
-      await expect(page.locator('header')).toContainText('Kill Switch Latched');
-      await expect(riskPanel).toContainText('Kill Switch Latched — Flatten Only');
-
-      // Return to L2 Shadow -> CTA becomes `Submit to Firewall (Will Block)` and triggers block
-      await page.getByRole('tab', { name: 'L2 Shadow' }).click();
       const blockBtn = page.getByRole('button', { name: 'Submit to Firewall (Will Block)' });
       await expect(blockBtn).toBeVisible();
       await blockBtn.click();
@@ -313,6 +356,13 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
       await page.getByRole('tab', { name: 'Risk Kernel' }).click();
       await riskPanel.getByRole('button', { name: /Blocked \(/ }).click();
       await expect(riskPanel.locator('table tbody')).toContainText('DAILY_LOSS_KILL_SWITCH');
+
+      // Disarm via canonical TopBar `Disarm (Paper)` -> unlocks firewall and restores `Simulate Buy` on L2 Shadow
+      await page.locator('header').getByRole('button', { name: 'Disarm (Paper)' }).click();
+      await expect(riskPanel).toContainText('Firewall Armed');
+      await expect(page.locator('header').getByRole('button', { name: 'Kill Switch' })).toBeVisible();
+      await page.getByRole('tab', { name: 'L2 Shadow' }).click();
+      await expect(page.getByRole('button', { name: /Simulate Buy/ })).toBeVisible();
 
       guard.assertZeroErrors();
     } finally {
@@ -330,8 +380,9 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
     const auditPanel = page.locator('#panel-audit');
     await expect(auditPanel).toBeVisible();
 
-    // Initial Zerodha Console fixture
+    // Initial Zerodha Console fixture shows Sample Tradebook hint pill
     await expect(auditPanel).toContainText('ZERODHA CONSOLE');
+    await expect(auditPanel).toContainText('Sample Tradebook — upload your CSV');
     await expect(auditPanel).toContainText('-₹10,191.22');
     await expect(auditPanel).toContainText('₹481.22');
     await expect(auditPanel).toContainText('+₹8,493.25 Saved');
@@ -349,9 +400,11 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
 
     const fileInput = auditPanel.locator('input[type="file"]');
 
-    // Upload Dhan CSV
+    // Upload Dhan CSV -> Sample pill switches to Uploaded CSV
     await fileInput.setInputFiles(FIXTURES.dhan);
     await expect(auditPanel).toContainText('DHAN');
+    await expect(auditPanel).toContainText('Uploaded CSV');
+    await expect(auditPanel).not.toContainText('Sample Tradebook — upload your CSV');
     await expect(auditPanel).toContainText('4 fills · 2 round-trips');
     await expect(auditPanel).toContainText('₹69.99');
 
@@ -451,6 +504,32 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
           )}`,
         ).toEqual([]);
       }
+
+      // Also scan the open Connect Bot / MCP modal in both Dark and Light modes
+      await page.getByRole('tab', { name: 'Risk Kernel' }).click();
+      await page
+        .locator('#panel-risk')
+        .getByRole('button', { name: 'Connect Bot / MCP' })
+        .first()
+        .click();
+      await expect(
+        page.getByRole('dialog', { name: 'Connect Strategy Bot or AI MCP Agent' }),
+      ).toBeVisible();
+      const modalResults = await new AxeBuilder({ page })
+        .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+        .analyze();
+      const modalSevere = modalResults.violations.filter(
+        (v) => v.impact === 'critical' || v.impact === 'serious',
+      );
+      expect(
+        modalSevere,
+        `WCAG AA critical/serious violations in ${mode} mode inside Connect Bot/MCP modal:\n${JSON.stringify(
+          modalSevere,
+          null,
+          2,
+        )}`,
+      ).toEqual([]);
+      await page.keyboard.press('Escape');
     }
 
     guard.assertZeroErrors();

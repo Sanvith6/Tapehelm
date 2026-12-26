@@ -4,7 +4,7 @@ use crate::security::{apply_security_headers, check_host_and_origin, is_authoriz
 use crate::state::{AppState, ExtendedOrderMeta, PaperOrderParams};
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -34,6 +34,7 @@ pub fn build_router_with_compat(state: AppState, compat_v1: Option<Router>) -> R
         .route("/paper/order/:order_id/cancel", post(api_cancel_paper_order))
         .route("/paper/order/:order_id/modify", post(api_modify_paper_order))
         .route("/risk/kill-switch", post(api_kill_switch))
+        .route("/risk/kill-switch/reset", post(api_reset_kill_switch))
         .route("/risk/feed", get(api_risk_feed))
         .route("/gex", get(api_gex))
         .route("/audit", get(api_audit))
@@ -219,6 +220,20 @@ async fn api_paper(State(state): State<AppState>) -> Response {
         .iter()
         .map(|(k, v)| (k.clone(), Value::Number(v.0.into())))
         .collect();
+    let tok_meta: serde_json::Map<String, Value> = guard
+        .token_to_symbol
+        .iter()
+        .map(|(tok, (exch, sym))| {
+            (
+                tok.to_string(),
+                json!({
+                    "exchange": exch,
+                    "symbol": sym,
+                    "display": format!("{exch}:{sym}")
+                }),
+            )
+        })
+        .collect();
     let fills: Vec<Value> = guard
         .recent_fills
         .iter()
@@ -226,8 +241,10 @@ async fn api_paper(State(state): State<AppState>) -> Response {
         .collect();
 
     Json(json!({
+        "demo_replay": guard.demo_replay,
         "ticks": ticks,
         "symbol_tokens": sym_map,
+        "token_to_symbol": tok_meta,
         "cash_paise": guard.ledger.cash_paise(),
         "realized_pnl_paise": guard.ledger.realized_pnl_paise(),
         "unrealized_mtm_paise": guard.ledger.unrealized_mtm_paise(&guard.marks),
@@ -530,6 +547,41 @@ async fn api_kill_switch(State(state): State<AppState>) -> Response {
     Json(json!({ "kill_switch_tripped": true })).into_response()
 }
 
+async fn api_reset_kill_switch(State(state): State<AppState>) -> Response {
+    let seq = {
+        let Ok(mut guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        if guard.read_only_mirror {
+            return (
+                StatusCode::FORBIDDEN,
+                "connect --read-only mirror rejects kill-switch reset",
+            )
+                .into_response();
+        }
+        if !matches!(guard.mode, th_core::ExecutionMode::PaperOnly) {
+            return (
+                StatusCode::FORBIDDEN,
+                "kill-switch reset is strictly restricted to PAPER_ONLY mode",
+            )
+                .into_response();
+        }
+        match guard.reset_paper_kill_switch() {
+            Ok(s) => s,
+            Err(msg) => return (StatusCode::FORBIDDEN, msg).into_response(),
+        }
+    };
+    let _ = state.events_tx.send(
+        json!({ "type": "RiskEvent", "kill_switch_tripped": false }).to_string(),
+    );
+    Json(json!({
+        "kill_switch_tripped": false,
+        "wal_seq": seq,
+        "marker": crate::state::KILL_SWITCH_RESET_PAPER_MARKER
+    }))
+    .into_response()
+}
+
 async fn api_risk_feed(State(state): State<AppState>) -> Response {
     let Ok(guard) = state.engine.lock() else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
@@ -550,13 +602,34 @@ async fn api_risk_feed(State(state): State<AppState>) -> Response {
     .into_response()
 }
 
-async fn api_gex(State(state): State<AppState>) -> Response {
-    let (kite, underlying, demo_replay) = {
+#[derive(Debug, Default, Deserialize)]
+struct GexQuery {
+    underlying: Option<String>,
+    symbol: Option<String>,
+}
+
+async fn api_gex(State(state): State<AppState>, Query(query): Query<GexQuery>) -> Response {
+    let requested = query
+        .underlying
+        .as_deref()
+        .or(query.symbol.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(raw) = requested {
+        if validate_param("underlying", raw).is_err() {
+            return (StatusCode::BAD_REQUEST, "invalid underlying").into_response();
+        }
+    }
+
+    let (kite, default_underlying, demo_replay) = {
         let Ok(guard) = state.engine.lock() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
         };
         (guard.kite.clone(), guard.underlying.clone(), guard.demo_replay)
     };
+    let underlying = requested
+        .map(|s| s.to_ascii_uppercase())
+        .unwrap_or(default_underlying);
     let ul_for_fetch = underlying.clone();
     let res = tokio::task::spawn_blocking(move || {
         let chain = kite
@@ -608,11 +681,13 @@ fn build_demo_option_chain(underlying: &str) -> th_kite::OptionChain {
     };
     let (spot_paise, step_paise, lot_size, base_token): (i64, i64, i64, u32) =
         if label.contains("SENSEX") {
-            (7_850_000, 10_000, 10, 14_100_000)
+            (7_850_000, 10_000, 20, 14_100_000)
         } else if label.contains("BANKEX") {
-            (5_800_000, 10_000, 15, 14_200_000)
+            (5_800_000, 10_000, 30, 14_200_000)
         } else if label.contains("BANKNIFTY") {
-            (5_200_000, 10_000, 15, 13_600_000)
+            (5_200_000, 10_000, 30, 13_600_000)
+        } else if label.contains("FINNIFTY") {
+            (2_380_000, 5_000, 60, 13_700_000)
         } else {
             (2_450_000, 5_000, 65, 13_500_000)
         };
@@ -679,7 +754,11 @@ async fn api_audit(State(state): State<AppState>) -> Response {
             return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
         };
         if let Some(ref cached) = guard.cached_audit {
-            return audit_json_response(cached, guard.audit_config.max_daily_loss_paise);
+            return audit_json_response(
+                cached,
+                guard.audit_config.max_daily_loss_paise,
+                guard.audit_is_sample,
+            );
         }
         (guard.kite.clone(), guard.audit_config)
     };
@@ -701,11 +780,12 @@ async fn api_audit(State(state): State<AppState>) -> Response {
         Ok(report) => {
             let max_loss = if let Ok(mut guard) = state.engine.lock() {
                 guard.cached_audit = Some(report.clone());
+                guard.audit_is_sample = false;
                 guard.audit_config.max_daily_loss_paise
             } else {
                 audit_cfg.max_daily_loss_paise
             };
-            audit_json_response(&report, max_loss)
+            audit_json_response(&report, max_loss, false)
         }
         Err(msg) => (StatusCode::BAD_GATEWAY, msg).into_response(),
     }
@@ -728,11 +808,16 @@ async fn api_audit_csv(State(state): State<AppState>, body: String) -> Response 
     };
     if let Ok(mut guard) = state.engine.lock() {
         guard.cached_audit = Some(report.clone());
+        guard.audit_is_sample = false;
     }
-    audit_json_response(&report, audit_cfg.max_daily_loss_paise)
+    audit_json_response(&report, audit_cfg.max_daily_loss_paise, false)
 }
 
-fn audit_json_response(report: &th_audit::AuditReport, max_daily_loss_paise: i64) -> Response {
+fn audit_json_response(
+    report: &th_audit::AuditReport,
+    max_daily_loss_paise: i64,
+    is_sample: bool,
+) -> Response {
     match serde_json::to_value(report) {
         Ok(mut val) => {
             if let Some(obj) = val.as_object_mut() {
@@ -740,6 +825,7 @@ fn audit_json_response(report: &th_audit::AuditReport, max_daily_loss_paise: i64
                     "max_daily_loss_paise".to_owned(),
                     Value::from(max_daily_loss_paise),
                 );
+                obj.insert("is_sample".to_owned(), Value::Bool(is_sample));
             }
             Json(val).into_response()
         }

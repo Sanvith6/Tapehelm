@@ -302,3 +302,170 @@ async fn paper_order_kill_switch_gex_and_csv_audit_endpoints() {
     assert_eq!(audit["round_trip_count"], 9);
     assert!(audit["revenge_trades"].as_u64().unwrap() >= 2);
 }
+
+#[tokio::test]
+async fn token_to_symbol_mapping_and_paper_only_kill_switch_reset_persists_in_wal() {
+    std::env::set_var("MOCK_KITE_CONFIRM_TRIPWIRE", "1");
+    let wal_file = NamedTempFile::new().unwrap();
+    let wal_path = wal_file.path().to_path_buf();
+
+    let (wal, _) = WalWriter::open_or_recover_with_policy(&wal_path, SyncPolicy::AlwaysFsync).unwrap();
+    let kite = KiteAdapter::new(mock_kite_bin(), ExecutionMode::PaperOnly);
+    let (resolved_map, initial_quotes) =
+        kite.resolve_symbols_via_quote(&["NSE:INFY".to_owned()]);
+    assert_eq!(
+        resolved_map.get(&408_065),
+        Some(&("NSE".to_owned(), "INFY".to_owned()))
+    );
+
+    let wh = Warehouse::new(std::env::temp_dir().join("th_srv_reset_wh"));
+    let mut engine = EngineState::new(
+        ExecutionMode::PaperOnly,
+        kite.clone(),
+        wal,
+        wh.clone(),
+        "NIFTY".to_owned(),
+    );
+    for (&tok, (exch, sym)) in &resolved_map {
+        engine.register_token_symbol(InstrumentToken(tok), exch, sym);
+    }
+    for (display, tick) in initial_quotes {
+        engine.ingest_tick(Some(&display), tick);
+    }
+    // Simulate a raw live stream tick carrying only numeric instrument_token = 408065 (no symbol string).
+    let raw_tick = engine
+        .matcher
+        .latest_tick(InstrumentToken(408_065))
+        .copied()
+        .unwrap();
+    engine.ingest_tick(None, raw_tick);
+
+    let token = generate_session_token().unwrap();
+    let bearer = format!("Bearer {token}");
+    let (tx, _) = broadcast::channel(32);
+    let app_state = AppState {
+        engine: Arc::new(Mutex::new(engine)),
+        token: token.clone(),
+        events_tx: tx,
+    };
+    let app = build_router(app_state);
+
+    // 1. Verify /api/paper exposes 408065 -> NSE:INFY mapping.
+    let paper_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/paper")
+                .header(header::HOST, "127.0.0.1:7700")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(paper_resp.status(), StatusCode::OK);
+    let paper_json: Value = serde_json::from_slice(
+        &paper_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(paper_json["token_to_symbol"]["408065"]["exchange"], "NSE");
+    assert_eq!(paper_json["token_to_symbol"]["408065"]["symbol"], "INFY");
+    assert_eq!(
+        paper_json["token_to_symbol"]["408065"]["display"],
+        "NSE:INFY"
+    );
+
+    // 2. Trip kill switch -> verify latched, then disarm via POST /api/risk/kill-switch/reset.
+    let trip_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/risk/kill-switch")
+                .header(header::HOST, "127.0.0.1:7700")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(trip_resp.status(), StatusCode::OK);
+
+    let reset_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/risk/kill-switch/reset")
+                .header(header::HOST, "127.0.0.1:7700")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reset_resp.status(), StatusCode::OK);
+    let reset_json: Value = serde_json::from_slice(
+        &reset_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(reset_json["kill_switch_tripped"], false);
+    assert_eq!(reset_json["marker"], "KILL_SWITCH:RESET_PAPER");
+
+    // 3. Verify WAL contains auditable KILL_SWITCH:RESET_PAPER marker and restart stays disarmed.
+    drop(app);
+    let replay = th_wal::replay_from_path(&wal_path).unwrap();
+    let has_reset_marker = replay.records.iter().any(|r| {
+        matches!(
+            &r.event,
+            th_core::Event::SessionMarker { note } if note == "KILL_SWITCH:RESET_PAPER"
+        )
+    });
+    assert!(has_reset_marker, "missing KILL_SWITCH:RESET_PAPER in WAL");
+
+    let (reopened_wal, _) =
+        WalWriter::open_or_recover_with_policy(&wal_path, SyncPolicy::AlwaysFsync).unwrap();
+    let reopened_engine = EngineState::new(
+        ExecutionMode::PaperOnly,
+        kite.clone(),
+        reopened_wal,
+        wh.clone(),
+        "NIFTY".to_owned(),
+    );
+    assert!(
+        !reopened_engine.risk.is_kill_switch_tripped(),
+        "restarted engine should remain disarmed after KILL_SWITCH:RESET_PAPER"
+    );
+
+    // 4. Non-paper (ReadOnly) engine MUST reject POST /api/risk/kill-switch/reset with 403 Forbidden.
+    let ro_wal_file = NamedTempFile::new().unwrap();
+    let (ro_wal, _) =
+        WalWriter::open_or_recover_with_policy(ro_wal_file.path(), SyncPolicy::Never).unwrap();
+    let mut ro_engine = EngineState::new(
+        ExecutionMode::ReadOnly,
+        KiteAdapter::new(mock_kite_bin(), ExecutionMode::ReadOnly),
+        ro_wal,
+        wh,
+        "NIFTY".to_owned(),
+    );
+    let _ = ro_engine.trip_manual_kill_switch();
+    let (ro_tx, _) = broadcast::channel(16);
+    let ro_app = build_router(AppState {
+        engine: Arc::new(Mutex::new(ro_engine)),
+        token: token.clone(),
+        events_tx: ro_tx,
+    });
+    let ro_reset = ro_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/risk/kill-switch/reset")
+                .header(header::HOST, "127.0.0.1:7700")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ro_reset.status(), StatusCode::FORBIDDEN);
+}
