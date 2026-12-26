@@ -1,8 +1,10 @@
 # Master Verification Gate for Tapehelm (Windows PowerShell 5.1+)
-# Standard mode: 12 gates. Pass -Full to run all 14 gates (adds 1M diff_fuzz + release soak_torture).
+# Standard mode: 12 gates. Pass -Browser to add Playwright E2E; pass -Full to run all 15 gates
+# (adds 1M diff_fuzz + release soak_torture + Playwright browser E2E).
 
 param(
-    [switch]$Full
+    [switch]$Full,
+    [switch]$Browser
 )
 
 $ErrorActionPreference = 'Stop'
@@ -183,6 +185,18 @@ if ($Full) {
     Invoke-Gate '14. Release Soak Torture Suite' {
         $global:LASTEXITCODE = 0
         cargo test --release -p th-cli --test soak_torture -- --ignored --nocapture
+    }
+}
+
+if ($Full -or $Browser) {
+    Invoke-Gate '15. Playwright Real-Browser E2E & WCAG AA Suite' {
+        Push-Location ui
+        try {
+            $global:LASTEXITCODE = 0
+            npm run test:e2e
+        } finally {
+            Pop-Location
+        }
     }
 }
 

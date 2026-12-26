@@ -21,18 +21,18 @@
   --shadow-card: none;
   --shadow-toast: 0 12px 32px rgba(0, 0, 0, 0.55);
 
-  /* Typography Hierarchy */
+  /* Typography Hierarchy (WCAG 2.1 AA >= 4.5:1 Verified via axe-core) */
   --text-primary: #f4f4f5;
   --text-secondary: #a1a1aa;
-  --text-muted: #71717a;
+  --text-muted: #8e8e98;
 
   /* Bid / Buy / Positive / Armed */
   --bid-fg: #34d399;
   --bid-fill: rgba(16, 185, 129, 0.14);
   --bid-fill-strong: rgba(16, 185, 129, 0.22);
   --bid-border: rgba(52, 211, 153, 0.28);
-  --bid-btn: #059669;
-  --bid-btn-hover: #10b981;
+  --bid-btn: #047857;
+  --bid-btn-hover: #065f46;
 
   /* Ask / Sell / Negative / Blocked */
   --ask-fg: #f87171;
@@ -103,31 +103,31 @@
   --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04);
   --shadow-toast: 0 10px 28px rgba(15, 23, 42, 0.12);
 
-  /* Slate Ink Hierarchy */
+  /* Slate Ink Hierarchy (WCAG 2.1 AA >= 4.5:1 Verified via axe-core) */
   --text-primary: #0f172a;
   --text-secondary: #475569;
-  --text-muted: #64748b;
+  --text-muted: #526074;
 
-  /* Deepened WCAG-AA Semantic Colors for White Surfaces */
-  --bid-fg: #059669;
+  /* Deepened WCAG-AA Semantic Colors for White & Tinted Light Surfaces (>= 5.0:1) */
+  --bid-fg: #065f46;
   --bid-fill: rgba(5, 150, 105, 0.12);
-  --bid-fill-strong: rgba(5, 150, 105, 0.18);
+  --bid-fill-strong: rgba(5, 150, 105, 0.16);
   --bid-border: rgba(5, 150, 105, 0.28);
-  --bid-btn: #059669;
-  --bid-btn-hover: #047857;
+  --bid-btn: #047857;
+  --bid-btn-hover: #065f46;
 
-  --ask-fg: #dc2626;
-  --ask-fill: rgba(220, 38, 38, 0.11);
-  --ask-fill-strong: rgba(220, 38, 38, 0.17);
+  --ask-fg: #b91c1c;
+  --ask-fill: rgba(220, 38, 38, 0.1);
+  --ask-fill-strong: rgba(220, 38, 38, 0.15);
   --ask-border: rgba(220, 38, 38, 0.26);
-  --ask-btn: #dc2626;
-  --ask-btn-hover: #b91c1c;
+  --ask-btn: #b91c1c;
+  --ask-btn-hover: #991b1b;
 
-  --warn-fg: #b45309;
+  --warn-fg: #92400e;
   --warn-fill: rgba(180, 83, 9, 0.1);
   --warn-border: rgba(180, 83, 9, 0.26);
 
-  --vwap-fg: #0284c7;
+  --vwap-fg: #0369a1;
   --vwap-fill: rgba(2, 132, 199, 0.1);
   --vwap-border: rgba(2, 132, 199, 0.26);
 

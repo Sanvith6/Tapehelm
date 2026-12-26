@@ -135,7 +135,7 @@ export function TopBar({
     <>
       <header className="th-topbar">
         {/* Left: Brand Mark + Serene Workspace Navigation */}
-        <div className="flex items-center gap-5 min-w-0">
+        <div className="flex items-center gap-3 sm:gap-5 flex-wrap min-w-0 max-w-full">
           <div className="flex items-center gap-2 shrink-0">
             <span className="flex items-center" style={{ color: 'var(--text-primary)' }}>
               <TapehelmMark size={19} />

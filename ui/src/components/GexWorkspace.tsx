@@ -224,7 +224,7 @@ export function GexWorkspace({ gex, loading, onRefresh }: GexWorkspaceProps) {
                     key={r.strike}
                     role="button"
                     tabIndex={0}
-                    aria-label={`Inspect strike ${formatE4(r.strike)}, Net GEX ${formatInrSymbol(r.net_gex_inr, true)}`}
+                    data-strike-row={formatE4(r.strike)}
                     onMouseEnter={() => setHoveredStrike(r.strike)}
                     onFocus={() => setHoveredStrike(r.strike)}
                     onKeyDown={(e) => {

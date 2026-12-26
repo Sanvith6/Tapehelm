@@ -510,17 +510,29 @@ export function detectBrokerCsvLabel(brokerFormat, csvHeaderText) {
   }
   if (typeof csvHeaderText === 'string' && csvHeaderText.trim().length > 0) {
     const firstLine = csvHeaderText.replace(/^\uFEFF/, '').split(/\r?\n/)[0].toLowerCase();
-    if (firstLine.includes('order_execution_time') || firstLine.includes('trade_id')) {
-      return 'ZERODHA CONSOLE';
-    }
-    if (firstLine.includes('traded_price') || firstLine.includes('dhan') || firstLine.includes('custom_symbol')) {
-      return 'DHAN HQ';
-    }
-    if (firstLine.includes('fyers') || firstLine.includes('order_tag') || firstLine.includes('trade_price')) {
+    if (firstLine.includes('fyers') || firstLine.includes('fytoken') || firstLine.includes('traded qty')) {
       return 'FYERS';
     }
-    if (firstLine.includes('scrip_code') || firstLine.includes('upstox') || firstLine.includes('trade_num')) {
+    if (
+      firstLine.includes('scrip code') ||
+      firstLine.includes('scrip_code') ||
+      firstLine.includes('company name') ||
+      firstLine.includes('upstox') ||
+      firstLine.includes('trade_num')
+    ) {
       return 'UPSTOX';
+    }
+    if (
+      firstLine.includes('buy/sell') ||
+      firstLine.includes('quantity/lot') ||
+      firstLine.includes('traded_price') ||
+      firstLine.includes('dhan') ||
+      firstLine.includes('custom_symbol')
+    ) {
+      return 'DHAN HQ';
+    }
+    if (firstLine.includes('order_execution_time') || firstLine.includes('trade_type') || firstLine.includes('trade_id')) {
+      return 'ZERODHA CONSOLE';
     }
   }
   return 'ZERODHA CONSOLE';

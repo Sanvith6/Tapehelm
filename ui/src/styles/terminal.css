@@ -84,14 +84,30 @@ label.th-dropzone:focus-within {
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--border-hairline);
-  padding: 0 16px;
+  padding: 6px 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px 12px;
   position: sticky;
   top: 0;
   z-index: 30;
+  max-width: 100%;
+}
+
+/* Topbar Navigation Tabs — Soft Pill Indicator */
+.th-top-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.th-top-nav::-webkit-scrollbar {
+  display: none;
 }
 
 /* Panels & Cards */
@@ -214,13 +230,6 @@ label.th-dropzone:focus-within {
   .th-desk-account {
     grid-column: auto;
   }
-}
-
-/* Topbar Navigation Tabs — Soft Pill Indicator */
-.th-top-nav {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
 }
 
 .th-top-tab {

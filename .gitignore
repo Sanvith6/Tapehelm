@@ -233,6 +233,9 @@ __marimo__/
 *.thlog
 /data/
 
-# UI dependencies
+# UI dependencies & Playwright artifacts
 ui/node_modules/
 ui/dist/
+ui/playwright-report/
+ui/test-results/
+ui/blob-report/
