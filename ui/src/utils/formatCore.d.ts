@@ -198,6 +198,12 @@ export function computeAuditChart(
   width?: number,
   height?: number,
 ): AuditChartGeometry | null;
+export function formatIstTimestamp(utcMs: number | null | undefined): string | null;
+export function formatKillSwitchBanner(
+  reason: string | null | undefined,
+  latchedAtMs: number | null | undefined,
+  suffix?: string,
+): string;
 export function detectBrokerCsvLabel(
   brokerFormat?: string | null,
   csvHeaderText?: string | null,

@@ -22,6 +22,6 @@ Set up **Tapehelm** as my local safety firewall and paper-trading sandbox for Ze
 
 4. **Verify end-to-end safety (must pass before trading research):**
    - Run `tapehelm doctor` to verify broker CLI status without touching credentials.
-   - Run this self-test hook check and confirm it exits with code `2` (BLOCKED):
-     `tapehelm hook check --command "kite orders place --symbol INFY --qty 10 --confirm"`
+   - Run the built-in 3-check zero-side-effect self-proof and confirm exit code `0` (`PASS` on all 3 checks):
+     `tapehelm guard test`
    - Remember: ALWAYS route any order tests through `tapehelm kite ...` or `tapehelm mcp` paper tools (`paper_place_order`), NEVER live `kite --confirm`, and NEVER read `kite/config.json` or `KITE_ACCESS_TOKEN`.

@@ -21,6 +21,8 @@ import {
   formatInr,
   formatInrPaise,
   formatInrSymbol,
+  formatIstTimestamp,
+  formatKillSwitchBanner,
   formatLatencyNs,
   formatPaise,
   formatPriceE4Inr,
@@ -327,4 +329,27 @@ test('buildProofCardData formats metrics and masks rupee amounts cleanly', () =>
   assert.equal(masked.feeValue, '5.0% |Gross|');
   assert.doesNotMatch(masked.topRuleText, /8,493/);
   assert.match(masked.topRuleText, /DailyLossCap/);
+});
+
+test('formatIstTimestamp and formatKillSwitchBanner convert UTC ms to IST deterministically', () => {
+  // 2026-12-27T08:50:00Z == 27 Dec 14:20 IST
+  const utcMs1 = Date.UTC(2026, 11, 27, 8, 50, 0);
+  assert.equal(formatIstTimestamp(utcMs1), '27 Dec 14:20 IST');
+
+  // Midnight rollover: 2026-12-26T20:15:00Z == 27 Dec 01:45 IST
+  const utcMs2 = Date.UTC(2026, 11, 26, 20, 15, 0);
+  assert.equal(formatIstTimestamp(utcMs2), '27 Dec 01:45 IST');
+
+  assert.equal(formatIstTimestamp(null), null);
+  assert.equal(formatIstTimestamp(0), null);
+  assert.equal(formatIstTimestamp(Number.NaN), null);
+
+  assert.equal(
+    formatKillSwitchBanner('Manual panic button', utcMs1, 'Persisted to WAL across restarts.'),
+    'Latched 27 Dec 14:20 IST · Manual panic button — Persisted to WAL across restarts.',
+  );
+  assert.equal(
+    formatKillSwitchBanner(null, null, 'only position-reducing orders allowed'),
+    'Latched · Persisted WAL latch — only position-reducing orders allowed',
+  );
 });

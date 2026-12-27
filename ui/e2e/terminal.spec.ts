@@ -331,9 +331,17 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
       await page.getByRole('button', { name: 'Kill Switch' }).click();
       await page.getByRole('button', { name: 'Confirm Latch?' }).click();
       await expect(page.locator('header')).toContainText('Kill Switch Latched');
+      await expect(riskPanel).toContainText(/Latched \d+ [A-Z][a-z]{2} \d{2}:\d{2} IST · Manual panic button/);
       await expect(page.getByRole('button', { name: 'Disarm (Paper)' })).toHaveCount(1);
       await expect(riskPanel.getByRole('button', { name: 'Test Firewall Block' })).toBeVisible();
       await expect(riskPanel.getByRole('button', { name: 'Fire Test Order' })).toHaveCount(0);
+
+      // Verify Tab 1's latched ticket notice displays reason and IST timestamp as well
+      await page.getByRole('tab', { name: 'L2 Shadow' }).click();
+      await expect(page.locator('#panel-l2')).toContainText(
+        /Latched \d+ [A-Z][a-z]{2} \d{2}:\d{2} IST · Manual panic button/,
+      );
+      await page.getByRole('tab', { name: 'Risk Kernel' }).click();
 
       // Disarm from canonical TopBar button -> reverts to `Fire Test Order`
       await page.locator('header').getByRole('button', { name: 'Disarm (Paper)' }).click();

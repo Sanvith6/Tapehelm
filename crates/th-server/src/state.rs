@@ -21,12 +21,91 @@ const MAX_RECENT_FILLS: usize = 100;
 const MAX_LATENCY_SAMPLES: usize = 2_000;
 const MAX_ORDER_NOTE_CHARS: usize = 160;
 
-/// Durable WAL `SessionMarker` note written when the manual kill switch is latched.
+/// Durable WAL `SessionMarker` note written when the manual kill switch is latched (legacy prefix).
 pub const KILL_SWITCH_LATCHED_MARKER: &str = "KILL_SWITCH:LATCHED";
+/// Prefix for structured kill-switch latch markers carrying timestamp and reason.
+pub const KILL_SWITCH_LATCHED_PREFIX: &str = "KILL_SWITCH:LATCHED|";
 /// Durable WAL `SessionMarker` note for explicit paper-only reset.
 pub const KILL_SWITCH_RESET_PAPER_MARKER: &str = "KILL_SWITCH:RESET_PAPER";
 /// Legacy durable WAL `SessionMarker` note recognized during replay.
 pub const KILL_SWITCH_RESET_MARKER: &str = "KILL_SWITCH:RESET";
+const DEFAULT_LEGACY_LATCH_REASON: &str = "Persisted WAL latch";
+const MAX_LATCH_REASON_CHARS: usize = 120;
+
+/// Parsed kill-switch state transition extracted from a WAL `SessionMarker`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KillSwitchMarkerEvent {
+    /// Kill switch latched (supports both legacy `"KILL_SWITCH:LATCHED"` and metadata markers).
+    Latched {
+        /// Human-readable cause for the latch.
+        reason: String,
+        /// UTC epoch milliseconds when latched, if recorded.
+        latched_at_utc_ms: Option<i64>,
+    },
+    /// Kill switch explicitly disarmed (`KILL_SWITCH:RESET_PAPER` or legacy `KILL_SWITCH:RESET`).
+    Reset,
+}
+
+/// Sanitizes a kill-switch latch reason for safe WAL serialization and UI display.
+#[must_use]
+pub fn sanitize_latch_reason(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| if c == '|' { '/' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_LEGACY_LATCH_REASON.to_owned();
+    }
+    trimmed.chars().take(MAX_LATCH_REASON_CHARS).collect()
+}
+
+/// Encodes a backwards-compatible WAL `SessionMarker` carrying UTC timestamp and reason.
+#[must_use]
+pub fn format_kill_switch_latched_marker(reason: &str, latched_at_utc_ms: i64) -> String {
+    let clean = sanitize_latch_reason(reason);
+    format!("{KILL_SWITCH_LATCHED_PREFIX}ts={latched_at_utc_ms}|reason={clean}")
+}
+
+/// Parses either a legacy `"KILL_SWITCH:LATCHED"` marker or a structured metadata marker.
+#[must_use]
+pub fn parse_kill_switch_marker(note: &str) -> Option<KillSwitchMarkerEvent> {
+    if note == KILL_SWITCH_LATCHED_MARKER {
+        return Some(KillSwitchMarkerEvent::Latched {
+            reason: DEFAULT_LEGACY_LATCH_REASON.to_owned(),
+            latched_at_utc_ms: None,
+        });
+    }
+    if let Some(rest) = note.strip_prefix(KILL_SWITCH_LATCHED_PREFIX) {
+        let mut ts: Option<i64> = None;
+        let mut reason: Option<String> = None;
+        for part in rest.split('|') {
+            if let Some(val) = part.strip_prefix("ts=") {
+                ts = val.trim().parse::<i64>().ok().filter(|&v| v > 0);
+            } else if let Some(val) = part.strip_prefix("reason=") {
+                let clean = sanitize_latch_reason(val);
+                if !clean.is_empty() {
+                    reason = Some(clean);
+                }
+            }
+        }
+        return Some(KillSwitchMarkerEvent::Latched {
+            reason: reason.unwrap_or_else(|| DEFAULT_LEGACY_LATCH_REASON.to_owned()),
+            latched_at_utc_ms: ts,
+        });
+    }
+    if note == KILL_SWITCH_RESET_MARKER || note == KILL_SWITCH_RESET_PAPER_MARKER {
+        return Some(KillSwitchMarkerEvent::Reset);
+    }
+    None
+}
+
+fn now_utc_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
 
 fn default_risk_source() -> String {
     "UI".to_owned()
@@ -226,6 +305,10 @@ pub struct EngineState {
     pub cached_gex: Option<ChainGexReport>,
     /// Cached forensic audit report.
     pub cached_audit: Option<AuditReport>,
+    /// Human-readable reason the kill switch is currently latched, if any.
+    pub kill_switch_reason: Option<String>,
+    /// UTC epoch milliseconds when the kill switch was latched, if recorded.
+    pub kill_switch_latched_at_ms: Option<i64>,
     /// Monotonic order counter.
     order_seq: u64,
     /// Wall clock source.
@@ -278,9 +361,14 @@ impl EngineState {
             mode,
             ..Default::default()
         });
-        if wal_has_latched_kill_switch(wal.path()) {
-            risk.trigger_manual_kill_switch();
-        }
+        let (kill_switch_reason, kill_switch_latched_at_ms) =
+            match wal_latched_kill_switch_info(wal.path()) {
+                Some((reason, ts_ms)) => {
+                    risk.trigger_manual_kill_switch();
+                    (Some(reason), ts_ms)
+                }
+                None => (None, None),
+            };
         Self {
             mode,
             demo_replay: false,
@@ -307,21 +395,32 @@ impl EngineState {
             latencies_ns: VecDeque::new(),
             cached_gex: None,
             cached_audit: None,
+            kill_switch_reason,
+            kill_switch_latched_at_ms,
             order_seq: 0,
             clock: SystemClock,
         }
     }
 
-    /// Latches the manual kill switch in memory and durably records it in the WAL.
+    /// Latches the manual kill switch in memory with default reason and durably records it in the WAL.
     pub fn trip_manual_kill_switch(&mut self) -> Result<u64, String> {
+        self.trip_manual_kill_switch_with_reason("Manual panic button")
+    }
+
+    /// Latches the kill switch in memory with an explicit cause and UTC timestamp, durably persisted in the WAL.
+    pub fn trip_manual_kill_switch_with_reason(&mut self, reason: &str) -> Result<u64, String> {
+        let clean_reason = sanitize_latch_reason(reason);
+        let ts_ms = now_utc_millis();
         self.risk.trigger_manual_kill_switch();
+        self.kill_switch_reason = Some(clean_reason.clone());
+        self.kill_switch_latched_at_ms = Some(ts_ms);
         let now_ns = self.clock.now_ns();
         let seq = self
             .wal
             .append_at(
                 now_ns,
                 &Event::SessionMarker {
-                    note: KILL_SWITCH_LATCHED_MARKER.to_owned(),
+                    note: format_kill_switch_latched_marker(&clean_reason, ts_ms),
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -336,6 +435,8 @@ impl EngineState {
             return Err("kill-switch reset is strictly restricted to PAPER_ONLY mode".to_owned());
         }
         self.risk.reset_manual_kill_switch();
+        self.kill_switch_reason = None;
+        self.kill_switch_latched_at_ms = None;
         let now_ns = self.clock.now_ns();
         let seq = self
             .wal
@@ -738,6 +839,7 @@ impl EngineState {
         let _ = self
             .wal
             .append_at(now_ns, &Event::OrderSubmitted(intent.clone()));
+        let was_tripped = self.risk.is_kill_switch_tripped();
         let verdict = self.risk.evaluate(&intent, mark_price, &snapshot, now_ns);
         let _ = self.wal.append_at(
             now_ns,
@@ -746,6 +848,19 @@ impl EngineState {
                 verdict: verdict.clone(),
             },
         );
+        if !was_tripped && self.risk.is_kill_switch_tripped() {
+            let reason = "DailyLossCap breached";
+            let ts_ms = now_utc_millis();
+            self.kill_switch_reason = Some(reason.to_owned());
+            self.kill_switch_latched_at_ms = Some(ts_ms);
+            let _ = self.wal.append_at(
+                now_ns,
+                &Event::SessionMarker {
+                    note: format_kill_switch_latched_marker(reason, ts_ms),
+                },
+            );
+            let _ = self.wal.flush_and_sync();
+        }
 
         let latency_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.record_latency(latency_ns);
@@ -1197,18 +1312,21 @@ fn sanitize_note(raw: Option<&str>) -> Option<String> {
     Some(trimmed.chars().take(MAX_ORDER_NOTE_CHARS).collect())
 }
 
-/// Scans an existing WAL file and returns `true` if the latest kill-switch marker is latched.
-fn wal_has_latched_kill_switch(path: &std::path::Path) -> bool {
+/// Scans an existing WAL file and returns the latest latched `(reason, Option<utc_ms>)`, if active.
+fn wal_latched_kill_switch_info(path: &std::path::Path) -> Option<(String, Option<i64>)> {
     let Ok(replay) = th_wal::replay_from_path(path) else {
-        return false;
+        return None;
     };
-    let mut latched = false;
+    let mut latched: Option<(String, Option<i64>)> = None;
     for rec in replay.records {
         if let Event::SessionMarker { note } = rec.event {
-            if note == KILL_SWITCH_LATCHED_MARKER {
-                latched = true;
-            } else if note == KILL_SWITCH_RESET_MARKER || note == KILL_SWITCH_RESET_PAPER_MARKER {
-                latched = false;
+            match parse_kill_switch_marker(&note) {
+                Some(KillSwitchMarkerEvent::Latched {
+                    reason,
+                    latched_at_utc_ms,
+                }) => latched = Some((reason, latched_at_utc_ms)),
+                Some(KillSwitchMarkerEvent::Reset) => latched = None,
+                None => {}
             }
         }
     }

@@ -642,6 +642,49 @@ export function computeAuditChart(roundTrips, maxDailyLossPaise, width = 1200, h
   };
 }
 
+const IST_MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/**
+ * Pure integer UTC epoch-milliseconds -> IST display formatter (e.g., "27 Dec 14:20 IST").
+ * Uses Howard Hinnant's exact Gregorian calendar algorithm so output never varies by host locale.
+ */
+export function formatIstTimestamp(utcMs) {
+  if (typeof utcMs !== 'number' || !Number.isFinite(utcMs) || utcMs <= 0) {
+    return null;
+  }
+  const totalSecs = Math.floor(utcMs / 1000) + 19_800; // UTC+05:30
+  const days = Math.floor(totalSecs / 86_400);
+  const secsOfDay = ((totalSecs % 86_400) + 86_400) % 86_400;
+
+  // Exact civil_from_days (integer arithmetic only)
+  const z = days + 719_468;
+  const era = Math.floor(z / 146_097);
+  const doe = z - era * 146_097;
+  const yoe = Math.floor(
+    (doe - Math.floor(doe / 1_460) + Math.floor(doe / 36_524) - Math.floor(doe / 146_096)) / 365,
+  );
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+  const mp = Math.floor((5 * doy + 2) / 153);
+  const day = doy - Math.floor((153 * mp + 2) / 5) + 1;
+  const month = mp < 10 ? mp + 3 : mp - 9;
+
+  const hh = String(Math.floor(secsOfDay / 3_600)).padStart(2, '0');
+  const mm = String(Math.floor((secsOfDay % 3_600) / 60)).padStart(2, '0');
+  const monLabel = IST_MONTH_NAMES[month - 1] ?? 'Jan';
+  return `${day} ${monLabel} ${hh}:${mm} IST`;
+}
+
+/**
+ * Formats a compact kill-switch latch description combining IST time and WAL-persisted cause.
+ */
+export function formatKillSwitchBanner(reason, latchedAtMs, suffix) {
+  const ist = formatIstTimestamp(latchedAtMs);
+  const cleanReason =
+    typeof reason === 'string' && reason.trim().length > 0 ? reason.trim() : 'Persisted WAL latch';
+  const head = ist ? `Latched ${ist} · ${cleanReason}` : `Latched · ${cleanReason}`;
+  return suffix ? `${head} — ${suffix}` : head;
+}
+
 /**
  * Auto-detects Indian broker CSV source label from backend enum or CSV header text.
  */

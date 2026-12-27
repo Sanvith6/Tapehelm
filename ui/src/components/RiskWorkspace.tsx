@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import type { RiskFeedResponse } from '../types';
-import { formatLatencyNs, groupIndianInteger } from './Formatters';
+import { formatKillSwitchBanner, formatLatencyNs, groupIndianInteger } from './Formatters';
 import {
   IconCheck,
   IconCopy,
@@ -198,7 +198,11 @@ export function RiskWorkspace({
               </div>
               <div className="text-[12px] mt-0.5" style={{ color: 'var(--text-secondary)' }}>
                 {latched
-                  ? 'Persisted to WAL across restarts. Risk-increasing orders are blocked.'
+                  ? formatKillSwitchBanner(
+                      risk?.kill_switch_reason,
+                      risk?.kill_switch_latched_at_ms,
+                      'Persisted to WAL across restarts.',
+                    )
                   : 'All 6 pre-trade gates actively guarding UI, OpenAlgo, MCP, and agent hooks.'}
               </div>
             </div>

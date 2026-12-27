@@ -33,6 +33,7 @@ pub fn build_router_with_compat(state: AppState, compat_v1: Option<Router>) -> R
         .route("/paper/order", post(api_paper_order))
         .route("/paper/order/:order_id/cancel", post(api_cancel_paper_order))
         .route("/paper/order/:order_id/modify", post(api_modify_paper_order))
+        .route("/risk", get(api_risk_feed))
         .route("/risk/kill-switch", post(api_kill_switch))
         .route("/risk/kill-switch/reset", post(api_reset_kill_switch))
         .route("/risk/agent-event", post(api_risk_agent_event))
@@ -246,6 +247,9 @@ async fn api_paper(State(state): State<AppState>) -> Response {
 
     Json(json!({
         "demo_replay": guard.demo_replay,
+        "kill_switch_tripped": guard.risk.is_kill_switch_tripped(),
+        "kill_switch_reason": guard.kill_switch_reason,
+        "kill_switch_latched_at_ms": guard.kill_switch_latched_at_ms,
         "ticks": ticks,
         "symbol_tokens": sym_map,
         "token_to_symbol": tok_meta,
@@ -517,7 +521,19 @@ async fn api_modify_paper_order(
     }
 }
 
-async fn api_kill_switch(State(state): State<AppState>) -> Response {
+async fn api_kill_switch(
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> Response {
+    let reason = if body.is_empty() {
+        "API kill-switch trigger".to_owned()
+    } else {
+        serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|v| v.get("reason").and_then(Value::as_str).map(str::to_owned))
+            .map(|r| crate::state::sanitize_latch_reason(&r))
+            .unwrap_or_else(|| "API kill-switch trigger".to_owned())
+    };
     let forwarder = {
         let Ok(guard) = state.engine.lock() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
@@ -531,7 +547,7 @@ async fn api_kill_switch(State(state): State<AppState>) -> Response {
         }
         guard.remote_forwarder.clone()
     };
-    if let Some(fwd) = forwarder {
+    let (ks_reason, ks_ts_ms) = if let Some(fwd) = forwarder {
         let res = tokio::task::spawn_blocking(move || fwd.trip_kill_switch())
             .await
             .map_err(|e| e.to_string())
@@ -539,18 +555,38 @@ async fn api_kill_switch(State(state): State<AppState>) -> Response {
         if let Err(msg) = res {
             return (StatusCode::BAD_GATEWAY, msg).into_response();
         }
+        let guard = state.engine.lock().ok();
+        (
+            guard
+                .as_ref()
+                .and_then(|g| g.kill_switch_reason.clone())
+                .or(Some(reason)),
+            guard.and_then(|g| g.kill_switch_latched_at_ms),
+        )
     } else {
         let Ok(mut guard) = state.engine.lock() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
         };
-        if let Err(msg) = guard.trip_manual_kill_switch() {
+        if let Err(msg) = guard.trip_manual_kill_switch_with_reason(&reason) {
             return (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response();
         }
-    }
+        (guard.kill_switch_reason.clone(), guard.kill_switch_latched_at_ms)
+    };
     let _ = state.events_tx.send(
-        json!({ "type": "RiskEvent", "kill_switch_tripped": true }).to_string(),
+        json!({
+            "type": "RiskEvent",
+            "kill_switch_tripped": true,
+            "kill_switch_reason": ks_reason,
+            "kill_switch_latched_at_ms": ks_ts_ms
+        })
+        .to_string(),
     );
-    Json(json!({ "kill_switch_tripped": true })).into_response()
+    Json(json!({
+        "kill_switch_tripped": true,
+        "kill_switch_reason": ks_reason,
+        "kill_switch_latched_at_ms": ks_ts_ms
+    }))
+    .into_response()
 }
 
 async fn api_reset_kill_switch(State(state): State<AppState>) -> Response {
@@ -685,6 +721,8 @@ async fn api_risk_feed(State(state): State<AppState>) -> Response {
         .collect();
     Json(json!({
         "kill_switch_tripped": guard.risk.is_kill_switch_tripped(),
+        "kill_switch_reason": guard.kill_switch_reason,
+        "kill_switch_latched_at_ms": guard.kill_switch_latched_at_ms,
         "p50_ns": p50_ns,
         "p95_ns": p95_ns,
         "p99_ns": p99_ns,

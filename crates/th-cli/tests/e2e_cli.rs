@@ -922,7 +922,7 @@ async fn sprint5c_parquet_replay_connect_write_forwarding_and_dhan_live_feed() {
     );
     assert!(d_rep.records.iter().any(|r| matches!(
         &r.event,
-        th_core::Event::SessionMarker { note } if note == "KILL_SWITCH:LATCHED"
+        th_core::Event::SessionMarker { note } if note.starts_with("KILL_SWITCH:LATCHED")
     )));
 
     // 3. Offline mock DhanHQ v2 server: `record --broker dhan` ingests live ticks, 0 POST /orders!

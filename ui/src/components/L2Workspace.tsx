@@ -7,6 +7,7 @@ import {
   estimateNotionalPaise,
   formatE4,
   formatInrPaise,
+  formatKillSwitchBanner,
   formatPriceE4Inr,
   groupIndianInteger,
   resolveChartReadout,
@@ -28,6 +29,8 @@ interface L2WorkspaceProps {
   onSelectBookToken: (tok: number) => void;
   priceHistory: Record<string, SparkSample[]>;
   killSwitchTripped: boolean;
+  killSwitchReason?: string | null;
+  killSwitchLatchedAtMs?: number | null;
   maxDailyLossPaise: number;
   symbol: string;
   setSymbol: (v: string) => void;
@@ -985,7 +988,13 @@ export function L2Workspace(props: L2WorkspaceProps) {
                   }}
                 >
                   <IconShieldAlert size={14} />
-                  <span>Kill switch latched — only position-reducing orders allowed</span>
+                  <span>
+                    {formatKillSwitchBanner(
+                      props.killSwitchReason,
+                      props.killSwitchLatchedAtMs,
+                      'only position-reducing orders allowed',
+                    )}
+                  </span>
                 </div>
               )}
 

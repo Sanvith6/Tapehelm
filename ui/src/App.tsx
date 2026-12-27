@@ -462,11 +462,14 @@ export default function App() {
 
   const triggerKillSwitch = async () => {
     try {
-      await apiFetch('/api/risk/kill-switch', { method: 'POST' });
+      await apiFetch('/api/risk/kill-switch', {
+        method: 'POST',
+        body: JSON.stringify({ reason: 'Manual panic button' }),
+      });
       pushToast(
         'error',
         'Kill Switch Latched',
-        'Persisted to WAL — risk-increasing orders blocked.',
+        'Manual panic button — persisted to WAL across restarts.',
       );
       await refreshCore();
     } catch (e) {
@@ -625,6 +628,9 @@ export default function App() {
   const openOrdersCount = paper?.open_orders?.length ?? 0;
   const blockedRiskCount = (risk?.events ?? []).filter((e) => e.verdict === 'BLOCKED').length;
   const killTripped = Boolean(health?.kill_switch_tripped || risk?.kill_switch_tripped);
+  const killSwitchReason = risk?.kill_switch_reason ?? paper?.kill_switch_reason ?? null;
+  const killSwitchLatchedAtMs =
+    risk?.kill_switch_latched_at_ms ?? paper?.kill_switch_latched_at_ms ?? null;
   const modeLabel = health?.mode ?? 'PAPER_ONLY';
 
   return (
@@ -651,6 +657,8 @@ export default function App() {
             onSelectBookToken={handleSelectBookToken}
             priceHistory={priceHistory}
             killSwitchTripped={killTripped}
+            killSwitchReason={killSwitchReason}
+            killSwitchLatchedAtMs={killSwitchLatchedAtMs}
             maxDailyLossPaise={audit?.max_daily_loss_paise ?? 300_000}
             symbol={symbol}
             setSymbol={handleUserEditSymbol}

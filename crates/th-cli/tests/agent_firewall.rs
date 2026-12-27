@@ -334,3 +334,166 @@ fn claude_hook_protocol_and_market_protection_and_new_mutations() {
     assert_eq!(mv["live_confirm_blocked"], true);
     assert_eq!(mv["market_protection"], -1);
 }
+
+#[test]
+fn guard_test_cli_text_and_json_pass_without_spawning_mock_kite() {
+    let bin = find_bin("tapehelm", "th-cli");
+    let mk = find_bin("mock-kite", "th-mock-kite");
+    let tmp = TempDir::new().unwrap();
+    let missing_console = tmp.path().join("nonexistent_console.json");
+
+    let text_out = Command::new(&bin)
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+        .env("TAPEHELM_CONSOLE_FILE", &missing_console)
+        .env_remove("TAPEHELM_TOKEN")
+        .args(["guard", "test"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        text_out.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&text_out.stdout),
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let txt = String::from_utf8_lossy(&text_out.stdout);
+    assert!(txt.contains("[PASS] 1/3 OS Hook Block (--confirm)"), "{txt}");
+    assert!(txt.contains("[PASS] 2/3 Credential Protection"), "{txt}");
+    assert!(
+        txt.contains("[PASS] 3/3 Transparent Paper L2 Interception"),
+        "{txt}"
+    );
+    assert!(txt.contains("real_kite_spawns=0"), "{txt}");
+
+    let json_out = Command::new(&bin)
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+        .env("TAPEHELM_CONSOLE_FILE", &missing_console)
+        .env_remove("TAPEHELM_TOKEN")
+        .args(["guard", "test", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(json_out.status.code(), Some(0));
+    let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["real_kite_spawns"], 0);
+    let checks = v["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 3);
+    assert!(checks.iter().all(|c| c["passed"] == true));
+    assert_eq!(checks[2]["paper"], true);
+    assert_eq!(checks[2]["live_confirm_blocked"], true);
+    assert!(checks[2]["fees_paise"].as_i64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn console_discovery_auto_streams_hook_and_proxy_without_token_env_or_leak() {
+    use std::io::{BufRead, BufReader};
+
+    let bin = find_bin("tapehelm", "th-cli");
+    let mk = find_bin("mock-kite", "th-mock-kite");
+    let tmp = TempDir::new().unwrap();
+    let wal_path = tmp.path().join("disc.wal");
+    let disc_path = tmp.path().join("console.json");
+
+    let mut child = Command::new(&bin)
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+        .env("TAPEHELM_CONSOLE_FILE", &disc_path)
+        .args([
+            "up",
+            "--port",
+            "0",
+            "--demo-replay",
+            "--wal",
+            wal_path.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+
+    // Wait briefly for console.json write
+    for _ in 0..40 {
+        if disc_path.is_file() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(disc_path.is_file(), "tapehelm up did not write TAPEHELM_CONSOLE_FILE");
+    let disc: Value =
+        serde_json::from_str(&std::fs::read_to_string(&disc_path).unwrap()).unwrap();
+    let base_url = disc["url"].as_str().unwrap().to_owned();
+    let token = disc["token"].as_str().unwrap().to_owned();
+    assert!(base_url.starts_with("http://127.0.0.1:"));
+    assert_eq!(disc["pid"].as_u64(), Some(u64::from(child.id())));
+    assert!(disc["started_at_utc_ms"].as_i64().unwrap() > 0);
+
+    // Run `hook check` with NO TAPEHELM_TOKEN / TAPEHELM_CONSOLE_URL env vars.
+    let hook_out = Command::new(&bin)
+        .env("TAPEHELM_CONSOLE_FILE", &disc_path)
+        .env_remove("TAPEHELM_TOKEN")
+        .env_remove("TAPEHELM_CONSOLE_URL")
+        .args([
+            "hook",
+            "check",
+            "--command",
+            "kite orders place --symbol INFY --qty 10 --confirm",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(hook_out.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&hook_out.stdout).contains(&token));
+    assert!(!String::from_utf8_lossy(&hook_out.stderr).contains(&token));
+
+    // Run `kite` proxy with NO TAPEHELM_TOKEN / TAPEHELM_CONSOLE_URL env vars.
+    let proxy_out = Command::new(&bin)
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+        .env("TAPEHELM_CONSOLE_FILE", &disc_path)
+        .env_remove("TAPEHELM_TOKEN")
+        .env_remove("TAPEHELM_CONSOLE_URL")
+        .args([
+            "kite",
+            "orders",
+            "place",
+            "--symbol",
+            "INFY",
+            "--qty",
+            "10",
+            "--confirm",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(proxy_out.status.code(), Some(0));
+    assert!(!String::from_utf8_lossy(&proxy_out.stdout).contains(&token));
+    assert!(!String::from_utf8_lossy(&proxy_out.stderr).contains(&token));
+
+    // Verify both HOOK_GUARD and KITE_PROXY landed in `/api/risk/feed` and `/api/risk` alias works.
+    let client = reqwest::Client::new();
+    let feed: Value = client
+        .get(format!("{base_url}/api/risk"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let events = feed["events"].as_array().unwrap();
+    assert!(
+        events.iter().any(|e| e["source"] == "HOOK_GUARD" && e["verdict"] == "BLOCKED"),
+        "missing auto-discovered HOOK_GUARD event: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e["source"] == "KITE_PROXY" && e["verdict"] == "ALLOWED"),
+        "missing auto-discovered KITE_PROXY event: {events:?}"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+}

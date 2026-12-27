@@ -185,7 +185,7 @@ fn print_usage() {
            tapehelm hook check [--command <CMD>] [--console-url <URL>]\n\
            tapehelm agent install [--target claude|cursor|all] [--dry-run] [--uninstall]\n\
            tapehelm kite <ARGS...>\n\
-           tapehelm guard --exec -- <CMD...>\n\
+           tapehelm guard test [--json] | --exec -- <CMD...>\n\
            tapehelm completions <bash|zsh|fish|powershell>\n\
            tapehelm mcp serve [--mode read-only|paper-only]\n\
            tapehelm mcp config\n\
@@ -265,8 +265,10 @@ fn print_subcommand_usage(sub: &str) -> bool {
              Transparent sandbox proxy: passes safe read-only kite commands through, intercepts mutating or --confirm calls into L2 paper sandbox.\n"
         }
         "guard" => {
-            "Usage: tapehelm guard --exec -- <CMD> [ARGS...]\n\
-             Validates a command against the Tapehelm firewall before executing directly (no shell).\n"
+            "Usage:\n\
+               tapehelm guard test [--json]\n\
+               tapehelm guard --exec -- <CMD> [ARGS...]\n\
+             Runs the 3-check zero-side-effect firewall self-proof or guards a command before executing directly (no shell).\n"
         }
         "completions" => {
             "Usage: tapehelm completions <bash|zsh|fish|powershell>\n\
@@ -1375,6 +1377,8 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
     let mut engine = EngineState::new(mode, kite, wal, Warehouse::new(&wh_root), underlying);
     engine.demo_replay = use_demo;
     let was_latched = engine.risk.is_kill_switch_tripped();
+    let prev_ks_reason = engine.kill_switch_reason.clone();
+    let prev_ks_ts = engine.kill_switch_latched_at_ms;
     let mut risk_cfg = RiskConfig {
         mode,
         max_daily_loss_paise: max_daily_loss_inr.max(1).saturating_mul(100),
@@ -1389,6 +1393,8 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
     engine.risk = RiskKernel::new(risk_cfg);
     if was_latched {
         engine.risk.trigger_manual_kill_switch();
+        engine.kill_switch_reason = prev_ks_reason;
+        engine.kill_switch_latched_at_ms = prev_ks_ts;
     }
     engine.audit_config.max_daily_loss_paise = max_daily_loss_inr.max(1).saturating_mul(100);
 
@@ -1460,7 +1466,15 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
     rt.block_on(async move {
         let listener = bind_localhost(port).await.map_err(|e| e.to_string())?;
         let local_port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        println!("TAPEHELM console listening on http://127.0.0.1:{local_port}/#token={token}");
+        let console_base_url = format!("http://127.0.0.1:{local_port}");
+        let _console_guard = match agent::ConsoleDiscoveryGuard::write(&console_base_url, &token) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                eprintln!("warning: console auto-discovery file not written: {e}");
+                None
+            }
+        };
+        println!("TAPEHELM console listening on {console_base_url}/#token={token}");
         let _ = std::io::Write::flush(&mut std::io::stdout());
 
         let stop_stream_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));

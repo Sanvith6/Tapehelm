@@ -401,7 +401,7 @@ fn dispatch_sync_request(rpc: &RpcState, req: SyncRequest) -> SyncResponse {
                     message: "engine lock poisoned".to_owned(),
                 };
             };
-            if let Err(msg) = guard.trip_manual_kill_switch() {
+            if let Err(msg) = guard.trip_manual_kill_switch_with_reason("API kill-switch trigger") {
                 return SyncResponse::Error {
                     code: 500,
                     message: msg,
