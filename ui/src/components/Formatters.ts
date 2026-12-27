@@ -1,6 +1,7 @@
 export {
   appendSparkSample,
   buildGexRegimeSummary,
+  buildProofCardData,
   computeAuditChart,
   computeAuditCurves,
   computeDepthMetrics,
@@ -14,6 +15,8 @@ export {
   formatInr,
   formatInrPaise,
   formatInrSymbol,
+  formatIstTimestamp,
+  formatKillSwitchBanner,
   formatLatencyNs,
   formatPaise,
   formatPriceE4Inr,

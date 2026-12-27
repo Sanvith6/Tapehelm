@@ -25,6 +25,7 @@ interface TopBarProps {
   health: HealthResponse | null;
   wsConnected: boolean;
   hasLiveTicks: boolean;
+  demoReplay?: boolean;
   openOrdersCount: number;
   blockedRiskCount: number;
   onTriggerKillSwitch: () => Promise<void>;
@@ -46,6 +47,7 @@ export function TopBar({
   health,
   wsConnected,
   hasLiveTicks,
+  demoReplay = false,
   openOrdersCount,
   blockedRiskCount,
   onTriggerKillSwitch,
@@ -118,20 +120,22 @@ export function TopBar({
     }
   };
 
-  const isDemoReplay = !health?.authenticated && hasLiveTicks;
+  const isDemoReplay = Boolean(
+    demoReplay || health?.demo_replay || (!health?.authenticated && hasLiveTicks),
+  );
   const showSessionBanner =
     Boolean(health?.session_nudge) && !health?.authenticated && !isDemoReplay && !bannerDismissed;
 
   const modeShort = health?.mode === 'READ_ONLY' ? 'Read-Only' : 'Paper';
-  const feedLabel = health?.authenticated
-    ? `Live · ${modeShort}`
-    : isDemoReplay
-      ? `Demo · ${modeShort}`
+  const feedLabel = isDemoReplay
+    ? `Demo · ${modeShort}`
+    : health?.authenticated
+      ? `Live · ${modeShort}`
       : `Offline · ${modeShort}`;
-  const dotClass = health?.authenticated
-    ? 'th-dot-live'
-    : isDemoReplay
-      ? 'th-dot-info'
+  const dotClass = isDemoReplay
+    ? 'th-dot-info'
+    : health?.authenticated
+      ? 'th-dot-live'
       : 'th-dot-warn';
 
   return (

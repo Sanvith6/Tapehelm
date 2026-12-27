@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use th_core::{Event, Price, Qty};
 use th_server::{
-    EngineState, ExtendedOrderMeta, PaperOrderParams, RemoteForwarder, KILL_SWITCH_LATCHED_MARKER,
+    parse_kill_switch_marker, EngineState, ExtendedOrderMeta, KillSwitchMarkerEvent,
+    PaperOrderParams, RemoteForwarder,
 };
 use th_sync::{
     PaperOrderDto, ReplayGuard, SyncCipher, SyncRequest, SyncResponse, WalMirror, DIR_C2S, DIR_S2C,
@@ -146,10 +147,23 @@ impl RemoteSyncClient {
                                                 .cloned();
                                             g.ingest_tick(existing_sym.as_deref(), tick);
                                         }
-                                        Ok(Event::SessionMarker { note })
-                                            if note == KILL_SWITCH_LATCHED_MARKER =>
-                                        {
-                                            g.risk.trigger_manual_kill_switch();
+                                        Ok(Event::SessionMarker { note }) => {
+                                            match parse_kill_switch_marker(&note) {
+                                                Some(KillSwitchMarkerEvent::Latched {
+                                                    reason,
+                                                    latched_at_utc_ms,
+                                                }) => {
+                                                    g.risk.trigger_manual_kill_switch();
+                                                    g.kill_switch_reason = Some(reason);
+                                                    g.kill_switch_latched_at_ms = latched_at_utc_ms;
+                                                }
+                                                Some(KillSwitchMarkerEvent::Reset) => {
+                                                    g.risk.reset_manual_kill_switch();
+                                                    g.kill_switch_reason = None;
+                                                    g.kill_switch_latched_at_ms = None;
+                                                }
+                                                None => {}
+                                            }
                                         }
                                         _ => {}
                                     }

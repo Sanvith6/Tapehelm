@@ -1,5 +1,6 @@
 //! `tapehelm` single-binary CLI entrypoint for Phase 1.
 
+mod agent;
 mod config;
 mod remote;
 mod watch;
@@ -77,7 +78,28 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
+    if args.is_empty() {
+        let mut defaults = vec!["--compat".to_owned(), "openalgo-v1".to_owned()];
+        let kite_authed = KiteAdapter::from_env(ExecutionMode::ReadOnly)
+            .doctor(true)
+            .is_ok_and(|d| d.ok && d.authenticated);
+        if !kite_authed {
+            defaults.push("--demo-replay".to_owned());
+        }
+        let sample_csv = PathBuf::from("tests/fixtures/sample_console_tradebook.csv");
+        if sample_csv.is_file() {
+            defaults.push("--csv".to_owned());
+            defaults.push(sample_csv.to_string_lossy().into_owned());
+        }
+        return match cmd_up(&defaults) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         print_usage();
         return ExitCode::SUCCESS;
     }
@@ -91,6 +113,23 @@ fn main() -> ExitCode {
 
     let sub = args[0].as_str();
     let rest = &args[1..];
+    if sub == "kite" {
+        return agent::cmd_kite_proxy(rest);
+    }
+    if sub == "hook" {
+        if rest.iter().any(|a| a == "--help" || a == "-h") {
+            let _ = print_subcommand_usage(sub);
+            return ExitCode::SUCCESS;
+        }
+        return agent::cmd_hook(rest);
+    }
+    if sub == "guard" {
+        if rest.iter().any(|a| a == "--help" || a == "-h") {
+            let _ = print_subcommand_usage(sub);
+            return ExitCode::SUCCESS;
+        }
+        return agent::cmd_guard(rest);
+    }
     if rest.iter().any(|a| a == "--help" || a == "-h") {
         if print_subcommand_usage(sub) {
             return ExitCode::SUCCESS;
@@ -110,6 +149,7 @@ fn main() -> ExitCode {
         "connect" => cmd_connect(rest),
         "watch" => cmd_watch(rest),
         "init" => cmd_init(rest),
+        "agent" => agent::cmd_agent(rest),
         "completions" => cmd_completions(rest),
         "mcp" => cmd_mcp(rest),
         other => {
@@ -141,7 +181,11 @@ fn print_usage() {
            tapehelm up [--config <path>] [--port <7700>] [--broker kite|dhan] [--mode paper-only|read-only] [--symbols <EXCH:SYM,...>] [--underlying <NIFTY>] [--max-daily-loss <inr>] [--csv <path>] [--demo-replay] [--compat openalgo-v1] [--compat-apikey <key>] [--wal <path>]\n\
            tapehelm daemon [--bind 127.0.0.1:7700] [--broker kite|dhan] [--mode paper-only|read-only] [--tls-cert <pem> --tls-key <pem>] [--allow-insecure-http] [--compat openalgo-v1] [--compat-apikey <key>] [--demo-replay] [--wal <path>]\n\
            tapehelm connect --remote <url> --token <hex> [--port 7701] [--mirror-wal <path>] [--read-only]\n\
-           tapehelm watch [--config <path>] [--broker kite|dhan] [--max-daily-loss <inr>] [--max-qty-jump <pct>] [--poll-secs <n>] [--webhook <https-url>] [--wal <path>] [--once] [--json]\n\
+           tapehelm watch [--config <path>] [--broker kite|dhan] [--max-daily-loss <inr>] [--max-qty-jump <pct>] [--poll-secs <n>] [--webhook <https-url>] [--flip-alert <UNDERLYING>] [--wal <path>] [--once] [--json]\n\
+           tapehelm hook check [--command <CMD>] [--console-url <URL>]\n\
+           tapehelm agent install [--target claude|cursor|all] [--dry-run] [--uninstall]\n\
+           tapehelm kite <ARGS...>\n\
+           tapehelm guard test [--json] | --exec -- <CMD...>\n\
            tapehelm completions <bash|zsh|fish|powershell>\n\
            tapehelm mcp serve [--mode read-only|paper-only]\n\
            tapehelm mcp config\n\
@@ -198,15 +242,33 @@ fn print_subcommand_usage(sub: &str) -> bool {
              Connects a localhost console to a remote `tapehelm daemon` over AEAD v2 RPC (forwards paper orders/cancels/modifies/kill-switch by default; pass --read-only for mirror-only 403 mode).\n"
         }
         "watch" => {
-            "Usage: tapehelm watch [--config <path>] [--broker kite|dhan] [--max-daily-loss <inr>] [--max-qty-jump <pct>] [--poll-secs <n>] [--webhook <https-url>] [--wal <path>] [--once] [--json]\n\
-             Passive 100% READ-ONLY live account P&L and revenge lot-jump guardian.\n\
-             NEVER places, modifies, or cancels broker orders. Webhooks require https:// (except localhost/127.0.0.1).\n"
+            "Usage: tapehelm watch [--config <path>] [--broker kite|dhan] [--max-daily-loss <inr>] [--max-qty-jump <pct>] [--poll-secs <n>] [--webhook <https-url>] [--flip-alert <UNDERLYING>] [--wal <path>] [--once] [--json]\n\
+             Passive 100% READ-ONLY live account P&L, revenge lot-jump, and Zero-Gamma Flip crossing guardian.\n\
+             NEVER places, modifies, or cancels broker orders. Webhooks require https:// to public hosts (except loopback http://127.0.0.1/localhost).\n"
         }
         "mcp" => {
             "Usage:\n\
                tapehelm mcp serve [--mode read-only|paper-only]\n\
                tapehelm mcp config\n\
              Runs the fail-closed stdio JSON-RPC 2.0 MCP server or prints client config snippets.\n"
+        }
+        "hook" => {
+            "Usage: tapehelm hook check [--command <CMD>] [--console-url <URL>]\n\
+             PreToolUse safety hook blocking direct live kite mutations, --confirm, and credential reads (exit 2).\n"
+        }
+        "agent" => {
+            "Usage: tapehelm agent install [--target claude|cursor|all] [--dry-run] [--uninstall] [--home <DIR>]\n\
+             Safely merges Tapehelm's PreToolUse hook and SKILL.md without clobbering existing settings.\n"
+        }
+        "kite" => {
+            "Usage: tapehelm kite <ARGS...>\n\
+             Transparent sandbox proxy: passes safe read-only kite commands through, intercepts mutating or --confirm calls into L2 paper sandbox.\n"
+        }
+        "guard" => {
+            "Usage:\n\
+               tapehelm guard test [--json]\n\
+               tapehelm guard --exec -- <CMD> [ARGS...]\n\
+             Runs the 3-check zero-side-effect firewall self-proof or guards a command before executing directly (no shell).\n"
         }
         "completions" => {
             "Usage: tapehelm completions <bash|zsh|fish|powershell>\n\
@@ -389,6 +451,7 @@ fn cmd_watch(args: &[String]) -> Result<(), String> {
         .ok()
         .filter(|s| !s.is_empty())
         .or(file_cfg.webhook_url);
+    let mut flip_alert_underlying: Option<String> = None;
     let mut wal_path: Option<PathBuf> = None;
     let mut once = false;
     let mut json_mode = false;
@@ -438,6 +501,15 @@ fn cmd_watch(args: &[String]) -> Result<(), String> {
                 );
                 i += 1;
             }
+            "--flip-alert" => {
+                let val = rest
+                    .get(i + 1)
+                    .ok_or_else(|| "missing underlying after --flip-alert".to_owned())?
+                    .trim()
+                    .to_ascii_uppercase();
+                flip_alert_underlying = Some(val);
+                i += 1;
+            }
             "--wal" => {
                 wal_path = Some(PathBuf::from(
                     rest.get(i + 1)
@@ -463,6 +535,7 @@ fn cmd_watch(args: &[String]) -> Result<(), String> {
         max_qty_jump_pct,
         poll_secs: poll_secs.max(1),
         webhook_url,
+        flip_alert_underlying,
         wal_path: wal_file,
         once,
         json_mode,
@@ -1304,6 +1377,8 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
     let mut engine = EngineState::new(mode, kite, wal, Warehouse::new(&wh_root), underlying);
     engine.demo_replay = use_demo;
     let was_latched = engine.risk.is_kill_switch_tripped();
+    let prev_ks_reason = engine.kill_switch_reason.clone();
+    let prev_ks_ts = engine.kill_switch_latched_at_ms;
     let mut risk_cfg = RiskConfig {
         mode,
         max_daily_loss_paise: max_daily_loss_inr.max(1).saturating_mul(100),
@@ -1318,6 +1393,8 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
     engine.risk = RiskKernel::new(risk_cfg);
     if was_latched {
         engine.risk.trigger_manual_kill_switch();
+        engine.kill_switch_reason = prev_ks_reason;
+        engine.kill_switch_latched_at_ms = prev_ks_ts;
     }
     engine.audit_config.max_daily_loss_paise = max_daily_loss_inr.max(1).saturating_mul(100);
 
@@ -1389,7 +1466,15 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
     rt.block_on(async move {
         let listener = bind_localhost(port).await.map_err(|e| e.to_string())?;
         let local_port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        println!("TAPEHELM console listening on http://127.0.0.1:{local_port}/#token={token}");
+        let console_base_url = format!("http://127.0.0.1:{local_port}");
+        let _console_guard = match agent::ConsoleDiscoveryGuard::write(&console_base_url, &token) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                eprintln!("warning: console auto-discovery file not written: {e}");
+                None
+            }
+        };
+        println!("TAPEHELM console listening on {console_base_url}/#token={token}");
         let _ = std::io::Write::flush(&mut std::io::stdout());
 
         let stop_stream_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));

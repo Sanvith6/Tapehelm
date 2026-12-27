@@ -5,6 +5,7 @@ export interface HealthResponse {
   user_id: string | null;
   session_nudge: string | null;
   mode: string;
+  demo_replay?: boolean;
   kill_switch_tripped: boolean;
   wal_seq: number;
   warehouse_stats: {
@@ -37,6 +38,14 @@ export interface PaperPosition {
   symbol: string;
   qty: number;
   avg_entry_price_e4: number;
+  thesis_note?: string | null;
+}
+
+export interface MarketSearchResult {
+  instrument_token: number;
+  exchange: string;
+  symbol: string;
+  display: string;
 }
 
 export interface OpenPaperOrder {
@@ -84,6 +93,9 @@ export interface TokenSymbolInfo {
 
 export interface PaperResponse {
   demo_replay?: boolean;
+  kill_switch_tripped?: boolean;
+  kill_switch_reason?: string | null;
+  kill_switch_latched_at_ms?: number | null;
   ticks: L2Tick[];
   symbol_tokens: Record<string, number>;
   token_to_symbol?: Record<string, TokenSymbolInfo>;
@@ -105,10 +117,13 @@ export interface RiskEvent {
   rule: string | null;
   reason: string | null;
   latency_ns: number;
+  source?: string;
 }
 
 export interface RiskFeedResponse {
   kill_switch_tripped: boolean;
+  kill_switch_reason?: string | null;
+  kill_switch_latched_at_ms?: number | null;
   p50_ns: number;
   p95_ns: number;
   p99_ns: number;

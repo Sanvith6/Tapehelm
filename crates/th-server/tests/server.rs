@@ -469,3 +469,311 @@ async fn token_to_symbol_mapping_and_paper_only_kill_switch_reset_persists_in_wa
         .unwrap();
     assert_eq!(ro_reset.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn risk_agent_event_endpoint_tracks_sources_and_rejects_bad_input() {
+    let (state, _wal) = make_state();
+    let bearer = format!("Bearer {}", state.token);
+    let app = build_router(state);
+
+    // Unauthenticated call -> 401
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/risk/agent-event")
+                .header(header::HOST, "127.0.0.1:7700")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "source": "HOOK_GUARD", "verdict": "BLOCKED" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Invalid source -> 400
+    let bad = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/risk/agent-event")
+                .header(header::HOST, "127.0.0.1:7700")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "source": "UNKNOWN_BOT", "verdict": "BLOCKED" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // Valid HOOK_GUARD event -> 200 and visible in /api/risk/feed
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/risk/agent-event")
+                .header(header::HOST, "127.0.0.1:7700")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "source": "HOOK_GUARD",
+                        "verdict": "BLOCKED",
+                        "symbol": "KITE-CLI",
+                        "rule": "LIVE_CONFIRM_BLOCKED",
+                        "reason": "blocked direct kite --confirm",
+                        "latency_ns": 1200
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+
+    let feed_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/risk/feed")
+                .header(header::HOST, "127.0.0.1:7700")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let feed: Value =
+        serde_json::from_slice(&feed_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let ev = &feed["events"][0];
+    assert_eq!(ev["source"], "HOOK_GUARD");
+    assert_eq!(ev["verdict"], "BLOCKED");
+    assert_eq!(ev["rule"], "LIVE_CONFIRM_BLOCKED");
+}
+
+#[tokio::test]
+async fn market_search_and_subscribe_enforce_auth_validation_and_seed_tick() {
+    let (state, _wal) = make_state();
+    let bearer = format!("Bearer {}", state.token);
+    let app = build_router(state);
+
+    // Unauthenticated search -> 401
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/market/search?q=RELIANCE")
+                .header(header::HOST, "127.0.0.1:7700")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Injection query -> 400
+    let bad = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/market/search?q=--confirm")
+                .header(header::HOST, "127.0.0.1:7700")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // Valid search -> 200 with NSE:RELIANCE
+    let ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/market/search?q=REL")
+                .header(header::HOST, "127.0.0.1:7700")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let sj: Value =
+        serde_json::from_slice(&ok.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(sj["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["display"] == "NSE:RELIANCE"));
+
+    // Subscribe NSE:TCS -> seeds book & exposes token mapping
+    let sub = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/market/subscribe")
+                .header(header::HOST, "127.0.0.1:7700")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "symbol": "NSE:TCS" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sub.status(), StatusCode::OK);
+    let sub_j: Value =
+        serde_json::from_slice(&sub.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(sub_j["display"], "NSE:TCS");
+}
+
+#[tokio::test]
+async fn kill_switch_latch_reason_and_timestamp_persist_and_clear_on_reset() {
+    let wal_file = NamedTempFile::new().unwrap();
+    let wal_path = wal_file.path().to_path_buf();
+    let wh = Warehouse::new(std::env::temp_dir().join("th_srv_latch_meta_wh"));
+    let kite = KiteAdapter::new(mock_kite_bin(), ExecutionMode::PaperOnly);
+    let token = generate_session_token().unwrap();
+    let bearer = format!("Bearer {token}");
+
+    {
+        let (wal, _) =
+            WalWriter::open_or_recover_with_policy(&wal_path, SyncPolicy::AlwaysFsync).unwrap();
+        let engine = EngineState::new(
+            ExecutionMode::PaperOnly,
+            kite.clone(),
+            wal,
+            wh.clone(),
+            "NIFTY".to_owned(),
+        );
+        let (tx, _) = broadcast::channel(16);
+        let app = build_router(AppState {
+            engine: Arc::new(Mutex::new(engine)),
+            token: token.clone(),
+            events_tx: tx,
+        });
+
+        let trip = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/risk/kill-switch")
+                    .header(header::HOST, "127.0.0.1:7700")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "reason": "Manual panic button" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(trip.status(), StatusCode::OK);
+        let tj: Value =
+            serde_json::from_slice(&trip.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(tj["kill_switch_tripped"], true);
+        assert_eq!(tj["kill_switch_reason"], "Manual panic button");
+        assert!(tj["kill_switch_latched_at_ms"].as_i64().unwrap() > 0);
+
+        for endpoint in ["/api/risk", "/api/risk/feed", "/api/paper"] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(endpoint)
+                        .header(header::HOST, "127.0.0.1:7700")
+                        .header(header::AUTHORIZATION, &bearer)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            let j: Value =
+                serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+            assert_eq!(j["kill_switch_tripped"], true, "endpoint {endpoint}");
+            assert_eq!(
+                j["kill_switch_reason"], "Manual panic button",
+                "endpoint {endpoint}"
+            );
+            assert!(
+                j["kill_switch_latched_at_ms"].as_i64().unwrap() > 0,
+                "endpoint {endpoint}"
+            );
+        }
+    }
+
+    // Reopen WAL from disk -> reason and timestamp MUST persist!
+    let (wal2, _) =
+        WalWriter::open_or_recover_with_policy(&wal_path, SyncPolicy::AlwaysFsync).unwrap();
+    let mut eng2 = EngineState::new(
+        ExecutionMode::PaperOnly,
+        kite.clone(),
+        wal2,
+        wh.clone(),
+        "NIFTY".to_owned(),
+    );
+    assert!(eng2.risk.is_kill_switch_tripped());
+    assert_eq!(
+        eng2.kill_switch_reason.as_deref(),
+        Some("Manual panic button")
+    );
+    assert!(eng2.kill_switch_latched_at_ms.unwrap() > 0);
+
+    // Reset in paper mode -> clears reason & timestamp, stays cleared on restart.
+    eng2.reset_paper_kill_switch().unwrap();
+    assert!(!eng2.risk.is_kill_switch_tripped());
+    assert_eq!(eng2.kill_switch_reason, None);
+    assert_eq!(eng2.kill_switch_latched_at_ms, None);
+    drop(eng2);
+
+    let (wal3, _) =
+        WalWriter::open_or_recover_with_policy(&wal_path, SyncPolicy::AlwaysFsync).unwrap();
+    let eng3 = EngineState::new(
+        ExecutionMode::PaperOnly,
+        kite.clone(),
+        wal3,
+        wh.clone(),
+        "NIFTY".to_owned(),
+    );
+    assert!(!eng3.risk.is_kill_switch_tripped());
+    assert_eq!(eng3.kill_switch_reason, None);
+    assert_eq!(eng3.kill_switch_latched_at_ms, None);
+
+    // Legacy `"KILL_SWITCH:LATCHED"` frame replays cleanly with fallback reason & null timestamp.
+    let legacy_file = NamedTempFile::new().unwrap();
+    {
+        let (mut lwal, _) =
+            WalWriter::open_or_recover_with_policy(legacy_file.path(), SyncPolicy::AlwaysFsync)
+                .unwrap();
+        lwal.append_at(
+            1_700_000_000_000_000_000,
+            &th_core::Event::SessionMarker {
+                note: "KILL_SWITCH:LATCHED".to_owned(),
+            },
+        )
+        .unwrap();
+        lwal.flush_and_sync().unwrap();
+    }
+    let (lwal2, _) =
+        WalWriter::open_or_recover_with_policy(legacy_file.path(), SyncPolicy::AlwaysFsync)
+            .unwrap();
+    let leng = EngineState::new(ExecutionMode::PaperOnly, kite, lwal2, wh, "NIFTY".to_owned());
+    assert!(leng.risk.is_kill_switch_tripped());
+    assert_eq!(
+        leng.kill_switch_reason.as_deref(),
+        Some("Persisted WAL latch")
+    );
+    assert_eq!(leng.kill_switch_latched_at_ms, None);
+}

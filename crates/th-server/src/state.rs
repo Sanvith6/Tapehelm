@@ -21,12 +21,104 @@ const MAX_RECENT_FILLS: usize = 100;
 const MAX_LATENCY_SAMPLES: usize = 2_000;
 const MAX_ORDER_NOTE_CHARS: usize = 160;
 
-/// Durable WAL `SessionMarker` note written when the manual kill switch is latched.
+/// Durable WAL `SessionMarker` note written when the manual kill switch is latched (legacy prefix).
 pub const KILL_SWITCH_LATCHED_MARKER: &str = "KILL_SWITCH:LATCHED";
+/// Prefix for structured kill-switch latch markers carrying timestamp and reason.
+pub const KILL_SWITCH_LATCHED_PREFIX: &str = "KILL_SWITCH:LATCHED|";
 /// Durable WAL `SessionMarker` note for explicit paper-only reset.
 pub const KILL_SWITCH_RESET_PAPER_MARKER: &str = "KILL_SWITCH:RESET_PAPER";
 /// Legacy durable WAL `SessionMarker` note recognized during replay.
 pub const KILL_SWITCH_RESET_MARKER: &str = "KILL_SWITCH:RESET";
+/// Prefix for durable WAL `SessionMarker` recording a newly parked resting paper order.
+pub const PAPER_ORDER_OPEN_PREFIX: &str = "PAPER_ORDER_OPEN|";
+/// Prefix for durable WAL `SessionMarker` recording an updated resting paper order.
+pub const PAPER_ORDER_MODIFIED_PREFIX: &str = "PAPER_ORDER_MODIFIED|";
+/// Prefix for durable WAL `SessionMarker` recording a closed (filled/cancelled) resting order.
+pub const PAPER_ORDER_CLOSED_PREFIX: &str = "PAPER_ORDER_CLOSED|";
+const DEFAULT_LEGACY_LATCH_REASON: &str = "Persisted WAL latch";
+const MAX_LATCH_REASON_CHARS: usize = 120;
+
+/// Parsed kill-switch state transition extracted from a WAL `SessionMarker`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KillSwitchMarkerEvent {
+    /// Kill switch latched (supports both legacy `"KILL_SWITCH:LATCHED"` and metadata markers).
+    Latched {
+        /// Human-readable cause for the latch.
+        reason: String,
+        /// UTC epoch milliseconds when latched, if recorded.
+        latched_at_utc_ms: Option<i64>,
+    },
+    /// Kill switch explicitly disarmed (`KILL_SWITCH:RESET_PAPER` or legacy `KILL_SWITCH:RESET`).
+    Reset,
+}
+
+/// Sanitizes a kill-switch latch reason for safe WAL serialization and UI display.
+#[must_use]
+pub fn sanitize_latch_reason(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| if c == '|' { '/' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_LEGACY_LATCH_REASON.to_owned();
+    }
+    trimmed.chars().take(MAX_LATCH_REASON_CHARS).collect()
+}
+
+/// Encodes a backwards-compatible WAL `SessionMarker` carrying UTC timestamp and reason.
+#[must_use]
+pub fn format_kill_switch_latched_marker(reason: &str, latched_at_utc_ms: i64) -> String {
+    let clean = sanitize_latch_reason(reason);
+    format!("{KILL_SWITCH_LATCHED_PREFIX}ts={latched_at_utc_ms}|reason={clean}")
+}
+
+/// Parses either a legacy `"KILL_SWITCH:LATCHED"` marker or a structured metadata marker.
+#[must_use]
+pub fn parse_kill_switch_marker(note: &str) -> Option<KillSwitchMarkerEvent> {
+    if note == KILL_SWITCH_LATCHED_MARKER {
+        return Some(KillSwitchMarkerEvent::Latched {
+            reason: DEFAULT_LEGACY_LATCH_REASON.to_owned(),
+            latched_at_utc_ms: None,
+        });
+    }
+    if let Some(rest) = note.strip_prefix(KILL_SWITCH_LATCHED_PREFIX) {
+        let mut ts: Option<i64> = None;
+        let mut reason: Option<String> = None;
+        for part in rest.split('|') {
+            if let Some(val) = part.strip_prefix("ts=") {
+                ts = val.trim().parse::<i64>().ok().filter(|&v| v > 0);
+            } else if let Some(val) = part.strip_prefix("reason=") {
+                let clean = sanitize_latch_reason(val);
+                if !clean.is_empty() {
+                    reason = Some(clean);
+                }
+            }
+        }
+        return Some(KillSwitchMarkerEvent::Latched {
+            reason: reason.unwrap_or_else(|| DEFAULT_LEGACY_LATCH_REASON.to_owned()),
+            latched_at_utc_ms: ts,
+        });
+    }
+    if note == KILL_SWITCH_RESET_MARKER || note == KILL_SWITCH_RESET_PAPER_MARKER {
+        return Some(KillSwitchMarkerEvent::Reset);
+    }
+    None
+}
+
+fn now_utc_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn default_risk_source() -> String {
+    "UI".to_owned()
+}
+
+/// Valid verdict source tags accepted by `RiskFeedEvent` and `/api/risk/agent-event`.
+pub const ALLOWED_RISK_SOURCES: &[&str] = &["UI", "OPENALGO", "MCP", "HOOK_GUARD", "KITE_PROXY"];
 
 /// Recorded risk evaluation verdict for the live AI Risk Kernel feed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +137,9 @@ pub struct RiskFeedEvent {
     pub reason: Option<String>,
     /// Evaluation + dispatch latency in nanoseconds.
     pub latency_ns: u64,
+    /// Verdict origin tag (`"UI"`, `"OPENALGO"`, `"MCP"`, `"HOOK_GUARD"`, `"KITE_PROXY"`).
+    #[serde(default = "default_risk_source")]
+    pub source: String,
 }
 
 /// Recorded paper execution fill with itemized post-April 2026 fee breakdown.
@@ -132,6 +227,10 @@ pub struct ExtendedOrderMeta {
     pub trailing_offset: Option<Price>,
     /// Optional short operator note.
     pub note: Option<String>,
+    /// Optional verdict origin tag (defaults to `"UI"`).
+    pub source: Option<String>,
+    /// True when an upstream `kite --confirm` flag was stripped/blocked by the sandbox proxy.
+    pub live_confirm_blocked: bool,
 }
 
 /// Callback interface installed in `tapehelm connect` (write-forwarding mode) to proxy
@@ -196,6 +295,8 @@ pub struct EngineState {
     pub token_symbols: BTreeMap<InstrumentToken, String>,
     /// Reverse mapping between symbol and token.
     pub symbol_tokens: BTreeMap<String, InstrumentToken>,
+    /// Latest opening entry thesis note per open position token.
+    pub position_theses: BTreeMap<InstrumentToken, String>,
     /// Whether `cached_audit` was preloaded from the bundled sample tradebook fixture.
     pub audit_is_sample: bool,
     /// Active resting paper orders (`LIMIT`, `SL`, `SL-M`, `TRAILING_SL`).
@@ -212,6 +313,10 @@ pub struct EngineState {
     pub cached_gex: Option<ChainGexReport>,
     /// Cached forensic audit report.
     pub cached_audit: Option<AuditReport>,
+    /// Human-readable reason the kill switch is currently latched, if any.
+    pub kill_switch_reason: Option<String>,
+    /// UTC epoch milliseconds when the kill switch was latched, if recorded.
+    pub kill_switch_latched_at_ms: Option<i64>,
     /// Monotonic order counter.
     order_seq: u64,
     /// Wall clock source.
@@ -264,8 +369,22 @@ impl EngineState {
             mode,
             ..Default::default()
         });
-        if wal_has_latched_kill_switch(wal.path()) {
-            risk.trigger_manual_kill_switch();
+        let recovered = wal_recover_state(wal.path());
+        let (kill_switch_reason, kill_switch_latched_at_ms) = match recovered.kill_switch {
+            Some((reason, ts_ms)) => {
+                risk.trigger_manual_kill_switch();
+                (Some(reason), ts_ms)
+            }
+            None => (None, None),
+        };
+        let mut token_symbols = BTreeMap::new();
+        let mut symbol_tokens = BTreeMap::new();
+        let mut token_to_symbol = std::collections::HashMap::new();
+        for o in &recovered.open_orders {
+            let tok = InstrumentToken(o.instrument_token);
+            token_to_symbol.insert(tok.0, (o.exchange.clone(), o.symbol.clone()));
+            token_symbols.insert(tok, o.symbol.clone());
+            symbol_tokens.insert(o.symbol.clone(), tok);
         }
         Self {
             mode,
@@ -280,33 +399,45 @@ impl EngineState {
             warehouse,
             underlying,
             audit_config: AuditConfig::default(),
-            marks: BTreeMap::new(),
-            token_to_symbol: std::collections::HashMap::new(),
-            token_symbols: BTreeMap::new(),
-            symbol_tokens: BTreeMap::new(),
+            marks: recovered.marks,
+            token_to_symbol,
+            token_symbols,
+            symbol_tokens,
+            position_theses: BTreeMap::new(),
             audit_is_sample: false,
-            open_orders: Vec::new(),
+            open_orders: recovered.open_orders,
             cancelled_orders: VecDeque::new(),
             recent_fills: VecDeque::new(),
             risk_feed: VecDeque::new(),
             latencies_ns: VecDeque::new(),
             cached_gex: None,
             cached_audit: None,
-            order_seq: 0,
+            kill_switch_reason,
+            kill_switch_latched_at_ms,
+            order_seq: recovered.max_order_seq,
             clock: SystemClock,
         }
     }
 
-    /// Latches the manual kill switch in memory and durably records it in the WAL.
+    /// Latches the manual kill switch in memory with default reason and durably records it in the WAL.
     pub fn trip_manual_kill_switch(&mut self) -> Result<u64, String> {
+        self.trip_manual_kill_switch_with_reason("Manual panic button")
+    }
+
+    /// Latches the kill switch in memory with an explicit cause and UTC timestamp, durably persisted in the WAL.
+    pub fn trip_manual_kill_switch_with_reason(&mut self, reason: &str) -> Result<u64, String> {
+        let clean_reason = sanitize_latch_reason(reason);
+        let ts_ms = now_utc_millis();
         self.risk.trigger_manual_kill_switch();
+        self.kill_switch_reason = Some(clean_reason.clone());
+        self.kill_switch_latched_at_ms = Some(ts_ms);
         let now_ns = self.clock.now_ns();
         let seq = self
             .wal
             .append_at(
                 now_ns,
                 &Event::SessionMarker {
-                    note: KILL_SWITCH_LATCHED_MARKER.to_owned(),
+                    note: format_kill_switch_latched_marker(&clean_reason, ts_ms),
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -321,6 +452,8 @@ impl EngineState {
             return Err("kill-switch reset is strictly restricted to PAPER_ONLY mode".to_owned());
         }
         self.risk.reset_manual_kill_switch();
+        self.kill_switch_reason = None;
+        self.kill_switch_latched_at_ms = None;
         let now_ns = self.clock.now_ns();
         let seq = self
             .wal
@@ -415,6 +548,8 @@ impl EngineState {
                 reason: "USER_CANCELLED".to_owned(),
             },
         );
+        self.append_paper_order_closed_marker(now_ns, &removed.order_id);
+        let _ = self.wal.flush_and_sync();
         self.cancelled_orders.push_front(removed.clone());
         while self.cancelled_orders.len() > MAX_RECENT_FILLS {
             let _ = self.cancelled_orders.pop_back();
@@ -507,6 +642,7 @@ impl EngineState {
                     rule: Some(rule.clone()),
                     reason: Some(reason.clone()),
                     latency_ns: 0,
+                    source: "UI".to_owned(),
                 });
                 return Ok(serde_json::json!({
                     "status": "blocked",
@@ -534,8 +670,14 @@ impl EngineState {
         let updated = entry.clone();
         if updated.remaining_qty <= 0 {
             let _ = self.open_orders.remove(idx);
-        } else if let Some(tick) = self.matcher.latest_tick(tok).copied() {
-            self.evaluate_open_orders_on_tick(tick);
+            self.append_paper_order_closed_marker(now_ns, &updated.order_id);
+            let _ = self.wal.flush_and_sync();
+        } else {
+            self.append_paper_order_marker(now_ns, PAPER_ORDER_MODIFIED_PREFIX, &updated);
+            let _ = self.wal.flush_and_sync();
+            if let Some(tick) = self.matcher.latest_tick(tok).copied() {
+                self.evaluate_open_orders_on_tick(tick);
+            }
         }
         let still_open = self
             .open_orders
@@ -564,7 +706,7 @@ impl EngineState {
         }))
     }
 
-    /// Returns `(p50_ns, p95_ns, p99_ns)` from recorded latency samples.
+    /// Returns `(p50_ns, p95_ns, p99_ns)` using nearest-rank percentiles from recorded latency samples.
     #[must_use]
     pub fn latency_percentiles(&self) -> (u64, u64, u64) {
         if self.latencies_ns.is_empty() {
@@ -573,11 +715,11 @@ impl EngineState {
         let mut sorted: Vec<u64> = self.latencies_ns.iter().copied().collect();
         sorted.sort_unstable();
         let n = sorted.len();
-        (
-            sorted[n / 2],
-            sorted[(n * 95) / 100],
-            sorted[(n * 99) / 100],
-        )
+        let pick = |pct: usize| -> u64 {
+            let rank_idx = (n * pct).div_ceil(100).saturating_sub(1).min(n - 1);
+            sorted[rank_idx]
+        };
+        (pick(50), pick(95), pick(99))
     }
 
     /// Evaluates and simulates a paper order strictly through `RiskKernel` -> `L2Matcher`
@@ -616,19 +758,29 @@ impl EngineState {
 
         let (exchange, symbol) = if let Some((pfx, rest)) = symbol.trim().split_once(':') {
             let ex = if pfx.trim().is_empty() {
-                exchange
+                exchange.trim().to_ascii_uppercase()
             } else {
                 pfx.trim().to_ascii_uppercase()
             };
             (ex, rest.trim().to_ascii_uppercase())
         } else {
-            (exchange, symbol.trim().to_owned())
+            (
+                exchange.trim().to_ascii_uppercase(),
+                symbol.trim().to_ascii_uppercase(),
+            )
         };
 
         let t0 = Instant::now();
         let now_ns = self.clock.now_ns();
 
-        let token = self
+        let verdict_source = meta
+            .source
+            .as_deref()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| ALLOWED_RISK_SOURCES.contains(&s.as_str()))
+            .unwrap_or_else(default_risk_source);
+
+        let token_opt = self
             .symbol_tokens
             .get(symbol.as_str())
             .copied()
@@ -645,8 +797,45 @@ impl EngineState {
                     })
                     .map(|(&tok, _)| InstrumentToken(tok))
             })
-            .or_else(|| self.matcher.iter_books().next().map(|(tok, _)| *tok))
-            .ok_or_else(|| format!("no L2 liquidity cached for symbol '{symbol}'"))?;
+            .or_else(|| self.matcher.iter_books().next().map(|(tok, _)| *tok));
+
+        // Fail closed on latched kill switch even if no L2 book ticks have arrived yet.
+        let Some(token) = token_opt else {
+            if self.risk.is_kill_switch_tripped() {
+                self.order_seq = self.order_seq.saturating_add(1);
+                let cid = client_order_id.unwrap_or_else(|| format!("ui-{:06}", self.order_seq));
+                let rule = if verdict_source == "KITE_PROXY" {
+                    "KILL_SWITCH_LATCHED".to_owned()
+                } else {
+                    "DAILY_LOSS_KILL_SWITCH".to_owned()
+                };
+                let reason = self
+                    .kill_switch_reason
+                    .clone()
+                    .map(|r| format!("kill switch latched ({r})"))
+                    .unwrap_or_else(|| "kill switch latched".to_owned());
+                let latency_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                self.record_latency(latency_ns);
+                self.push_risk_event(RiskFeedEvent {
+                    ts_ns: now_ns,
+                    client_order_id: cid.clone(),
+                    symbol: symbol.clone(),
+                    verdict: "BLOCKED".to_owned(),
+                    rule: Some(rule.clone()),
+                    reason: Some(reason.clone()),
+                    latency_ns,
+                    source: verdict_source,
+                });
+                return Ok(serde_json::json!({
+                    "status": "blocked",
+                    "client_order_id": cid,
+                    "rule": rule,
+                    "reason": reason,
+                    "latency_ns": latency_ns
+                }));
+            }
+            return Err(format!("no L2 liquidity cached for symbol '{symbol}'"));
+        };
         let mark_price = self.marks.get(&token).copied().unwrap_or(Price::ZERO);
 
         // Validate extended order-type parameters before consuming risk slots.
@@ -722,6 +911,7 @@ impl EngineState {
         let _ = self
             .wal
             .append_at(now_ns, &Event::OrderSubmitted(intent.clone()));
+        let was_tripped = self.risk.is_kill_switch_tripped();
         let verdict = self.risk.evaluate(&intent, mark_price, &snapshot, now_ns);
         let _ = self.wal.append_at(
             now_ns,
@@ -730,38 +920,49 @@ impl EngineState {
                 verdict: verdict.clone(),
             },
         );
+        if !was_tripped && self.risk.is_kill_switch_tripped() {
+            let reason = "DailyLossCap breached";
+            let ts_ms = now_utc_millis();
+            self.kill_switch_reason = Some(reason.to_owned());
+            self.kill_switch_latched_at_ms = Some(ts_ms);
+            let _ = self.wal.append_at(
+                now_ns,
+                &Event::SessionMarker {
+                    note: format_kill_switch_latched_marker(reason, ts_ms),
+                },
+            );
+            let _ = self.wal.flush_and_sync();
+        }
 
         let latency_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.record_latency(latency_ns);
 
         if let RiskVerdict::Blocked { rule, reason } = verdict {
+            let reported_rule = if verdict_source == "KITE_PROXY"
+                && rule == "DAILY_LOSS_KILL_SWITCH"
+            {
+                "KILL_SWITCH_LATCHED".to_owned()
+            } else {
+                rule
+            };
             self.push_risk_event(RiskFeedEvent {
                 ts_ns: now_ns,
                 client_order_id: cid.clone(),
                 symbol: symbol.clone(),
                 verdict: "BLOCKED".to_owned(),
-                rule: Some(rule.clone()),
+                rule: Some(reported_rule.clone()),
                 reason: Some(reason.clone()),
                 latency_ns,
+                source: verdict_source,
             });
             return Ok(serde_json::json!({
                 "status": "blocked",
                 "client_order_id": cid,
-                "rule": rule,
+                "rule": reported_rule,
                 "reason": reason,
                 "latency_ns": latency_ns
             }));
         }
-
-        self.push_risk_event(RiskFeedEvent {
-            ts_ns: now_ns,
-            client_order_id: cid.clone(),
-            symbol: symbol.clone(),
-            verdict: "ALLOWED".to_owned(),
-            rule: None,
-            reason: None,
-            latency_ns,
-        });
 
         let segment = infer_segment(&exchange, product, &symbol);
         let mut filled_qty = 0_i64;
@@ -772,11 +973,50 @@ impl EngineState {
 
         // `TRAILING_SL` parks armed at the initial trailing trigger instead of filling immediately.
         let should_match_now = label != "TRAILING_SL";
-        if should_match_now {
-            let match_res = self
-                .matcher
-                .match_order(token, &intent, segment)
-                .map_err(|e| e.to_string())?;
+        let match_res_opt = if should_match_now {
+            match self.matcher.match_order(token, &intent, segment) {
+                Ok(res) => Some(res),
+                Err(e) => {
+                    let msg = e.to_string();
+                    self.push_risk_event(RiskFeedEvent {
+                        ts_ns: now_ns,
+                        client_order_id: cid,
+                        symbol,
+                        verdict: "BLOCKED".to_owned(),
+                        rule: Some("NO_LIQUIDITY".to_owned()),
+                        reason: Some(msg.clone()),
+                        latency_ns,
+                        source: verdict_source,
+                    });
+                    return Err(msg);
+                }
+            }
+        } else {
+            None
+        };
+
+        let (allowed_rule, allowed_reason) = if verdict_source == "KITE_PROXY" {
+            let msg = if meta.live_confirm_blocked {
+                "Intercepted live --confirm order and simulated strictly in console L2 paper sandbox"
+            } else {
+                "Simulated strictly in console L2 paper sandbox"
+            };
+            (Some("PAPER_SANDBOX_INTERCEPT".to_owned()), Some(msg.to_owned()))
+        } else {
+            (None, None)
+        };
+        self.push_risk_event(RiskFeedEvent {
+            ts_ns: now_ns,
+            client_order_id: cid.clone(),
+            symbol: symbol.clone(),
+            verdict: "ALLOWED".to_owned(),
+            rule: allowed_rule,
+            reason: allowed_reason,
+            latency_ns,
+            source: verdict_source,
+        });
+
+        if let Some(match_res) = match_res_opt {
             remaining_qty = match_res.remaining_qty.raw();
             slippage_raw = match_res.slippage_raw;
             fees_paise = match_res.fees.total_paise;
@@ -802,10 +1042,10 @@ impl EngineState {
             }
         }
 
-        // Park resting remainder for non-market orders.
+        // Park resting remainder for non-market orders and persist durably to WAL.
         let is_resting_type = matches!(label.as_str(), "LIMIT" | "SL" | "SL-M" | "TRAILING_SL");
         if is_resting_type && remaining_qty > 0 {
-            self.open_orders.push(OpenPaperOrder {
+            let open_order = OpenPaperOrder {
                 order_id: order_id.clone(),
                 client_order_id: cid.clone(),
                 symbol: symbol.clone(),
@@ -822,7 +1062,10 @@ impl EngineState {
                 trail_anchor_e4: trail_anchor.map(Price::raw),
                 note: clean_note.clone(),
                 created_ts_ns: now_ns,
-            });
+            };
+            self.append_paper_order_marker(now_ns, PAPER_ORDER_OPEN_PREFIX, &open_order);
+            let _ = self.wal.flush_and_sync();
+            self.open_orders.push(open_order);
         }
 
         let status = if filled_qty == 0 && is_resting_type {
@@ -902,6 +1145,7 @@ impl EngineState {
             "user_id": user_id,
             "session_nudge": session_nudge,
             "mode": mode_str,
+            "demo_replay": self.demo_replay,
             "kill_switch_tripped": self.risk.is_kill_switch_tripped(),
             "wal_seq": self.wal.next_seq_id().saturating_sub(1),
             "warehouse_stats": {
@@ -984,6 +1228,8 @@ impl EngineState {
                         reason: "DAILY_LOSS_KILL_SWITCH".to_owned(),
                     },
                 );
+                self.append_paper_order_closed_marker(tick.ts_ns, &order.order_id);
+                let _ = self.wal.flush_and_sync();
                 self.cancelled_orders.push_front(order.clone());
                 while self.cancelled_orders.len() > MAX_RECENT_FILLS {
                     let _ = self.cancelled_orders.pop_back();
@@ -996,6 +1242,7 @@ impl EngineState {
                     rule: Some("DAILY_LOSS_KILL_SWITCH".to_owned()),
                     reason: Some("resting order cancelled while kill switch latched".to_owned()),
                     latency_ns: 0,
+                    source: "UI".to_owned(),
                 });
                 continue;
             }
@@ -1044,7 +1291,11 @@ impl EngineState {
                 );
                 order.remaining_qty = match_res.remaining_qty.raw();
                 if order.remaining_qty > 0 {
+                    self.append_paper_order_marker(tick.ts_ns, PAPER_ORDER_MODIFIED_PREFIX, &order);
                     keep.push(order);
+                } else {
+                    self.append_paper_order_closed_marker(tick.ts_ns, &order.order_id);
+                    let _ = self.wal.flush_and_sync();
                 }
             } else {
                 keep.push(order);
@@ -1079,6 +1330,13 @@ impl EngineState {
         }
         self.token_symbols.insert(token, symbol.to_owned());
         self.symbol_tokens.insert(symbol.to_owned(), token);
+        if self.ledger.position(token).qty == 0 {
+            self.position_theses.remove(&token);
+        } else if let Some(ref thesis) = note {
+            if !thesis.trim().is_empty() {
+                self.position_theses.insert(token, thesis.clone());
+            }
+        }
 
         let _ = self.wal.append_at(
             ts_ns,
@@ -1115,6 +1373,20 @@ impl EngineState {
         Ok(())
     }
 
+    /// Appends an external authenticated agent-firewall verdict (`HOOK_GUARD`, `KITE_PROXY`,
+    /// `MCP`, `OPENALGO`, or `UI`) to the live Risk Kernel feed.
+    pub fn record_agent_event(
+        &mut self,
+        mut ev: RiskFeedEvent,
+    ) -> RiskFeedEvent {
+        if ev.ts_ns == 0 {
+            ev.ts_ns = self.clock.now_ns();
+        }
+        self.record_latency(ev.latency_ns);
+        self.push_risk_event(ev.clone());
+        ev
+    }
+
     fn record_latency(&mut self, ns: u64) {
         self.latencies_ns.push_back(ns);
         while self.latencies_ns.len() > MAX_LATENCY_SAMPLES {
@@ -1127,6 +1399,26 @@ impl EngineState {
         while self.risk_feed.len() > MAX_RISK_FEED {
             let _ = self.risk_feed.pop_back();
         }
+    }
+
+    fn append_paper_order_marker(&mut self, ts_ns: u64, prefix: &str, order: &OpenPaperOrder) {
+        if let Ok(encoded) = serde_json::to_string(order) {
+            let _ = self.wal.append_at(
+                ts_ns,
+                &Event::SessionMarker {
+                    note: format!("{prefix}{encoded}"),
+                },
+            );
+        }
+    }
+
+    fn append_paper_order_closed_marker(&mut self, ts_ns: u64, order_id: &str) {
+        let _ = self.wal.append_at(
+            ts_ns,
+            &Event::SessionMarker {
+                note: format!("{PAPER_ORDER_CLOSED_PREFIX}{order_id}"),
+            },
+        );
     }
 }
 
@@ -1150,28 +1442,149 @@ fn sanitize_note(raw: Option<&str>) -> Option<String> {
     Some(trimmed.chars().take(MAX_ORDER_NOTE_CHARS).collect())
 }
 
-/// Scans an existing WAL file and returns `true` if the latest kill-switch marker is latched.
-fn wal_has_latched_kill_switch(path: &std::path::Path) -> bool {
-    let Ok(replay) = th_wal::replay_from_path(path) else {
-        return false;
+struct WalRecoveredState {
+    kill_switch: Option<(String, Option<i64>)>,
+    open_orders: Vec<OpenPaperOrder>,
+    marks: BTreeMap<InstrumentToken, Price>,
+    max_order_seq: u64,
+}
+
+fn parse_paper_order_seq(order_id: &str) -> Option<u64> {
+    order_id.strip_prefix("PAPER-")?.parse::<u64>().ok()
+}
+
+/// Scans an existing WAL file once to recover latched kill-switch state, resting paper orders,
+/// latest mark prices, and the highest seen `PAPER-<seq>` identifier.
+fn wal_recover_state(path: &std::path::Path) -> WalRecoveredState {
+    let mut state = WalRecoveredState {
+        kill_switch: None,
+        open_orders: Vec::new(),
+        marks: BTreeMap::new(),
+        max_order_seq: 0,
     };
-    let mut latched = false;
+    let Ok(replay) = th_wal::replay_from_path(path) else {
+        return state;
+    };
     for rec in replay.records {
-        if let Event::SessionMarker { note } = rec.event {
-            if note == KILL_SWITCH_LATCHED_MARKER {
-                latched = true;
-            } else if note == KILL_SWITCH_RESET_MARKER || note == KILL_SWITCH_RESET_PAPER_MARKER {
-                latched = false;
+        match rec.event {
+            Event::Tick(t) => {
+                state.marks.insert(t.instrument_token, t.last_price);
             }
+            Event::SessionMarker { note } => {
+                if let Some(ev) = parse_kill_switch_marker(&note) {
+                    match ev {
+                        KillSwitchMarkerEvent::Latched {
+                            reason,
+                            latched_at_utc_ms,
+                        } => state.kill_switch = Some((reason, latched_at_utc_ms)),
+                        KillSwitchMarkerEvent::Reset => state.kill_switch = None,
+                    }
+                } else if let Some(raw) = note.strip_prefix(PAPER_ORDER_OPEN_PREFIX) {
+                    if let Ok(order) = serde_json::from_str::<OpenPaperOrder>(raw) {
+                        if let Some(seq) = parse_paper_order_seq(&order.order_id) {
+                            state.max_order_seq = state.max_order_seq.max(seq);
+                        }
+                        if let Some(pos) = state
+                            .open_orders
+                            .iter()
+                            .position(|o| o.order_id == order.order_id)
+                        {
+                            state.open_orders[pos] = order;
+                        } else {
+                            state.open_orders.push(order);
+                        }
+                    }
+                } else if let Some(raw) = note.strip_prefix(PAPER_ORDER_MODIFIED_PREFIX) {
+                    if let Ok(order) = serde_json::from_str::<OpenPaperOrder>(raw) {
+                        if let Some(seq) = parse_paper_order_seq(&order.order_id) {
+                            state.max_order_seq = state.max_order_seq.max(seq);
+                        }
+                        if let Some(pos) = state
+                            .open_orders
+                            .iter()
+                            .position(|o| o.order_id == order.order_id)
+                        {
+                            state.open_orders[pos] = order;
+                        } else {
+                            state.open_orders.push(order);
+                        }
+                    }
+                } else if let Some(oid) = note.strip_prefix(PAPER_ORDER_CLOSED_PREFIX) {
+                    let clean_id = oid.trim();
+                    state.open_orders.retain(|o| o.order_id != clean_id);
+                }
+            }
+            _ => {}
         }
     }
-    latched
+    state
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latency_percentiles_uses_nearest_rank_across_sample_sizes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wal_path = dir.path().join("lat.wal");
+        let (wal, _) =
+            th_wal::WalWriter::open_or_recover_with_policy(&wal_path, th_wal::SyncPolicy::Never)
+                .unwrap();
+        let kite = KiteAdapter::from_env(ExecutionMode::PaperOnly);
+        let mut engine = EngineState::new(
+            ExecutionMode::PaperOnly,
+            kite,
+            wal,
+            Warehouse::new(dir.path()),
+            "NIFTY".to_owned(),
+        );
+
+        assert_eq!(engine.latency_percentiles(), (0, 0, 0));
+
+        // n = 1
+        engine.record_latency(42_000);
+        assert_eq!(engine.latency_percentiles(), (42_000, 42_000, 42_000));
+
+        // n = 2: [32_100, 728_000] -> p50 = index 0 (32_100), p95/p99 = index 1 (728_000)
+        engine.latencies_ns.clear();
+        engine.record_agent_event(RiskFeedEvent {
+            ts_ns: 1,
+            client_order_id: "h1".to_owned(),
+            symbol: "KITE-CLI".to_owned(),
+            verdict: "BLOCKED".to_owned(),
+            rule: Some("LIVE_CONFIRM_BLOCKED".to_owned()),
+            reason: None,
+            latency_ns: 728_000,
+            source: "HOOK_GUARD".to_owned(),
+        });
+        engine.record_agent_event(RiskFeedEvent {
+            ts_ns: 2,
+            client_order_id: "h2".to_owned(),
+            symbol: "INFY".to_owned(),
+            verdict: "ALLOWED".to_owned(),
+            rule: Some("PAPER_SANDBOX_INTERCEPT".to_owned()),
+            reason: None,
+            latency_ns: 32_100,
+            source: "KITE_PROXY".to_owned(),
+        });
+        assert_eq!(engine.latency_percentiles(), (32_100, 728_000, 728_000));
+
+        // n = 5: [10, 20, 30, 40, 50] -> p50 = 30 (idx 2), p95 = 50 (idx 4), p99 = 50 (idx 4)
+        engine.latencies_ns.clear();
+        for v in [50_u64, 10, 40, 20, 30] {
+            engine.record_latency(v);
+        }
+        assert_eq!(engine.latency_percentiles(), (30, 50, 50));
+
+        // n = 100: [1..=100] -> p50 = 50, p95 = 95, p99 = 99
+        engine.latencies_ns.clear();
+        for v in 1_u64..=100 {
+            engine.record_latency(v);
+        }
+        assert_eq!(engine.latency_percentiles(), (50, 95, 99));
+    }
 
     #[test]
     fn sanitize_note_strips_control_chars_and_caps_length() {

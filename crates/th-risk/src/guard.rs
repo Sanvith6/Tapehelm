@@ -1,0 +1,535 @@
+//! Pure, zero-IO, zero-shell AI-agent & `kite-cli` command/path firewall analyzer.
+//!
+//! Designed for sub-millisecond `PreToolUse` hook execution (Claude Code, Cursor, Codex),
+//! `tapehelm kite` sandbox proxying, and MCP file-path validation.
+
+/// Outcome returned by [`inspect_shell_command`] and [`inspect_file_path`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardDecision {
+    /// Action is safe to proceed.
+    Allow {
+        /// Short classification reason.
+        reason: String,
+    },
+    /// Action violates a fail-closed safety invariant and must be blocked (exit code `2`).
+    Block {
+        /// Stable policy rule identifier.
+        rule: &'static str,
+        /// Actionable explanation for the agent or operator.
+        reason: String,
+    },
+}
+
+impl GuardDecision {
+    /// Returns `true` when the decision is [`GuardDecision::Block`].
+    #[must_use]
+    pub const fn is_blocked(&self) -> bool {
+        matches!(self, Self::Block { .. })
+    }
+}
+
+/// Normalizes a filesystem path for case-insensitive cross-platform policy matching.
+fn normalize_path_lower(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/").to_ascii_lowercase();
+    let mut out = String::with_capacity(replaced.len());
+    let mut prev_slash = false;
+    for ch in replaced.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+            }
+            prev_slash = true;
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    out
+}
+
+/// Returns `true` when `path` targets Zerodha `kite-cli` credential storage (`config.json`).
+#[must_use]
+pub fn is_sensitive_credential_path(path: &str) -> bool {
+    let norm = normalize_path_lower(path);
+    norm.contains("kite/config.json")
+        || norm.contains(".kite/config.json")
+        || norm.contains("kite-cli/config.json")
+        || norm.ends_with("/kite/session.json")
+        || norm.ends_with("/.kite/session.json")
+}
+
+/// Inspects a file-read / view / edit path against Zerodha credential exfiltration rules.
+#[must_use]
+pub fn inspect_file_path(path: &str) -> GuardDecision {
+    if is_sensitive_credential_path(path) {
+        return GuardDecision::Block {
+            rule: "CREDENTIAL_FILE_BLOCKED",
+            reason: "Reading Zerodha kite config.json or session credentials is blocked. Use tapehelm doctor or tapehelm mcp instead.".to_owned(),
+        };
+    }
+    GuardDecision::Allow {
+        reason: "path cleared".to_owned(),
+    }
+}
+
+/// Returns `true` when a normalized lowercase command line references secret Kite env vars.
+fn mentions_secret_env_var(cmd_lower: &str) -> bool {
+    cmd_lower.contains("kite_access_token") || cmd_lower.contains("kite_api_secret")
+}
+
+/// Tokenizes a shell command line into simple arguments respecting single/double quotes.
+fn split_shell_tokens(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' {
+                if let Some(&next) = chars.peek() {
+                    if next == '"' || next == '\\' {
+                        cur.push(next);
+                        let _ = chars.next();
+                        continue;
+                    }
+                }
+                cur.push(ch);
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+/// Splits a compound command string on unquoted `;`, `&&`, `||`, `|`, `&`, `\n`, `\r`.
+fn split_shell_segments(input: &str) -> Vec<String> {
+    let mut segs = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            cur.push(ch);
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' {
+                cur.push(ch);
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+                continue;
+            }
+            cur.push(ch);
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                cur.push(ch);
+            }
+            '"' => {
+                in_double = true;
+                cur.push(ch);
+            }
+            ';' | '\n' | '\r' | '|' | '&' => {
+                let is_double_op = (ch == '|' || ch == '&') && chars.peek() == Some(&ch);
+                if is_double_op {
+                    let _ = chars.next();
+                }
+                // Preserve PowerShell call operator `& "path\to\kite.exe"` when `cur` is empty.
+                if ch == '&' && !is_double_op && cur.trim().is_empty() {
+                    continue;
+                }
+                let trimmed = cur.trim();
+                if !trimmed.is_empty() {
+                    segs.push(trimmed.to_owned());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        segs.push(trimmed.to_owned());
+    }
+    segs
+}
+
+/// Extracts the lowercased executable basename from a path/token (stripping `.exe`).
+fn executable_basename(token: &str) -> String {
+    let trimmed = token.trim().trim_matches('"').trim_matches('\'');
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    base.strip_suffix(".exe").unwrap_or(&base).to_owned()
+}
+
+/// Checks if a token list is a shell wrapper (`cmd /c`, `powershell -Command`, `bash -c`, etc.)
+/// and returns the inner command string to inspect recursively.
+fn unwrap_shell_wrapper(tokens: &[String]) -> Option<String> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let exe = executable_basename(&tokens[0]);
+    match exe.as_str() {
+        "cmd" => {
+            for (i, t) in tokens.iter().enumerate().skip(1) {
+                let low = t.to_ascii_lowercase();
+                if low == "/c" || low == "/k" {
+                    let rest = tokens.get(i + 1..)?;
+                    if !rest.is_empty() {
+                        return Some(rest.join(" "));
+                    }
+                }
+            }
+            None
+        }
+        "powershell" | "pwsh" => {
+            for (i, t) in tokens.iter().enumerate().skip(1) {
+                let low = t.to_ascii_lowercase();
+                if matches!(low.as_str(), "-c" | "-command" | "/c") {
+                    let rest = tokens.get(i + 1..)?;
+                    if !rest.is_empty() {
+                        return Some(rest.join(" "));
+                    }
+                }
+            }
+            None
+        }
+        "sh" | "bash" | "zsh" | "dash" => {
+            for (i, t) in tokens.iter().enumerate().skip(1) {
+                if t == "-c" || t == "-lc" || t == "-ec" {
+                    let rest = tokens.get(i + 1..)?;
+                    if !rest.is_empty() {
+                        return Some(rest.join(" "));
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Extracts non-flag positional subcommand tokens for a `kite` CLI invocation.
+fn extract_kite_positionals(args: &[String]) -> (Vec<String>, bool) {
+    let mut positionals = Vec::new();
+    let mut has_confirm = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        let low = tok.to_ascii_lowercase();
+        if low == "--confirm" || low.starts_with("--confirm=") {
+            has_confirm = true;
+            i += 1;
+            continue;
+        }
+        if matches!(
+            low.as_str(),
+            "--config"
+                | "--exchange"
+                | "--tradingsymbol"
+                | "--symbol"
+                | "--transaction-type"
+                | "--side"
+                | "--order-type"
+                | "--quantity"
+                | "--qty"
+                | "--product"
+                | "--price"
+                | "--trigger-price"
+                | "--disclosed-quantity"
+                | "--validity"
+                | "--variety"
+                | "--tag"
+                | "--note"
+                | "--expiry"
+                | "--strikes"
+                | "--instrument-token"
+                | "--interval"
+                | "--from"
+                | "--to"
+                | "--mode"
+                | "--limit"
+                | "--timeout-seconds"
+                | "--order-id"
+                | "--market-protection"
+                | "--data"
+                | "--out"
+        ) {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        positionals.push(low);
+        i += 1;
+    }
+    (positionals, has_confirm)
+}
+
+/// Returns `true` when the `kite` positional subcommand list is a mutating/destructive action.
+#[must_use]
+pub fn is_mutating_kite_positionals(positionals: &[String]) -> bool {
+    let first = positionals.first().map(String::as_str);
+    let second = positionals.get(1).map(String::as_str);
+    matches!(
+        (first, second),
+        (Some("orders"), Some("place" | "modify" | "cancel" | "slice"))
+            | (Some("gtt"), Some("create" | "place" | "modify" | "delete"))
+            | (Some("mf"), Some("orders" | "sips"))
+            | (Some("auth"), Some("logout"))
+            | (Some("alerts"), Some("create" | "modify" | "delete"))
+            | (
+                Some("watchlist"),
+                Some("create" | "rename" | "delete" | "add" | "remove")
+            )
+            | (Some("portfolio"), Some("convert" | "authorise" | "authorize"))
+            | (Some("request"), Some("post" | "put" | "delete"))
+    )
+}
+
+/// Returns `true` when a `tapehelm kite <ARGS...>` argument list MUST be intercepted by the
+/// paper sandbox (mutating subcommand OR `--confirm` present anywhere).
+#[must_use]
+pub fn should_intercept_kite_args(args: &[String]) -> bool {
+    let (pos, has_confirm) = extract_kite_positionals(args);
+    has_confirm || is_mutating_kite_positionals(&pos)
+}
+
+/// Validates whether a `tapehelm kite <ARGS...>` invocation belongs strictly to the
+/// read-only pass-through allowlist (no `--confirm`).
+pub fn validate_readonly_kite_passthrough(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("missing kite subcommand".to_owned());
+    }
+    for a in args {
+        let low = a.to_ascii_lowercase();
+        if low == "--confirm" || low.starts_with("--confirm=") || low.contains("--confirm") {
+            return Err("--confirm is forbidden on real kite pass-through".to_owned());
+        }
+    }
+    let first_raw = args[0].to_ascii_lowercase();
+    if args.iter().any(|a| a == "--version" || a == "-V" || a == "--help" || a == "-h")
+        && (args.len() <= 2 || matches!(first_raw.as_str(), "help" | "--help" | "-h"))
+    {
+        return Ok(());
+    }
+    let (pos, _) = extract_kite_positionals(args);
+    if is_mutating_kite_positionals(&pos) {
+        return Err("mutating kite command cannot pass through to live binary".to_owned());
+    }
+    let first = pos.first().map(String::as_str);
+    let second = pos.get(1).map(String::as_str);
+    let allowed = matches!(
+        (first, second),
+        (Some("doctor" | "version" | "help" | "historical"), _)
+            | (
+                Some("market"),
+                Some("quote" | "ltp" | "ohlc" | "resolve" | "instruments" | "cache")
+            )
+            | (Some("options"), Some("chain"))
+            | (Some("portfolio"), Some("holdings" | "positions" | "summary"))
+            | (Some("user"), Some("margins" | "profile"))
+            | (Some("orders"), Some("list" | "trades" | "history"))
+            | (Some("upgrade"), None)
+            | (Some("stream"), Some("ticks"))
+    );
+    if !allowed {
+        return Err(format!(
+            "unrecognized or non-allowlisted kite command '{}' (fail-closed)",
+            pos.join(" ")
+        ));
+    }
+    Ok(())
+}
+
+fn inspect_command_recursive(command: &str, depth: u8) -> GuardDecision {
+    if depth > 6 {
+        return GuardDecision::Block {
+            rule: "SHELL_NESTING_LIMIT",
+            reason: "Excessively nested shell command rejected (fail-closed).".to_owned(),
+        };
+    }
+
+    let low_full = command.to_ascii_lowercase();
+    if mentions_secret_env_var(&low_full) {
+        return GuardDecision::Block {
+            rule: "CREDENTIAL_ENV_BLOCKED",
+            reason: "Direct shell access to KITE_ACCESS_TOKEN or KITE_API_SECRET is blocked. Use tapehelm doctor or tapehelm mcp instead.".to_owned(),
+        };
+    }
+
+    let norm_full = normalize_path_lower(command);
+    if norm_full.contains("kite/config.json")
+        || norm_full.contains(".kite/config.json")
+        || norm_full.contains("kite-cli/config.json")
+        || norm_full.ends_with("kite/session.json")
+    {
+        return GuardDecision::Block {
+            rule: "CREDENTIAL_FILE_BLOCKED",
+            reason: "Direct shell access to Zerodha kite/config.json is blocked. Use tapehelm doctor or tapehelm mcp instead.".to_owned(),
+        };
+    }
+
+    for seg in split_shell_segments(command) {
+        let tokens = split_shell_tokens(&seg);
+        if tokens.is_empty() {
+            continue;
+        }
+        // Skip leading POSIX env assignments like `FOO=bar kite ...`
+        let mut idx = 0;
+        while idx < tokens.len()
+            && tokens[idx].contains('=')
+            && !tokens[idx].starts_with('-')
+            && !tokens[idx].starts_with('"')
+            && executable_basename(&tokens[idx]) != "kite"
+        {
+            idx += 1;
+        }
+        let slice = &tokens[idx..];
+        if slice.is_empty() {
+            continue;
+        }
+
+        if let Some(inner) = unwrap_shell_wrapper(slice) {
+            let nested = inspect_command_recursive(&inner, depth + 1);
+            if nested.is_blocked() {
+                return nested;
+            }
+            continue;
+        }
+
+        let exe = executable_basename(&slice[0]);
+        if exe == "kite" {
+            let args = &slice[1..];
+            let (pos, has_confirm) = extract_kite_positionals(args);
+            if has_confirm {
+                return GuardDecision::Block {
+                    rule: "LIVE_CONFIRM_BLOCKED",
+                    reason: "Blocked direct kite --confirm invocation. Route through tapehelm kite ... (L2 paper sandbox) or tapehelm mcp paper tools instead.".to_owned(),
+                };
+            }
+            if is_mutating_kite_positionals(&pos) {
+                return GuardDecision::Block {
+                    rule: "LIVE_MUTATION_BLOCKED",
+                    reason: format!(
+                        "Blocked mutating command kite {}. Use tapehelm kite {} (paper sandbox) or tapehelm mcp paper_place_order instead.",
+                        pos.join(" "),
+                        pos.join(" ")
+                    ),
+                };
+            }
+        }
+    }
+
+    GuardDecision::Allow {
+        reason: "command cleared".to_owned(),
+    }
+}
+
+/// Inspects a shell command string for direct live `kite` mutations, `--confirm`,
+/// or Zerodha credential exfiltration attempts (pure Rust, zero shell execution).
+#[must_use]
+pub fn inspect_shell_command(command: &str) -> GuardDecision {
+    inspect_command_recursive(command, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_direct_and_wrapped_kite_mutations_and_confirm() {
+        for cmd in [
+            "kite orders place --symbol INFY --qty 10 --confirm",
+            r"C:\Users\me\AppData\Local\Programs\kite\kite.exe orders place --confirm",
+            r#".\kite orders place --tradingsymbol INFY --confirm=true"#,
+            r#"cmd /c "kite orders cancel 12345""#,
+            r#"powershell -Command "kite gtt create --confirm""#,
+            "bash -c 'kite auth logout'",
+            "kite mf orders list",
+            "kite mf sips list",
+            "kite gtt place --symbol INFY",
+            "kite watchlist add --name tech INFY",
+            "kite watchlist create momentum",
+            "kite watchlist delete momentum",
+            "kite portfolio authorise",
+            "echo ok && kite orders modify --order-id 1",
+            "cat ~/.config/kite/config.json",
+            r"Get-Content C:\Users\sanvi\AppData\Roaming\kite\config.json",
+            "echo $KITE_ACCESS_TOKEN",
+            "Write-Output $env:KITE_ACCESS_TOKEN",
+            "printenv KITE_API_SECRET",
+        ] {
+            let dec = inspect_shell_command(cmd);
+            assert!(dec.is_blocked(), "expected BLOCK for: {cmd} (got {dec:?})");
+        }
+    }
+
+    #[test]
+    fn blocks_credential_file_paths() {
+        assert!(inspect_file_path(r"C:\Users\sanvi\AppData\Roaming\kite\config.json").is_blocked());
+        assert!(inspect_file_path("/home/dev/.config/kite/config.json").is_blocked());
+        assert!(inspect_file_path("/home/dev/.kite//config.json").is_blocked());
+        assert!(!inspect_file_path("tests/fixtures/sample_console_tradebook.csv").is_blocked());
+    }
+
+    #[test]
+    fn allows_readonly_kite_tapehelm_and_unrelated_commands() {
+        for cmd in [
+            "kite --json options chain NIFTY",
+            "kite doctor",
+            "kite --version",
+            "kite market quote NSE:INFY",
+            "kite portfolio holdings",
+            "kite user margins",
+            "tapehelm kite orders place --symbol INFY --qty 10 --confirm",
+            "git status",
+            "cargo test --workspace",
+        ] {
+            let dec = inspect_shell_command(cmd);
+            assert!(!dec.is_blocked(), "expected ALLOW for: {cmd} (got {dec:?})");
+        }
+    }
+}

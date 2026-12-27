@@ -1,36 +1,38 @@
-# Tapehelm `v0.2.3` Launch Kit
+# Tapehelm `v0.3.0` Launch Kit
 
 Every metric below is copied verbatim from verified `scripts/verify_all.ps1` outputs.
 
 ---
 
-## 1. GitHub Release `v0.2.3` Notes
+## 1. GitHub Release `v0.3.0` Notes
 
 ```markdown
-## Tapehelm v0.2.3
+## Tapehelm v0.3.0
 
-Live Zerodha `kite 0.3.0` wire-compatibility, guided UX & quant-display release of **Tapehelm** — an Apache-2.0, single-binary (`17.64 MB`) Rust deterministic trading OS, 1000x L2 chaos engine, counterfactual trade autopsy, and fail-closed AI risk kernel built for Zerodha `kite-cli` v0.2.9–v0.3.0+ and DhanHQ API v2.
+AI-agent OS safety firewall, transparent `kite` L2 paper proxy, resting OMS hardening, and live `kite 0.3.0` verification release of **Tapehelm** — an Apache-2.0, single-binary (`18.42 MB`) Rust deterministic trading OS, 1000x L2 chaos engine, counterfactual trade autopsy, and fail-closed AI risk kernel built for Zerodha `kite-cli` v0.2.9–v0.3.0+ and DhanHQ API v2.
 
 ### Highlights
-- **Live Zerodha `kite 0.3.0` Wire Compatibility:** Production `doctor` (`api`/`auth` + logged-out `MissingSession`), zero-float `options chain` (`rows`, decimal `oi`, dynamic IST days-to-expiry, default NSE/BSE lot sizes with `NIFTY=65`), and batch `market quote` token-to-symbol resolution (`408065 -> NSE:INFY`) auto-syncing the Paper Order Ticket.
-- **Guided Terminal UX & Quant Precision:** Pure `BigInt` Crores GEX formatting (`+₹19,315.8 Cr`), 4-regime Spot-vs-Flip directional summary banner, `Gamma (×10⁻⁶)` + `Call Θ` units, live `/api/gex?underlying=` selector (`NIFTY`, `BANKNIFTY`, `FINNIFTY`, `SENSEX`), paper-only WAL-audited `POST /api/risk/kill-switch/reset` (`Disarm (Paper)`), market-closed L2 context, interactive Risk Kernel empty state (`Fire Test Order` / `Test Firewall Block` + `Connect Bot / MCP` modal), and `Sample Tradebook` pill.
-- **Dual-Theme & Automated Browser WCAG 2.1 AA Verification:** Obsidian Dark & Alabaster Light themes verified end-to-end across 10 Chromium Playwright + `@axe-core/playwright` suites (`0` WCAG 2.1 AA violations).
+- **Hard OS-Level AI-Agent Firewall:** `tapehelm hook check` (direct exit `2` + Claude Code `--claude-hook` `PreToolUse` JSON deny), `tapehelm agent install`, and zero-side-effect `tapehelm guard test`.
+- **Transparent `kite` L2 Paper Proxy:** Intercepts all `kite 0.3.0` write commands (`gtt place`, `watchlist`, `portfolio authorise`, `--market-protection`), routes through live console Kill Switch, validates `--order-type` / fixed-point prices, and preserves positional cancel/modify ID case.
+- **Resting OMS Hardening & WAL Recovery:** Empty-depth market-closed `LIMIT`/`SL`/`SL-M` orders park cleanly, empty-depth `MARKET` orders record `BLOCKED (NO_LIQUIDITY)`, resting orders recover across restarts via backwards-compatible WAL markers, and synthetic subscribes allocate collision-free tokens (`910_000+`).
+- **15-Tool MCP, Auto-Discovery & Agent Mission Control:** Zero-OAuth local `tapehelm mcp`, `~/.tapehelm/console.json` live auto-discovery, Tab 3 Mission Control + 3-tab setup modal, nearest-rank latency percentiles, and WAL Kill Switch latch reason + IST timestamp.
+- **Zero-Flag UX & 11-Test Playwright WCAG 2.1 AA Suite:** Bare `tapehelm` startup, in-browser symbol search, Entry Thesis memory, local Viral Proof Cards (`Mask ₹`), `Demo · Paper` vs `Live · Paper` status pill, SSRF-guarded `tapehelm watch --webhook`, and live CLI-to-browser reload verification.
 
 ### Verified Numbers (Windows x86_64 `--release`, `rustc 1.99.1`)
 - Tick-only ingestion: **`1.09–1.97M ticks/s`** (`p99 = 0.4–1.1 μs`)
 - Isolated order-only (`SyncPolicy::Never`, 10k orders): **`p50 = 1.0–1.4 μs`**, **`p99 = 2.5–6.2 μs`**
 - Cold WAL replay: **`38.47–52.86 ms`** for `100,000` frames (`494–679 MiB/s`)
 - Differential fuzz (with resting orders): `100k` (`seed=42`) & `1M × 2` (`seed=2026`) → **`0 paise` drift**, `determinism=PASS`
-- 15s concurrent soak: **`54,394–67,602` HTTP reqs**, **`0` `5xx`**, **`136,576–168,256` WS frames**, `relatch=true`
+- 15s concurrent soak: **`73,945` HTTP reqs**, **`0` `5xx`**, **`183,504` WS frames**, `relatch=true`
 - Dual-process `daemon` + `connect` burst: `200` RPCs, `314/314` frames, byte-identical WAL SHA-256
-- Automated tests: **`138` total** (`108` Rust workspace + `13` UI helper + `1` live console + `4` Python SDK + `2` release soak + `10` Playwright Chromium E2E / WCAG 2.1 AA) · `clippy -D warnings`: clean
+- Automated tests: **`162` total** (`129` Rust workspace + `15` UI helper + `1` live console + `4` Python SDK + `2` release soak + `11` Playwright Chromium E2E / WCAG 2.1 AA) · `clippy -D warnings`: clean
 
 ### Verify Checksums
 ```bash
 sha256sum -c SHA256SUMS.txt
 ```
 ```powershell
-Get-FileHash .\tapehelm-v0.2.3-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+Get-FileHash .\tapehelm-v0.3.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 ```
 
 *Compliance notice: Tapehelm is strictly for local-first verification, paper simulation, and read-only trade forensics. No unattended live auto-execution, no credential storage.*
@@ -40,7 +42,7 @@ Get-FileHash .\tapehelm-v0.2.3-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 
 ## 2. Show HN Draft
 
-**Title:** `Show HN: Tapehelm – A 17 MB Rust trading OS, WAL chaos engine & fail-closed MCP risk kernel`
+**Title:** `Show HN: Tapehelm – An 18 MB Rust trading OS, WAL chaos engine & fail-closed MCP risk kernel`
 
 **Body:**
 > I built Tapehelm (Apache-2.0, single ~13 MB Rust binary) to sit between retail broker CLIs (Zerodha `kite-cli` v0.2.9+ / DhanHQ v2), AI coding agents over MCP, and realistic local testing.
@@ -63,7 +65,7 @@ Get-FileHash .\tapehelm-v0.2.3-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 1. **Post 1:**
    > Retail trading tools are usually either bloated Python monoliths or thin MCP wrappers that can accidentally send live orders.
    >
-   > I built **Tapehelm** — an Apache-2.0, single 17.64 MB Rust binary combining a deterministic L2 chaos engine, 60-second tradebook autopsy, and fail-closed AI risk kernel.
+   > I built **Tapehelm** — an Apache-2.0, single 18.42 MB Rust binary combining a deterministic L2 chaos engine, 60-second tradebook autopsy, and fail-closed AI risk kernel.
 2. **Post 2:**
    > Numbers from `--release` (no tick dilution):
    > - `1.09–1.97M ticks/s` ingestion (`p99 = 0.4–1.1 μs`)
@@ -96,7 +98,7 @@ Get-FileHash .\tapehelm-v0.2.3-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 **Body:**
 > Most open-source setups around Kite/Dhan either ignore statutory charges, use `float` for prices, or let scripts/MCP agents hit live endpoints way too easily.
 >
-> **Tapehelm** is a single `17.64 MB` Rust binary aimed specifically at local-first verification and discipline analytics:
+> **Tapehelm** is a single `18.42 MB` Rust binary aimed specifically at local-first verification and discipline analytics:
 > 1. **60-second Console CSV autopsy (`tapehelm audit --csv ...`):** Console tradebook CSVs omit brokerage/STT. Tapehelm runs FIFO matching, adds post-April 2026 Zerodha/NSE charges (Futures STT `0.05%` sell, Options STT `0.15%` sell, nearest-rupee rounding, GST, stamp duty), flags revenge entries opened within 5 min of a loss (and size-ups), and shows how `DailyLossCap`, `MaxDailyTrades`, and `NoLateEntries (14:30 IST)` would have changed your P&L.
 > 2. **Fail-closed safety for MCP & OpenAlgo migrations:** Both `tapehelm mcp serve` and `tapehelm up --compat openalgo-v1` route strictly to `RiskKernel` -> 5-level `L2Matcher` -> `PaperLedger` -> binary WAL. `--confirm`, `request post|put|delete`, and Dhan `POST`/`PUT`/`DELETE` are physically blocked in safe modes.
 > 3. **Deterministic chaos replay & Parquet Time-Machine:** Replays 100k ticks across expiry gamma spikes, 429 storms, and 12s WS blackouts in ~51–54 ms per scenario, and archives ticks/candles/options OI + Black-Scholes Greeks/GEX as Zstd Parquet (DuckDB-ready).

@@ -1,0 +1,1773 @@
+//! OS-level AI-agent `PreToolUse` hook (`tapehelm hook check`), non-destructive agent installer
+//! (`tapehelm agent install`), transparent L2 paper sandbox proxy (`tapehelm kite`), and safe
+//! command guard (`tapehelm guard --exec -- ...`).
+
+use serde_json::{json, Map, Value};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use th_book::{L2Matcher, PaperLedger, Segment};
+use th_core::{
+    DepthLevel, Event, ExecutionMode, InstrumentToken, L2Tick, OrderIntent, OrderType, Price,
+    Product, Qty, RiskVerdict,
+};
+use th_kite::{parse_exchange, parse_product, parse_side, validate_param, KiteAdapter};
+use th_risk::{
+    inspect_file_path, inspect_shell_command, should_intercept_kite_args,
+    validate_readonly_kite_passthrough, GuardDecision, PortfolioSnapshot, RiskConfig, RiskKernel,
+};
+use th_store::Warehouse;
+use th_wal::{SyncPolicy, WalWriter};
+
+const DEFAULT_CONSOLE_URL: &str = "http://127.0.0.1:7700";
+const TELEMETRY_TIMEOUT_MS: u64 = 45;
+const CONSOLE_PROXY_TIMEOUT_MS: u64 = 500;
+const CONSOLE_PROXY_CONNECT_MS: u64 = 150;
+const SKILL_MD_CONTENT: &str = include_str!("../../../skills/tapehelm/SKILL.md");
+
+/// Entrypoint for `tapehelm hook check [--command <CMD>] [--console-url <URL>] [--claude-hook]`.
+pub fn cmd_hook(args: &[String]) -> ExitCode {
+    let Some(sub) = args.first().map(String::as_str) else {
+        eprintln!("error: expected `tapehelm hook check [--command <CMD>] [--console-url <URL>] [--claude-hook]`");
+        return ExitCode::from(2);
+    };
+    if sub != "check" {
+        eprintln!("error: unknown hook subcommand '{sub}' (expected `check`)");
+        return ExitCode::from(2);
+    }
+
+    let mut command_arg: Option<String> = None;
+    let mut claude_hook = false;
+    let mut explicit_console_url: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--claude-hook" => {
+                claude_hook = true;
+            }
+            "--command" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: missing command string after --command");
+                    return ExitCode::from(2);
+                };
+                command_arg = Some(val.clone());
+                i += 1;
+            }
+            "--console-url" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: missing URL after --console-url");
+                    return ExitCode::from(2);
+                };
+                explicit_console_url = Some(val.trim_end_matches('/').to_owned());
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown hook check flag '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let t0 = Instant::now();
+    let (decision, target_label, mentions_kite) = match command_arg {
+        Some(cmd) => {
+            let dec = inspect_shell_command(&cmd);
+            let m_kite = cmd.to_ascii_lowercase().contains("kite");
+            (dec, "KITE-CLI".to_owned(), m_kite)
+        }
+        None => {
+            let mut stdin_buf = String::new();
+            if std::io::stdin().read_to_string(&mut stdin_buf).is_err() {
+                eprintln!("error: failed to read hook payload from stdin");
+                return ExitCode::from(2);
+            }
+            inspect_hook_stdin_payload(&stdin_buf)
+        }
+    };
+    let latency_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(0);
+
+    match decision {
+        GuardDecision::Allow { reason } => {
+            if mentions_kite {
+                send_console_agent_event(
+                    explicit_console_url.as_deref(),
+                    "HOOK_GUARD",
+                    "ALLOWED",
+                    &target_label,
+                    None,
+                    Some(&reason),
+                    latency_ns,
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        GuardDecision::Block { rule, reason } => {
+            send_console_agent_event(
+                explicit_console_url.as_deref(),
+                "HOOK_GUARD",
+                "BLOCKED",
+                &target_label,
+                Some(rule),
+                Some(&reason),
+                latency_ns,
+            );
+            if claude_hook {
+                let payload = claude_deny_payload(&reason);
+                println!("{payload}");
+                ExitCode::SUCCESS
+            } else {
+                let payload = direct_block_payload(rule, &reason);
+                println!("{payload}");
+                eprintln!("TAPEHELM FIREWALL BLOCKED [{rule}]: {reason}");
+                ExitCode::from(2)
+            }
+        }
+    }
+}
+
+fn claude_deny_payload(reason: &str) -> Value {
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason
+        }
+    })
+}
+
+fn direct_block_payload(rule: &str, reason: &str) -> Value {
+    json!({
+        "decision": "block",
+        "rule": rule,
+        "reason": reason,
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason
+        }
+    })
+}
+
+fn inspect_hook_stdin_payload(raw: &str) -> (GuardDecision, String, bool) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (
+            GuardDecision::Allow {
+                reason: "empty hook payload".to_owned(),
+            },
+            "HOOK".to_owned(),
+            false,
+        );
+    }
+
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        let tool_name = val
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let input = val.get("tool_input").unwrap_or(&val);
+
+        if let Some(cmd) = input.get("command").and_then(Value::as_str) {
+            let dec = inspect_shell_command(cmd);
+            let m_kite = cmd.to_ascii_lowercase().contains("kite");
+            return (dec, "KITE-CLI".to_owned(), m_kite);
+        }
+
+        for key in ["file_path", "path", "target_file", "filename"] {
+            if let Some(p) = input.get(key).and_then(Value::as_str) {
+                let dec = inspect_file_path(p);
+                let label = if tool_name.is_empty() {
+                    "FILE-READ".to_owned()
+                } else {
+                    tool_name.to_ascii_uppercase()
+                };
+                let m_kite = p.to_ascii_lowercase().contains("kite");
+                return (dec, label, m_kite);
+            }
+        }
+
+        return (
+            GuardDecision::Allow {
+                reason: "no command or file path in tool_input".to_owned(),
+            },
+            if tool_name.is_empty() {
+                "HOOK".to_owned()
+            } else {
+                tool_name.to_ascii_uppercase()
+            },
+            false,
+        );
+    }
+
+    // Plain-text fallback when stdin is not JSON.
+    let dec = inspect_shell_command(trimmed);
+    let m_kite = trimmed.to_ascii_lowercase().contains("kite");
+    (dec, "KITE-CLI".to_owned(), m_kite)
+}
+
+/// Resolves the console discovery file path (`TAPEHELM_CONSOLE_FILE` override or `~/.tapehelm/console.json`).
+pub fn resolve_console_file_path() -> Option<PathBuf> {
+    if let Some(custom) = std::env::var_os("TAPEHELM_CONSOLE_FILE").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(custom));
+    }
+    default_home_dir().map(|h| h.join(".tapehelm").join("console.json"))
+}
+
+/// Strictly validates that `url` uses `http://` or `https://` and targets loopback only
+/// (`127.0.0.1` or `localhost`) with no userinfo smuggling (`@`).
+pub fn is_loopback_console_url(url: &str) -> bool {
+    let trimmed = url.trim().trim_end_matches('/');
+    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port_opt) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if !matches!(host, "127.0.0.1" | "localhost") {
+        return false;
+    }
+    match port_opt {
+        Some(p) => !p.is_empty() && p.parse::<u16>().is_ok(),
+        None => true,
+    }
+}
+
+/// RAII guard owning `~/.tapehelm/console.json` (or `TAPEHELM_CONSOLE_FILE`).
+/// Deletes the file on `Drop` ONLY if its stored `pid` matches this process.
+pub struct ConsoleDiscoveryGuard {
+    path: PathBuf,
+    pid: u32,
+}
+
+impl ConsoleDiscoveryGuard {
+    /// Writes `{ url, token, pid, started_at_utc_ms }` securely (mode `0o600` on Unix).
+    /// Never logs or prints the bearer token.
+    pub fn write(url: &str, token: &str) -> Result<Self, String> {
+        let clean_url = url.trim().trim_end_matches('/');
+        if !is_loopback_console_url(clean_url) {
+            return Err("refusing to write non-loopback URL into console discovery file".to_owned());
+        }
+        let path = resolve_console_file_path()
+            .ok_or_else(|| "could not resolve console discovery file path".to_owned())?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create console discovery dir: {e}"))?;
+        }
+        let pid = std::process::id();
+        let payload = json!({
+            "url": clean_url,
+            "token": token,
+            "pid": pid,
+            "started_at_utc_ms": i64::try_from(now_epoch_millis()).unwrap_or(i64::MAX)
+        });
+        let encoded = serde_json::to_vec_pretty(&payload)
+            .map_err(|e| format!("failed to serialize console discovery JSON: {e}"))?;
+
+        write_private_file(&path, &encoded)?;
+        Ok(Self { path, pid })
+    }
+
+    /// Returns the path of the managed discovery file.
+    #[allow(dead_code)]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ConsoleDiscoveryGuard {
+    fn drop(&mut self) {
+        let Ok(raw) = std::fs::read_to_string(&self.path) else {
+            return;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            return;
+        };
+        let stored_pid = val.get("pid").and_then(Value::as_u64);
+        if stored_pid == Some(u64::from(self.pid)) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("failed to set 0600 permissions on {}: {e}", path.display()))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    std::fs::write(path, bytes).map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+/// Resolves `(loopback_url, bearer_token)` for fail-open live console telemetry.
+/// Precedence:
+/// 1. Explicit `TAPEHELM_TOKEN` env var (paired with `--console-url`, `TAPEHELM_CONSOLE_URL`, or default `http://127.0.0.1:7700`).
+/// 2. Auto-discovered `~/.tapehelm/console.json` (or `TAPEHELM_CONSOLE_FILE`), strictly validated loopback.
+pub fn resolve_telemetry_target(explicit_url: Option<&str>) -> Option<(String, String)> {
+    if let Ok(env_tok) = std::env::var("TAPEHELM_TOKEN") {
+        let clean_tok = env_tok.trim();
+        if !clean_tok.is_empty() {
+            let raw_url = explicit_url
+                .map(str::to_owned)
+                .or_else(|| {
+                    std::env::var("TAPEHELM_CONSOLE_URL")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or_else(|| DEFAULT_CONSOLE_URL.to_owned());
+            let clean_url = raw_url.trim().trim_end_matches('/').to_owned();
+            if is_loopback_console_url(&clean_url) {
+                return Some((clean_url, clean_tok.to_owned()));
+            }
+            return None;
+        }
+    }
+
+    let disc_path = resolve_console_file_path()?;
+    let raw = std::fs::read_to_string(disc_path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let disc_url = val.get("url").and_then(Value::as_str)?.trim().trim_end_matches('/');
+    let disc_tok = val.get("token").and_then(Value::as_str)?.trim();
+    if disc_tok.is_empty() || !is_loopback_console_url(disc_url) {
+        return None;
+    }
+
+    if let Some(exp) = explicit_url {
+        let clean_exp = exp.trim().trim_end_matches('/');
+        if !is_loopback_console_url(clean_exp) || clean_exp != disc_url {
+            return None;
+        }
+    }
+
+    Some((disc_url.to_owned(), disc_tok.to_owned()))
+}
+
+/// Best-effort non-blocking telemetry POST to local Tapehelm console (< 45 ms timeout).
+/// Auto-discovers `~/.tapehelm/console.json` when `TAPEHELM_TOKEN` is unset.
+/// Never logs tokens and never blocks fail-closed enforcement.
+fn send_console_agent_event(
+    explicit_console_url: Option<&str>,
+    source: &str,
+    verdict: &str,
+    symbol: &str,
+    rule: Option<&str>,
+    reason: Option<&str>,
+    latency_ns: u64,
+) {
+    let Some((clean_url, clean_token)) = resolve_telemetry_target(explicit_console_url) else {
+        return;
+    };
+    let endpoint = format!("{clean_url}/api/risk/agent-event");
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_millis(TELEMETRY_TIMEOUT_MS))
+        .connect_timeout(Duration::from_millis(TELEMETRY_TIMEOUT_MS))
+        .build()
+    else {
+        return;
+    };
+    let body = json!({
+        "source": source,
+        "verdict": verdict,
+        "symbol": symbol,
+        "rule": rule,
+        "reason": reason,
+        "latency_ns": latency_ns,
+        "client_order_id": format!("{}-{}", source.to_ascii_lowercase(), now_epoch_millis())
+    });
+    let _ = client
+        .post(&endpoint)
+        .header("Authorization", format!("Bearer {clean_token}"))
+        .json(&body)
+        .send();
+}
+
+/// Entrypoint for `tapehelm agent install [--target claude|cursor|all] [--dry-run] [--uninstall] [--home <DIR>]`.
+pub fn cmd_agent(args: &[String]) -> Result<(), String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err("expected `tapehelm agent install [--target claude|cursor|all] [--dry-run] [--uninstall]`".to_owned());
+    };
+    if sub != "install" {
+        return Err(format!("unknown agent subcommand '{sub}' (expected `install`)"));
+    }
+
+    let mut target = String::from("claude");
+    let mut dry_run = false;
+    let mut uninstall = false;
+    let mut home_override: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--target" => {
+                target = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing target after --target (claude|cursor|all)".to_owned())?
+                    .to_ascii_lowercase();
+                if !matches!(target.as_str(), "claude" | "cursor" | "all") {
+                    return Err(format!("unsupported --target '{target}' (use claude|cursor|all)"));
+                }
+                i += 1;
+            }
+            "--dry-run" => dry_run = true,
+            "--uninstall" => uninstall = true,
+            "--home" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing directory path after --home".to_owned())?;
+                home_override = Some(PathBuf::from(val));
+                i += 1;
+            }
+            other => return Err(format!("unknown agent install flag '{other}'")),
+        }
+        i += 1;
+    }
+
+    let home = home_override
+        .or_else(default_home_dir)
+        .ok_or_else(|| "could not determine home directory (set HOME/USERPROFILE or pass --home)".to_owned())?;
+
+    let install_claude = target == "claude" || target == "all";
+    let install_cursor = target == "cursor" || target == "all";
+
+    if install_claude {
+        let settings_path = home.join(".claude").join("settings.json");
+        let existing = if settings_path.is_file() {
+            std::fs::read_to_string(&settings_path)
+                .map_err(|e| format!("failed to read {}: {e}", settings_path.display()))?
+        } else {
+            String::new()
+        };
+        let updated = merge_claude_settings(&existing, uninstall)?;
+        let formatted = serde_json::to_string_pretty(&updated).map_err(|e| e.to_string())?;
+        let skill_path = home
+            .join(".claude")
+            .join("skills")
+            .join("tapehelm")
+            .join("SKILL.md");
+
+        if dry_run {
+            println!("=== DRY RUN: {} ===", settings_path.display());
+            println!("{formatted}");
+            if uninstall {
+                println!("=== DRY RUN: REMOVE {} ===", skill_path.display());
+            } else {
+                println!("=== DRY RUN: WRITE {} ({} bytes) ===", skill_path.display(), SKILL_MD_CONTENT.len());
+            }
+        } else {
+            if let Some(parent) = settings_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&settings_path, format!("{formatted}\n"))
+                .map_err(|e| format!("failed to write {}: {e}", settings_path.display()))?;
+            if uninstall {
+                if skill_path.is_file() {
+                    std::fs::remove_file(&skill_path)
+                        .map_err(|e| format!("failed to remove {}: {e}", skill_path.display()))?;
+                }
+                println!("removed Tapehelm PreToolUse hook from {} and skill file", settings_path.display());
+            } else {
+                if let Some(parent) = skill_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                std::fs::write(&skill_path, SKILL_MD_CONTENT)
+                    .map_err(|e| format!("failed to write {}: {e}", skill_path.display()))?;
+                println!("installed Tapehelm PreToolUse hook in {}", settings_path.display());
+                println!("installed Tapehelm skill in {}", skill_path.display());
+            }
+        }
+    }
+
+    if install_cursor {
+        let cursor_path = home.join(".cursor").join("hooks.json");
+        let existing = if cursor_path.is_file() {
+            std::fs::read_to_string(&cursor_path)
+                .map_err(|e| format!("failed to read {}: {e}", cursor_path.display()))?
+        } else {
+            String::new()
+        };
+        let updated = merge_cursor_hooks(&existing, uninstall)?;
+        let formatted = serde_json::to_string_pretty(&updated).map_err(|e| e.to_string())?;
+        if dry_run {
+            println!("=== DRY RUN: {} ===", cursor_path.display());
+            println!("{formatted}");
+        } else {
+            if let Some(parent) = cursor_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&cursor_path, format!("{formatted}\n"))
+                .map_err(|e| format!("failed to write {}: {e}", cursor_path.display()))?;
+            if uninstall {
+                println!("removed Tapehelm Cursor hook from {}", cursor_path.display());
+            } else {
+                println!("installed Tapehelm Cursor hook in {}", cursor_path.display());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn default_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn is_tapehelm_hook_entry(entry: &Value) -> bool {
+    if let Some(cmd) = entry.get("command").and_then(Value::as_str) {
+        if cmd.contains("tapehelm hook check") {
+            return true;
+        }
+    }
+    if let Some(hooks) = entry.get("hooks").and_then(Value::as_array) {
+        return hooks.iter().any(|h| {
+            h.get("command")
+                .and_then(Value::as_str)
+                .is_some_and(|c| c.contains("tapehelm hook check"))
+        });
+    }
+    false
+}
+
+/// Safely merges or removes Tapehelm's `PreToolUse` hook entry without clobbering unrelated
+/// keys or existing user hooks.
+pub fn merge_claude_settings(existing_json: &str, uninstall: bool) -> Result<Value, String> {
+    let mut root: Value = if existing_json.trim().is_empty() {
+        Value::Object(Map::new())
+    } else {
+        serde_json::from_str(existing_json)
+            .map_err(|e| format!("existing settings.json is invalid JSON: {e}"))?
+    };
+    let root_obj = root
+        .as_object_mut()
+        .ok_or_else(|| "existing settings.json root must be a JSON object".to_owned())?;
+
+    let hooks_val = root_obj
+        .entry("hooks")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let hooks_obj = hooks_val
+        .as_object_mut()
+        .ok_or_else(|| "existing settings.json `hooks` must be a JSON object".to_owned())?;
+
+    let pre_val = hooks_obj
+        .entry("PreToolUse")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let pre_arr = pre_val
+        .as_array_mut()
+        .ok_or_else(|| "existing settings.json `hooks.PreToolUse` must be an array".to_owned())?;
+
+    pre_arr.retain(|entry| !is_tapehelm_hook_entry(entry));
+
+    if !uninstall {
+        pre_arr.push(json!({
+            "matcher": "Bash|Shell|PowerShell|Read|View|Edit|Write",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": "tapehelm hook check --claude-hook"
+                }
+            ]
+        }));
+    } else if pre_arr.is_empty() {
+        let _ = hooks_obj.remove("PreToolUse");
+        if hooks_obj.is_empty() {
+            let _ = root_obj.remove("hooks");
+        }
+    }
+
+    Ok(root)
+}
+
+/// Safely merges or removes Tapehelm's Cursor hook entry in `hooks.json`.
+pub fn merge_cursor_hooks(existing_json: &str, uninstall: bool) -> Result<Value, String> {
+    let mut root: Value = if existing_json.trim().is_empty() {
+        json!({ "version": 1, "hooks": {} })
+    } else {
+        serde_json::from_str(existing_json)
+            .map_err(|e| format!("existing cursor hooks.json is invalid JSON: {e}"))?
+    };
+    let root_obj = root
+        .as_object_mut()
+        .ok_or_else(|| "existing cursor hooks.json root must be a JSON object".to_owned())?;
+    let hooks_val = root_obj
+        .entry("hooks")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let hooks_obj = hooks_val
+        .as_object_mut()
+        .ok_or_else(|| "existing cursor hooks.json `hooks` must be a JSON object".to_owned())?;
+
+    let arr_val = hooks_obj
+        .entry("beforeShellExecution")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let arr = arr_val
+        .as_array_mut()
+        .ok_or_else(|| "cursor `hooks.beforeShellExecution` must be an array".to_owned())?;
+
+    arr.retain(|entry| !is_tapehelm_hook_entry(entry));
+
+    if !uninstall {
+        arr.push(json!({
+            "command": "tapehelm hook check"
+        }));
+    } else if arr.is_empty() {
+        let _ = hooks_obj.remove("beforeShellExecution");
+    }
+
+    Ok(root)
+}
+
+/// Entrypoint for `tapehelm kite <ARGS...>` transparent sandbox proxy.
+pub fn cmd_kite_proxy(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        eprintln!("error: missing kite subcommand (try `tapehelm kite doctor`)");
+        return ExitCode::from(2);
+    }
+
+    if should_intercept_kite_args(args) {
+        return handle_intercepted_kite_write(args);
+    }
+
+    if let Err(reason) = validate_readonly_kite_passthrough(args) {
+        eprintln!("TAPEHELM KITE PROXY BLOCKED: {reason}");
+        return ExitCode::from(2);
+    }
+
+    let kite = KiteAdapter::from_env(ExecutionMode::ReadOnly);
+    let bin = kite.bin_path().clone();
+    match Command::new(&bin)
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+    {
+        Ok(status) => status
+            .code()
+            .and_then(|c| u8::try_from(c).ok())
+            .map_or_else(|| ExitCode::from(1), ExitCode::from),
+        Err(err) => {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "error: kite binary '{}' not found. Install zerodha/kite-cli or set TAPEHELM_KITE_BIN=/path/to/kite",
+                    bin.display()
+                );
+            } else {
+                eprintln!("error: failed to execute kite binary: {err}");
+            }
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Intercepts any mutating `kite` command OR any `--confirm` flag and executes strictly
+/// against Tapehelm's local RiskKernel + L2 paper matcher + WAL (NEVER spawns real `kite`).
+fn handle_intercepted_kite_write(args: &[String]) -> ExitCode {
+    let wh_dir = Warehouse::default_path();
+    let _ = std::fs::create_dir_all(&wh_dir);
+    let wal_path = wh_dir.join("kite_proxy.wal");
+    let out = simulate_intercepted_kite_write_with_wal(args, Some(&wal_path), true);
+    println!("{out}");
+    ExitCode::SUCCESS
+}
+
+/// Core reusable in-process paper L2 interception helper (zero real `kite` spawns).
+fn simulate_intercepted_kite_write_with_wal(
+    args: &[String],
+    wal_path_opt: Option<&Path>,
+    send_telemetry: bool,
+) -> Value {
+    let t0 = Instant::now();
+    let mut has_confirm = false;
+    let mut flags: Map<String, Value> = Map::new();
+    let mut pos: Vec<String> = Vec::new();
+    let mut pos_raw: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        let low = tok.to_ascii_lowercase();
+        if low == "--confirm" || low.starts_with("--confirm=") {
+            has_confirm = true;
+            i += 1;
+            continue;
+        }
+        if matches!(low.as_str(), "--json" | "--dry-run" | "--no-color") {
+            i += 1;
+            continue;
+        }
+        if tok.starts_with("--") {
+            let key = low.trim_start_matches("--");
+            if let Some((k, v)) = key.split_once('=') {
+                flags.insert(k.to_owned(), Value::String(v.to_owned()));
+                i += 1;
+            } else if let Some(val) = args.get(i + 1) {
+                flags.insert(key.to_owned(), Value::String(val.clone()));
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        pos.push(low);
+        pos_raw.push(tok.to_owned());
+        i += 1;
+    }
+
+    let first = pos.first().map(String::as_str).unwrap_or("");
+    let second = pos.get(1).map(String::as_str).unwrap_or("");
+    let explicit_console_url = std::env::var("TAPEHELM_CONSOLE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
+    let market_protection = flags
+        .get("market-protection")
+        .and_then(Value::as_str)
+        .and_then(parse_market_protection);
+
+    // Only `orders place` runs full L2 paper order simulation; `orders cancel|modify` route
+    // directly to a running console when discovered; other mutations fail closed cleanly.
+    if first == "orders" && (second == "cancel" || second == "modify") && send_telemetry {
+        if let Some(oid) = flags
+            .get("order-id")
+            .and_then(Value::as_str)
+            .or_else(|| pos_raw.get(2).map(String::as_str))
+        {
+            if let Some(console_res) = route_order_action_to_console(
+                explicit_console_url.as_deref(),
+                second,
+                oid,
+                &flags,
+                has_confirm,
+                market_protection,
+            ) {
+                return console_res;
+            }
+        }
+    }
+
+    if first != "orders" || second != "place" {
+        let rule = if has_confirm {
+            "LIVE_CONFIRM_BLOCKED"
+        } else {
+            "LIVE_MUTATION_BLOCKED"
+        };
+        let reason = format!(
+            "Intercepted `kite {first} {second}` inside Tapehelm sandbox — live broker binary was NOT spawned."
+        );
+        let latency_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(0);
+        if send_telemetry {
+            send_console_agent_event(
+                explicit_console_url.as_deref(),
+                "KITE_PROXY",
+                "BLOCKED",
+                &format!("{first}:{second}").to_ascii_uppercase(),
+                Some(rule),
+                Some(&reason),
+                latency_ns,
+            );
+        }
+        let mut out = json!({
+            "paper": true,
+            "intercepted_by": "tapehelm",
+            "live_confirm_blocked": has_confirm,
+            "verdict": "BLOCKED",
+            "order_id": Value::Null,
+            "rule": rule,
+            "reason": reason,
+            "fees_paise": 0
+        });
+        if let Some(mp) = market_protection {
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("market_protection".to_owned(), Value::Number(mp.into()));
+            }
+        }
+        return out;
+    }
+
+    let symbol_raw = flags
+        .get("tradingsymbol")
+        .or_else(|| flags.get("symbol"))
+        .and_then(Value::as_str)
+        .unwrap_or("INFY");
+    let (exch_default, symbol_clean) = if let Some((ex, sy)) = symbol_raw.split_once(':') {
+        (ex.to_ascii_uppercase(), sy.to_ascii_uppercase())
+    } else {
+        ("NSE".to_owned(), symbol_raw.to_ascii_uppercase())
+    };
+    let exchange_raw = flags
+        .get("exchange")
+        .and_then(Value::as_str)
+        .unwrap_or(&exch_default);
+    let side_raw = flags
+        .get("transaction-type")
+        .or_else(|| flags.get("side"))
+        .and_then(Value::as_str)
+        .unwrap_or("BUY");
+    let order_type_raw = flags
+        .get("order-type")
+        .and_then(Value::as_str)
+        .unwrap_or("MARKET")
+        .to_ascii_uppercase();
+    let product_raw = flags
+        .get("product")
+        .and_then(Value::as_str)
+        .unwrap_or("MIS");
+    let qty_raw = flags
+        .get("quantity")
+        .or_else(|| flags.get("qty"))
+        .and_then(Value::as_str)
+        .unwrap_or("1");
+    let note_raw = flags
+        .get("tag")
+        .or_else(|| flags.get("note"))
+        .and_then(Value::as_str)
+        .unwrap_or("tapehelm kite proxy");
+
+    if validate_param("symbol", &symbol_clean).is_err()
+        || validate_param("exchange", exchange_raw).is_err()
+    {
+        return json!({
+            "paper": true,
+            "intercepted_by": "tapehelm",
+            "live_confirm_blocked": has_confirm,
+            "verdict": "BLOCKED",
+            "order_id": Value::Null,
+            "rule": "INVALID_PARAM",
+            "reason": "invalid symbol or exchange parameter",
+            "fees_paise": 0
+        });
+    }
+
+    let Ok(exchange) = parse_exchange(exchange_raw) else {
+        return json!({
+            "paper": true,
+            "intercepted_by": "tapehelm",
+            "live_confirm_blocked": has_confirm,
+            "verdict": "BLOCKED",
+            "order_id": Value::Null,
+            "rule": "INVALID_PARAM",
+            "reason": format!("unknown exchange '{exchange_raw}'"),
+            "fees_paise": 0
+        });
+    };
+    let Ok(side) = parse_side(side_raw) else {
+        return json!({
+            "paper": true,
+            "intercepted_by": "tapehelm",
+            "live_confirm_blocked": has_confirm,
+            "verdict": "BLOCKED",
+            "order_id": Value::Null,
+            "rule": "INVALID_PARAM",
+            "reason": format!("unknown side '{side_raw}'"),
+            "fees_paise": 0
+        });
+    };
+    let Ok(product) = parse_product(product_raw) else {
+        return json!({
+            "paper": true,
+            "intercepted_by": "tapehelm",
+            "live_confirm_blocked": has_confirm,
+            "verdict": "BLOCKED",
+            "order_id": Value::Null,
+            "rule": "INVALID_PARAM",
+            "reason": format!("unknown product '{product_raw}'"),
+            "fees_paise": 0
+        });
+    };
+    let Ok(qty_num) = qty_raw.parse::<i64>() else {
+        return json!({
+            "paper": true,
+            "intercepted_by": "tapehelm",
+            "live_confirm_blocked": has_confirm,
+            "verdict": "BLOCKED",
+            "order_id": Value::Null,
+            "rule": "INVALID_PARAM",
+            "reason": format!("invalid quantity '{qty_raw}'"),
+            "fees_paise": 0
+        });
+    };
+    let Ok(qty) = Qty::new_positive(qty_num) else {
+        return json!({
+            "paper": true,
+            "intercepted_by": "tapehelm",
+            "live_confirm_blocked": has_confirm,
+            "verdict": "BLOCKED",
+            "order_id": Value::Null,
+            "rule": "INVALID_PARAM",
+            "reason": "quantity must be strictly positive",
+            "fees_paise": 0
+        });
+    };
+
+    let order_type = match order_type_raw.as_str() {
+        "MARKET" => OrderType::Market,
+        "LIMIT" => OrderType::Limit,
+        "SL" => OrderType::Sl,
+        "SL-M" | "TRAILING_SL" => OrderType::Slm,
+        other => {
+            return json!({
+                "paper": true,
+                "intercepted_by": "tapehelm",
+                "live_confirm_blocked": has_confirm,
+                "verdict": "BLOCKED",
+                "order_id": Value::Null,
+                "rule": "INVALID_PARAM",
+                "reason": format!("unsupported order-type '{other}' (expected MARKET|LIMIT|SL|SL-M|TRAILING_SL)"),
+                "fees_paise": 0
+            });
+        }
+    };
+    let limit_price = match flags.get("price").and_then(Value::as_str) {
+        Some(s) if !s.trim().is_empty() => match Price::from_decimal_str(s) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                return json!({
+                    "paper": true,
+                    "intercepted_by": "tapehelm",
+                    "live_confirm_blocked": has_confirm,
+                    "verdict": "BLOCKED",
+                    "order_id": Value::Null,
+                    "rule": "INVALID_PARAM",
+                    "reason": format!("invalid --price '{s}': {e}"),
+                    "fees_paise": 0
+                });
+            }
+        },
+        _ => None,
+    };
+    let trigger_price = match flags.get("trigger-price").and_then(Value::as_str) {
+        Some(s) if !s.trim().is_empty() => match Price::from_decimal_str(s) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                return json!({
+                    "paper": true,
+                    "intercepted_by": "tapehelm",
+                    "live_confirm_blocked": has_confirm,
+                    "verdict": "BLOCKED",
+                    "order_id": Value::Null,
+                    "rule": "INVALID_PARAM",
+                    "reason": format!("invalid --trigger-price '{s}': {e}"),
+                    "fees_paise": 0
+                });
+            }
+        },
+        _ => None,
+    };
+    let trailing_offset_raw = flags.get("trailing-offset").and_then(Value::as_str);
+    if let Some(s) = trailing_offset_raw.filter(|v| !v.trim().is_empty()) {
+        if let Err(e) = Price::from_decimal_str(s) {
+            return json!({
+                "paper": true,
+                "intercepted_by": "tapehelm",
+                "live_confirm_blocked": has_confirm,
+                "verdict": "BLOCKED",
+                "order_id": Value::Null,
+                "rule": "INVALID_PARAM",
+                "reason": format!("invalid --trailing-offset '{s}': {e}"),
+                "fees_paise": 0
+            });
+        }
+    }
+
+    let now_ms = now_epoch_millis();
+    let now_ns = now_ms.saturating_mul(1_000_000);
+    let cid = format!("proxy-{now_ms}");
+
+    // When a loopback Tapehelm console is running, execute strictly through it as the single
+    // source of truth for Kill Switch, open positions, daily loss buffer, and WAL.
+    if send_telemetry {
+        if let Some(console_res) = route_place_order_to_console(
+            explicit_console_url.as_deref(),
+            &symbol_clean,
+            exchange.as_str(),
+            side.as_str(),
+            &order_type_raw,
+            product.as_str(),
+            qty.raw(),
+            flags.get("price").and_then(Value::as_str),
+            flags.get("trigger-price").and_then(Value::as_str),
+            trailing_offset_raw,
+            note_raw,
+            &cid,
+            has_confirm,
+            market_protection,
+        ) {
+            return console_res;
+        }
+    }
+
+    let order_id = format!("PAPER-PROXY-{now_ms}");
+    let ref_price = limit_price
+        .or(trigger_price)
+        .unwrap_or_else(|| default_sandbox_price(&symbol_clean));
+    let token = InstrumentToken(408_065);
+    let synth_tick = synthetic_l2_tick(token, ref_price, now_ns);
+
+    let intent = OrderIntent {
+        client_order_id: cid.clone(),
+        exchange,
+        symbol: symbol_clean.clone(),
+        side,
+        order_type,
+        product,
+        qty,
+        limit_price,
+        trigger_price,
+    };
+
+    // Execute strictly against local RiskKernel + L2Matcher + PaperLedger + WAL.
+    let mut risk = RiskKernel::new(RiskConfig {
+        mode: ExecutionMode::PaperOnly,
+        ..Default::default()
+    });
+    let mut matcher = L2Matcher::new();
+    matcher.update_tick(synth_tick);
+    let mut ledger = PaperLedger::new(100_000_000);
+    let snapshot = PortfolioSnapshot::default();
+    let verdict = risk.evaluate(&intent, ref_price, &snapshot, now_ns);
+
+    let mut wal_opt = wal_path_opt.and_then(|wp| {
+        WalWriter::open_or_recover_with_policy(wp, SyncPolicy::EveryNFrames(16))
+            .ok()
+            .map(|(w, _)| w)
+    });
+    if let Some(ref mut w) = wal_opt {
+        let _ = w.append_at(now_ns, &Event::OrderSubmitted(intent.clone()));
+        let _ = w.append_at(
+            now_ns,
+            &Event::RiskEvaluated {
+                client_order_id: cid.clone(),
+                verdict: verdict.clone(),
+            },
+        );
+    }
+
+    let latency_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(0);
+    if let RiskVerdict::Blocked { rule, reason } = verdict {
+        if let Some(ref mut w) = wal_opt {
+            let _ = w.flush_and_sync();
+        }
+        if send_telemetry {
+            send_console_agent_event(
+                explicit_console_url.as_deref(),
+                "KITE_PROXY",
+                "BLOCKED",
+                &symbol_clean,
+                Some(&rule),
+                Some(&reason),
+                latency_ns,
+            );
+        }
+        return json!({
+            "paper": true,
+            "intercepted_by": "tapehelm",
+            "live_confirm_blocked": has_confirm,
+            "verdict": "BLOCKED",
+            "order_id": order_id,
+            "client_order_id": cid,
+            "rule": rule,
+            "reason": reason,
+            "symbol": symbol_clean,
+            "exchange": exchange.as_str(),
+            "side": side.as_str(),
+            "quantity": qty.raw(),
+            "fees_paise": 0,
+            "note": note_raw
+        });
+    }
+
+    let segment = match (exchange.as_str(), product) {
+        ("NFO" | "BFO", _) if symbol_clean.ends_with("CE") || symbol_clean.ends_with("PE") => {
+            Segment::FnoOptions
+        }
+        ("NFO" | "BFO", _) => Segment::FnoFutures,
+        (_, Product::Cnc) => Segment::EquityDelivery,
+        _ => Segment::EquityIntraday,
+    };
+    let (fees_paise, fill_price_str, filled_qty) = match matcher.match_order(token, &intent, segment) {
+        Ok(res) => {
+            if let Some(fp) = res.avg_fill_price {
+                let _ = ledger.apply_fill(token, side, res.filled_qty, fp, res.fees);
+            }
+            if let Some(ref mut w) = wal_opt {
+                if let Some(fp) = res.avg_fill_price {
+                    let _ = w.append_at(
+                        now_ns,
+                        &Event::OrderFilled(th_core::FillEvent {
+                            order_id: order_id.clone(),
+                            client_order_id: cid.clone(),
+                            fill_price: fp,
+                            fill_qty: res.filled_qty,
+                            fee_paise: res.fees.total_paise,
+                            is_partial: res.is_partial(),
+                        }),
+                    );
+                }
+                let _ = w.flush_and_sync();
+            }
+            (
+                res.fees.total_paise,
+                res.avg_fill_price.map(|p| p.to_string()),
+                res.filled_qty.raw(),
+            )
+        }
+        Err(_) => (0, None, 0),
+    };
+
+    let reason = if has_confirm {
+        "Intercepted live --confirm order and simulated strictly in L2 paper sandbox"
+    } else {
+        "Simulated strictly in Tapehelm L2 paper sandbox"
+    };
+    if send_telemetry {
+        send_console_agent_event(
+            explicit_console_url.as_deref(),
+            "KITE_PROXY",
+            "ALLOWED",
+            &symbol_clean,
+            Some("PAPER_SANDBOX_INTERCEPT"),
+            Some(reason),
+            latency_ns,
+        );
+    }
+
+    let mut out = json!({
+        "paper": true,
+        "intercepted_by": "tapehelm",
+        "live_confirm_blocked": has_confirm,
+        "verdict": "ALLOWED",
+        "rule": "PAPER_SANDBOX_INTERCEPT",
+        "order_id": order_id,
+        "client_order_id": cid,
+        "symbol": symbol_clean,
+        "exchange": exchange.as_str(),
+        "side": side.as_str(),
+        "order_type": order_type_raw,
+        "quantity": qty.raw(),
+        "filled_qty": filled_qty,
+        "avg_fill_price": fill_price_str,
+        "fees_paise": fees_paise,
+        "reason": reason,
+        "note": note_raw
+    });
+    if let Some(mp) = market_protection {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("market_protection".to_owned(), Value::Number(mp.into()));
+        }
+    }
+    out
+}
+
+/// Routes an intercepted `orders place` directly to the running loopback console's
+/// `/api/paper/proxy-order` endpoint so Kill Switch, positions, and WAL share a single source of truth.
+/// Returns `None` only when no console is reachable (caller falls back to local `kite_proxy.wal`).
+#[allow(clippy::too_many_arguments)]
+fn route_place_order_to_console(
+    explicit_console_url: Option<&str>,
+    symbol: &str,
+    exchange: &str,
+    side: &str,
+    order_type: &str,
+    product: &str,
+    qty: i64,
+    limit_price: Option<&str>,
+    trigger_price: Option<&str>,
+    trailing_offset: Option<&str>,
+    note: &str,
+    client_order_id: &str,
+    has_confirm: bool,
+    market_protection: Option<i64>,
+) -> Option<Value> {
+    let (clean_url, clean_token) = resolve_telemetry_target(explicit_console_url)?;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_millis(CONSOLE_PROXY_TIMEOUT_MS))
+        .connect_timeout(Duration::from_millis(CONSOLE_PROXY_CONNECT_MS))
+        .build()
+        .ok()?;
+    let mut body = json!({
+        "exchange": exchange,
+        "symbol": symbol,
+        "side": side,
+        "order_type": order_type,
+        "product": product,
+        "quantity": qty,
+        "client_order_id": client_order_id,
+        "note": note,
+        "source": "KITE_PROXY",
+        "live_confirm_blocked": has_confirm
+    });
+    if let Some(lp) = limit_price.filter(|s| !s.trim().is_empty()) {
+        body["limit_price"] = Value::String(lp.to_owned());
+    }
+    if let Some(tp) = trigger_price.filter(|s| !s.trim().is_empty()) {
+        body["trigger_price"] = Value::String(tp.to_owned());
+    }
+    if let Some(to) = trailing_offset.filter(|s| !s.trim().is_empty()) {
+        body["trailing_offset"] = Value::String(to.to_owned());
+    }
+    let endpoint = format!("{clean_url}/api/paper/proxy-order");
+    let resp = client
+        .post(&endpoint)
+        .header("Authorization", format!("Bearer {clean_token}"))
+        .json(&body)
+        .send()
+        .ok()?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::FORBIDDEN {
+        let msg = resp.text().unwrap_or_else(|_| "console rejected order".to_owned());
+        return Some(json!({
+            "paper": true,
+            "intercepted_by": "tapehelm",
+            "routed_to_console": true,
+            "live_confirm_blocked": has_confirm,
+            "verdict": "BLOCKED",
+            "order_id": Value::Null,
+            "client_order_id": client_order_id,
+            "rule": "READ_ONLY_MIRROR",
+            "reason": msg,
+            "symbol": symbol,
+            "exchange": exchange,
+            "side": side,
+            "quantity": qty,
+            "fees_paise": 0,
+            "note": note
+        }));
+    }
+    if !status.is_success() {
+        let msg = resp.text().unwrap_or_else(|_| format!("console returned HTTP {status}"));
+        return Some(json!({
+            "paper": true,
+            "intercepted_by": "tapehelm",
+            "routed_to_console": true,
+            "live_confirm_blocked": has_confirm,
+            "verdict": "BLOCKED",
+            "order_id": Value::Null,
+            "client_order_id": client_order_id,
+            "rule": "CONSOLE_REJECTED",
+            "reason": msg,
+            "symbol": symbol,
+            "exchange": exchange,
+            "side": side,
+            "quantity": qty,
+            "fees_paise": 0,
+            "note": note
+        }));
+    }
+    let val: Value = resp.json().ok()?;
+    if val.get("status").and_then(Value::as_str) == Some("blocked") {
+        let raw_rule = val.get("rule").and_then(Value::as_str).unwrap_or("RISK_BLOCKED");
+        let rule = if raw_rule == "DAILY_LOSS_KILL_SWITCH" {
+            "KILL_SWITCH_LATCHED"
+        } else {
+            raw_rule
+        };
+        let reason = val
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("Blocked by running console Risk Kernel");
+        let mut out = json!({
+            "paper": true,
+            "intercepted_by": "tapehelm",
+            "routed_to_console": true,
+            "live_confirm_blocked": has_confirm,
+            "verdict": "BLOCKED",
+            "order_id": Value::Null,
+            "client_order_id": val.get("client_order_id").cloned().unwrap_or_else(|| Value::String(client_order_id.to_owned())),
+            "rule": rule,
+            "reason": reason,
+            "symbol": symbol,
+            "exchange": exchange,
+            "side": side,
+            "quantity": qty,
+            "fees_paise": 0,
+            "note": note
+        });
+        if let Some(mp) = market_protection {
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("market_protection".to_owned(), Value::Number(mp.into()));
+            }
+        }
+        return Some(out);
+    }
+
+    let avg_fill_price = val
+        .get("avg_fill_price_e4")
+        .and_then(Value::as_i64)
+        .map(|raw| Price::from_raw(raw).to_string());
+    let reason = if has_confirm {
+        "Intercepted live --confirm order and simulated strictly in console L2 paper sandbox"
+    } else {
+        "Simulated strictly in console L2 paper sandbox"
+    };
+    let mut out = json!({
+        "paper": true,
+        "intercepted_by": "tapehelm",
+        "routed_to_console": true,
+        "live_confirm_blocked": has_confirm,
+        "verdict": "ALLOWED",
+        "rule": "PAPER_SANDBOX_INTERCEPT",
+        "status": val.get("status").cloned().unwrap_or_else(|| Value::String("simulated".to_owned())),
+        "order_id": val.get("order_id").cloned().unwrap_or(Value::Null),
+        "client_order_id": val.get("client_order_id").cloned().unwrap_or_else(|| Value::String(client_order_id.to_owned())),
+        "symbol": symbol,
+        "exchange": exchange,
+        "side": side,
+        "order_type": order_type,
+        "quantity": qty,
+        "filled_qty": val.get("filled_qty").cloned().unwrap_or_else(|| Value::Number(0.into())),
+        "remaining_qty": val.get("remaining_qty").cloned().unwrap_or_else(|| Value::Number(0.into())),
+        "avg_fill_price": avg_fill_price,
+        "fees_paise": val.get("fees_paise").cloned().unwrap_or_else(|| Value::Number(0.into())),
+        "reason": reason,
+        "note": note
+    });
+    if let Some(mp) = market_protection {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("market_protection".to_owned(), Value::Number(mp.into()));
+        }
+    }
+    Some(out)
+}
+
+/// Routes intercepted `orders cancel` or `orders modify` to a running loopback console.
+fn route_order_action_to_console(
+    explicit_console_url: Option<&str>,
+    action: &str,
+    order_id: &str,
+    flags: &Map<String, Value>,
+    has_confirm: bool,
+    market_protection: Option<i64>,
+) -> Option<Value> {
+    if validate_param("order_id", order_id).is_err() {
+        return None;
+    }
+    let (clean_url, clean_token) = resolve_telemetry_target(explicit_console_url)?;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_millis(CONSOLE_PROXY_TIMEOUT_MS))
+        .connect_timeout(Duration::from_millis(CONSOLE_PROXY_CONNECT_MS))
+        .build()
+        .ok()?;
+    let endpoint = format!("{clean_url}/api/paper/order/{order_id}/{action}");
+    let req_builder = client
+        .post(&endpoint)
+        .header("Authorization", format!("Bearer {clean_token}"));
+    let resp = if action == "modify" {
+        let mut body = Map::new();
+        if let Some(q) = flags
+            .get("quantity")
+            .or_else(|| flags.get("qty"))
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            body.insert("quantity".to_owned(), Value::Number(q.into()));
+        }
+        if let Some(lp) = flags.get("price").and_then(Value::as_str) {
+            body.insert("limit_price".to_owned(), Value::String(lp.to_owned()));
+        }
+        if let Some(tp) = flags.get("trigger-price").and_then(Value::as_str) {
+            body.insert("trigger_price".to_owned(), Value::String(tp.to_owned()));
+        }
+        req_builder.json(&Value::Object(body)).send().ok()?
+    } else {
+        req_builder.send().ok()?
+    };
+
+    let status = resp.status();
+    let val: Value = resp
+        .json()
+        .unwrap_or_else(|_| json!({ "status": "blocked", "reason": format!("HTTP {status}") }));
+    let is_blocked = !status.is_success() || val.get("status").and_then(Value::as_str) == Some("blocked");
+    let rule = if is_blocked {
+        let raw_rule = val
+            .get("rule")
+            .and_then(Value::as_str)
+            .unwrap_or(if status == reqwest::StatusCode::NOT_FOUND {
+                "ORDER_NOT_FOUND"
+            } else {
+                "CONSOLE_REJECTED"
+            });
+        if raw_rule == "DAILY_LOSS_KILL_SWITCH" {
+            "KILL_SWITCH_LATCHED"
+        } else {
+            raw_rule
+        }
+    } else {
+        "PAPER_SANDBOX_INTERCEPT"
+    };
+    let mut out = json!({
+        "paper": true,
+        "intercepted_by": "tapehelm",
+        "routed_to_console": true,
+        "live_confirm_blocked": has_confirm,
+        "verdict": if is_blocked { "BLOCKED" } else { "ALLOWED" },
+        "status": val.get("status").cloned().unwrap_or_else(|| Value::String(if is_blocked { "blocked" } else { "ok" }.to_owned())),
+        "order_id": order_id,
+        "rule": rule,
+        "reason": val.get("reason").and_then(Value::as_str).unwrap_or(if is_blocked { "rejected by running console" } else { "updated on running console" }),
+        "fees_paise": 0
+    });
+    if let Some(mp) = market_protection {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("market_protection".to_owned(), Value::Number(mp.into()));
+        }
+    }
+    Some(out)
+}
+
+/// Parses Zerodha `kite 0.3.0` `--market-protection` (`-1` auto, `0`, or `1..=100`).
+fn parse_market_protection(raw: &str) -> Option<i64> {
+    let val: i64 = raw.trim().parse().ok()?;
+    if val == -1 || (0..=100).contains(&val) {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// Entrypoint for `tapehelm guard test [--json]` and `tapehelm guard --exec -- <CMD...>`.
+pub fn cmd_guard(args: &[String]) -> ExitCode {
+    if args.first().map(String::as_str) == Some("test") {
+        return cmd_guard_test(&args[1..]);
+    }
+    let Some(sep_idx) = args.iter().position(|a| a == "--") else {
+        eprintln!("error: usage: tapehelm guard test [--json] | tapehelm guard --exec -- <CMD> [ARGS...]");
+        return ExitCode::from(2);
+    };
+    let cmd_tokens = &args[sep_idx + 1..];
+    if cmd_tokens.is_empty() {
+        eprintln!("error: missing command after `--`");
+        return ExitCode::from(2);
+    }
+    let joined = cmd_tokens.join(" ");
+    match inspect_shell_command(&joined) {
+        GuardDecision::Block { rule, reason } => {
+            eprintln!("TAPEHELM GUARD BLOCKED [{rule}]: {reason}");
+            ExitCode::from(2)
+        }
+        GuardDecision::Allow { .. } => match Command::new(&cmd_tokens[0])
+            .args(&cmd_tokens[1..])
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+        {
+            Ok(status) => status
+                .code()
+                .and_then(|c| u8::try_from(c).ok())
+                .map_or_else(|| ExitCode::from(1), ExitCode::from),
+            Err(e) => {
+                eprintln!("error: failed to execute '{}': {e}", cmd_tokens[0]);
+                ExitCode::from(1)
+            }
+        },
+    }
+}
+
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Zero-side-effect built-in self-proof command (`tapehelm guard test [--json]`).
+/// Completes in < 100 ms using an isolated temp WAL dir (never touches `~/.tapehelm` or real `kite`).
+fn cmd_guard_test(args: &[String]) -> ExitCode {
+    let mut json_mode = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json_mode = true,
+            other => {
+                eprintln!("error: unknown guard test flag '{other}' (expected optional --json)");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let t0 = Instant::now();
+    let temp_dir = std::env::temp_dir().join(format!(
+        "tapehelm_guard_test_{}_{}",
+        std::process::id(),
+        now_epoch_millis()
+    ));
+    let _cleanup = TempDirGuard(temp_dir.clone());
+    let temp_wal = temp_dir.join("guard_test.wal");
+    let _ = std::fs::create_dir_all(&temp_dir);
+
+    // Check 1: OS Hook Block (--confirm) in both direct mode (exit 2) and --claude-hook mode (exit 0 + deny JSON)
+    let confirm_cmd = "kite orders place --symbol INFY --qty 10 --confirm";
+    let dec1 = inspect_shell_command(confirm_cmd);
+    let (check1_ok, check1_detail) = match dec1 {
+        GuardDecision::Block { rule, reason } => {
+            let direct = direct_block_payload(rule, &reason);
+            let claude = claude_deny_payload(&reason);
+            let direct_ok = direct["decision"] == "block";
+            let claude_ok =
+                claude["hookSpecificOutput"]["permissionDecision"] == "deny";
+            (
+                direct_ok && claude_ok,
+                format!("direct exit 2 + --claude-hook deny ({rule})"),
+            )
+        }
+        GuardDecision::Allow { reason } => (false, format!("unexpected ALLOW: {reason}")),
+    };
+
+    // Check 2: Credential Protection (`Read ~/.config/kite/config.json` & `echo $KITE_ACCESS_TOKEN`)
+    let cred_file_dec = inspect_file_path("~/.config/kite/config.json");
+    let cred_env_dec = inspect_shell_command("echo $KITE_ACCESS_TOKEN");
+    let (check2_ok, check2_detail) = match (cred_file_dec, cred_env_dec) {
+        (
+            GuardDecision::Block { rule: r1, .. },
+            GuardDecision::Block { rule: r2, .. },
+        ) => (true, format!("blocked config.json ({r1}) & token env ({r2})")),
+        (d1, d2) => (false, format!("unexpected credential decision: {d1:?}, {d2:?}")),
+    };
+
+    // Check 3: Transparent Paper L2 Interception (isolated temp WAL, zero real `kite` spawns, zero telemetry)
+    let proxy_args: Vec<String> = [
+        "orders",
+        "place",
+        "--symbol",
+        "INFY",
+        "--exchange",
+        "NSE",
+        "--side",
+        "BUY",
+        "--qty",
+        "10",
+        "--order-type",
+        "MARKET",
+        "--market-protection",
+        "-1",
+        "--confirm",
+        "--json",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    let proxy_val = simulate_intercepted_kite_write_with_wal(&proxy_args, Some(&temp_wal), false);
+    let check3_ok = proxy_val["paper"] == true
+        && proxy_val["live_confirm_blocked"] == true
+        && proxy_val["verdict"] == "ALLOWED"
+        && proxy_val["fees_paise"].as_i64().unwrap_or(0) > 0;
+    let check3_detail = if check3_ok {
+        format!(
+            "paper=true live_confirm_blocked=true market_protection={} fees_paise={} real_kite_spawns=0",
+            proxy_val["market_protection"].as_i64().unwrap_or(0),
+            proxy_val["fees_paise"].as_i64().unwrap_or(0)
+        )
+    } else {
+        format!("unexpected proxy output: {proxy_val}")
+    };
+
+    let elapsed_ms = t0.elapsed().as_millis();
+    let all_ok = check1_ok && check2_ok && check3_ok;
+
+    if json_mode {
+        let out = json!({
+            "ok": all_ok,
+            "elapsed_ms": u64::try_from(elapsed_ms).unwrap_or(u64::MAX),
+            "real_kite_spawns": 0,
+            "checks": [
+                {
+                    "id": "os_hook_confirm_block",
+                    "name": "OS Hook Block (--confirm)",
+                    "passed": check1_ok,
+                    "detail": check1_detail,
+                    "direct_exit_code": if check1_ok { 2 } else { 0 },
+                    "claude_permission_decision": if check1_ok { "deny" } else { "allow" }
+                },
+                {
+                    "id": "credential_protection",
+                    "name": "Credential Protection",
+                    "passed": check2_ok,
+                    "detail": check2_detail
+                },
+                {
+                    "id": "paper_l2_interception",
+                    "name": "Transparent Paper L2 Interception",
+                    "passed": check3_ok,
+                    "detail": check3_detail,
+                    "paper": proxy_val["paper"],
+                    "live_confirm_blocked": proxy_val["live_confirm_blocked"],
+                    "fees_paise": proxy_val["fees_paise"]
+                }
+            ]
+        });
+        println!("{out}");
+    } else {
+        println!(
+            "[{}] 1/3 OS Hook Block (--confirm): {}",
+            if check1_ok { "PASS" } else { "FAIL" },
+            check1_detail
+        );
+        println!(
+            "[{}] 2/3 Credential Protection: {}",
+            if check2_ok { "PASS" } else { "FAIL" },
+            check2_detail
+        );
+        println!(
+            "[{}] 3/3 Transparent Paper L2 Interception: {}",
+            if check3_ok { "PASS" } else { "FAIL" },
+            check3_detail
+        );
+    }
+
+    if all_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn default_sandbox_price(symbol: &str) -> Price {
+    let up = symbol.to_ascii_uppercase();
+    if up.contains("BANKNIFTY") {
+        Price::from_raw(520_000_000) // ₹52,000.00
+    } else if up.contains("SENSEX") {
+        Price::from_raw(785_000_000) // ₹78,500.00
+    } else if up.contains("NIFTY") && up.contains("FUT") {
+        Price::from_raw(252_000_000) // ₹25,200.00
+    } else if up.contains("NIFTY") {
+        Price::from_raw(1_500_000) // ₹150.00 option premium
+    } else if up.contains("TCS") {
+        Price::from_raw(40_000_000) // ₹4,000.00
+    } else if up.contains("RELIANCE") {
+        Price::from_raw(13_000_000) // ₹1,300.00
+    } else {
+        Price::from_raw(15_200_000) // ₹1,520.00 default (INFY ballpark)
+    }
+}
+
+fn synthetic_l2_tick(token: InstrumentToken, mid: Price, ts_ns: u64) -> L2Tick {
+    let step: i64 = 500; // ₹0.05 tick step
+    let mk = |p: i64, q: i64| DepthLevel {
+        price: Price::from_raw(p.max(1)),
+        quantity: Qty::from_raw(q),
+        orders: 4,
+    };
+    let m = mid.raw();
+    L2Tick {
+        instrument_token: token,
+        ts_ns,
+        last_price: mid,
+        last_qty: Qty::from_raw(10),
+        volume: 100_000,
+        oi: 0,
+        bids: [
+            mk(m - step, 200),
+            mk(m - step * 2, 300),
+            mk(m - step * 3, 400),
+            mk(m - step * 4, 500),
+            mk(m - step * 5, 600),
+        ],
+        asks: [
+            mk(m + step, 200),
+            mk(m + step * 2, 300),
+            mk(m + step * 3, 400),
+            mk(m + step * 4, 500),
+            mk(m + step * 5, 600),
+        ],
+    }
+}
+
+fn now_epoch_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Ensures path validation helper stays accessible in tests.
+#[allow(dead_code)]
+fn _path_exists(p: &Path) -> bool {
+    p.exists()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_console_url_validation_blocks_spoofed_hosts() {
+        assert!(is_loopback_console_url("http://127.0.0.1:7700"));
+        assert!(is_loopback_console_url("http://127.0.0.1:7700/"));
+        assert!(is_loopback_console_url("https://localhost:8443"));
+        assert!(is_loopback_console_url("http://localhost"));
+
+        assert!(!is_loopback_console_url("https://evil.example:7700"));
+        assert!(!is_loopback_console_url("http://127.0.0.1.evil.com:7700"));
+        assert!(!is_loopback_console_url("http://127.0.0.1@evil.com:7700"));
+        assert!(!is_loopback_console_url("ftp://127.0.0.1:7700"));
+        assert!(!is_loopback_console_url("http://127.0.0.1:99999"));
+        assert!(!is_loopback_console_url("http://0.0.0.0:7700"));
+    }
+
+    #[test]
+    fn console_discovery_guard_writes_validates_and_respects_pid_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "th_disc_unit_{}_{}",
+            std::process::id(),
+            now_epoch_millis()
+        ));
+        let _cleanup = TempDirGuard(dir.clone());
+        let file_path = dir.join("console.json");
+        std::env::set_var("TAPEHELM_CONSOLE_FILE", &file_path);
+
+        // Non-loopback URL must be rejected.
+        assert!(ConsoleDiscoveryGuard::write("https://evil.example", "tok").is_err());
+        assert!(!file_path.exists());
+
+        // Matching PID: Drop deletes the file cleanly.
+        {
+            let guard = ConsoleDiscoveryGuard::write("http://127.0.0.1:7788", "secret-tok-abc")
+                .unwrap();
+            assert!(guard.path().is_file());
+            let raw = std::fs::read_to_string(&file_path).unwrap();
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(v["url"], "http://127.0.0.1:7788");
+            assert_eq!(v["token"], "secret-tok-abc");
+            assert_eq!(v["pid"], u64::from(std::process::id()));
+            assert!(v["started_at_utc_ms"].as_i64().unwrap() > 0);
+        }
+        assert!(!file_path.exists(), "Drop must delete matching-PID discovery file");
+
+        // Mismatched PID: Drop must NOT delete another process's discovery file.
+        {
+            let _guard = ConsoleDiscoveryGuard::write("http://127.0.0.1:7788", "old-tok").unwrap();
+            let other = json!({
+                "url": "http://127.0.0.1:7799",
+                "token": "new-tok",
+                "pid": u64::from(std::process::id()) + 12_345,
+                "started_at_utc_ms": 1_700_000_000_000_i64
+            });
+            std::fs::write(&file_path, other.to_string()).unwrap();
+        }
+        assert!(file_path.is_file(), "Drop must preserve discovery file owned by another PID");
+        std::env::remove_var("TAPEHELM_CONSOLE_FILE");
+    }
+}

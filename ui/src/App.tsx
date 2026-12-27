@@ -462,11 +462,14 @@ export default function App() {
 
   const triggerKillSwitch = async () => {
     try {
-      await apiFetch('/api/risk/kill-switch', { method: 'POST' });
+      await apiFetch('/api/risk/kill-switch', {
+        method: 'POST',
+        body: JSON.stringify({ reason: 'Manual panic button' }),
+      });
       pushToast(
         'error',
         'Kill Switch Latched',
-        'Persisted to WAL — risk-increasing orders blocked.',
+        'Manual panic button — persisted to WAL across restarts.',
       );
       await refreshCore();
     } catch (e) {
@@ -556,6 +559,36 @@ export default function App() {
     pushToast('info', 'Limit Price Loaded', `₹${priceStr}`);
   };
 
+  const subscribeSymbol = async (display: string) => {
+    try {
+      const res = await apiFetch<{
+        instrument_token: number;
+        exchange: string;
+        symbol: string;
+        display: string;
+        is_synthetic: boolean;
+      }>('/api/market/subscribe', {
+        method: 'POST',
+        body: JSON.stringify({ symbol: display }),
+      });
+      const freshPaper = await apiFetch<PaperResponse>('/api/paper');
+      ticketEditedRef.current = false;
+      lastSyncedBookKeyRef.current = `${res.instrument_token}:${res.exchange}:${res.symbol}`;
+      setPaper(freshPaper);
+      setSelectedBookToken(res.instrument_token);
+      setSymbol(res.symbol);
+      setExchange(res.exchange);
+      pushToast(
+        'info',
+        res.is_synthetic ? 'Subscribed (Synthetic)' : 'Subscribed Live',
+        res.display,
+      );
+      void refreshCore().catch(() => undefined);
+    } catch (e) {
+      pushToast('error', 'Subscribe failed', e instanceof Error ? e.message : String(e));
+    }
+  };
+
   if (!token) {
     return (
       <div
@@ -592,9 +625,13 @@ export default function App() {
   }
 
   const hasLiveTicks = (paper?.ticks?.length ?? 0) > 0;
+  const demoReplay = Boolean(health?.demo_replay ?? paper?.demo_replay);
   const openOrdersCount = paper?.open_orders?.length ?? 0;
   const blockedRiskCount = (risk?.events ?? []).filter((e) => e.verdict === 'BLOCKED').length;
   const killTripped = Boolean(health?.kill_switch_tripped || risk?.kill_switch_tripped);
+  const killSwitchReason = risk?.kill_switch_reason ?? paper?.kill_switch_reason ?? null;
+  const killSwitchLatchedAtMs =
+    risk?.kill_switch_latched_at_ms ?? paper?.kill_switch_latched_at_ms ?? null;
   const modeLabel = health?.mode ?? 'PAPER_ONLY';
 
   return (
@@ -607,6 +644,7 @@ export default function App() {
         health={health}
         wsConnected={wsConnected}
         hasLiveTicks={hasLiveTicks}
+        demoReplay={demoReplay}
         openOrdersCount={openOrdersCount}
         blockedRiskCount={blockedRiskCount}
         onTriggerKillSwitch={triggerKillSwitch}
@@ -621,6 +659,8 @@ export default function App() {
             onSelectBookToken={handleSelectBookToken}
             priceHistory={priceHistory}
             killSwitchTripped={killTripped}
+            killSwitchReason={killSwitchReason}
+            killSwitchLatchedAtMs={killSwitchLatchedAtMs}
             maxDailyLossPaise={audit?.max_daily_loss_paise ?? 300_000}
             symbol={symbol}
             setSymbol={handleUserEditSymbol}
@@ -646,6 +686,7 @@ export default function App() {
             onModifyOrder={modifyOpenOrder}
             onQuickFlattenPosition={quickFlattenPosition}
             onPickDepthPrice={handlePickDepthPrice}
+            onSubscribeSymbol={subscribeSymbol}
           />
         )}
 

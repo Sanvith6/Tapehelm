@@ -74,7 +74,7 @@ fn cli_version_completions_doctor_audit_replay_record_and_archive() {
     for flag in ["--version", "-V"] {
         let out = Command::new(&bin).arg(flag).output().unwrap();
         assert_eq!(out.status.code(), Some(0));
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tapehelm 0.2.3");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tapehelm 0.3.0");
     }
 
     // completions for all 4 shells
@@ -220,7 +220,7 @@ fn mcp_serve_over_real_stdio_pipes() {
         .collect();
     assert!(child.wait().unwrap().success());
     assert_eq!(lines.len(), 4);
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 15);
     assert_eq!(lines[2]["result"]["isError"], false);
     assert_eq!(lines[3]["result"]["isError"], false);
 }
@@ -922,7 +922,7 @@ async fn sprint5c_parquet_replay_connect_write_forwarding_and_dhan_live_feed() {
     );
     assert!(d_rep.records.iter().any(|r| matches!(
         &r.event,
-        th_core::Event::SessionMarker { note } if note == "KILL_SWITCH:LATCHED"
+        th_core::Event::SessionMarker { note } if note.starts_with("KILL_SWITCH:LATCHED")
     )));
 
     // 3. Offline mock DhanHQ v2 server: `record --broker dhan` ingests live ticks, 0 POST /orders!

@@ -3,6 +3,28 @@
 All notable changes to **Tapehelm** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-27
+
+AI-agent OS safety firewall, transparent `kite` L2 paper sandbox, resting OMS hardening, and live `kite 0.3.0` end-to-end verification (`18.42 MB` single binary, `15/15` gates PASS, `162` automated tests).
+
+### Added
+- **Hard OS-Level AI-Agent Firewall (`th-risk`, `th-cli`):**
+  - `tapehelm hook check` (direct exit `2` + Claude Code `--claude-hook` `PreToolUse` JSON `permissionDecision: "deny"` exit `0`), `tapehelm agent install` (non-destructive Claude Code / Cursor hook + skill installer), and zero-side-effect `tapehelm guard test [--json]`.
+- **Transparent `tapehelm kite` L2 Paper Sandbox Proxy (`th-risk`, `th-cli`):**
+  - Full `kite 0.3.0` mutation interception (including `gtt place`, `watchlist`, `portfolio authorise`, `--market-protection`), live running console Kill Switch routing (`/api/paper/proxy-order`), strict `--order-type` / fixed-point price validation, and case-preserving positional `orders cancel|modify <order_id>` routing.
+- **Zero-OAuth MCP, Auto-Discovery & Agent Mission Control (`th-mcp`, `th-server`, `ui/`):**
+  - 15-tool zero-OAuth local `tapehelm mcp` server, `~/.tapehelm/console.json` (`TAPEHELM_CONSOLE_FILE`) live loopback auto-discovery, Tab 3 Agent Mission Control with 3-tab setup modal, nearest-rank latency percentiles, and WAL-persisted Kill Switch latch reason + IST timestamp.
+- **Zero-Flag UX, Search, Proof Cards & Webhook Guard (`th-cli`, `th-server`, `ui/`):**
+  - Bare zero-flag `tapehelm` startup, in-browser live symbol search (`GET /api/market/search`, `POST /api/market/subscribe`), Entry Thesis position memory, local HTML5 Canvas Viral Proof Cards (`Mask ₹`), `Demo · Paper` vs `Live · Paper` TopBar status pill, and SSRF-guarded `tapehelm watch --webhook`.
+- **Verification & Live Parity (`ui/e2e/`, `th-cli/tests/`, `th-server/tests/`):**
+  - Live `kite 0.3.0` authenticated verification (`NSE:INFY`, live `NIFTY` Crores GEX chain) and 11-test Playwright Chromium E2E + `axe-core` WCAG 2.1 AA suite including live CLI-to-browser reload verification (`162` total automated tests, `73,945` soak HTTP reqs, `0` `5xx`).
+
+### Fixed
+- **Resting OMS Hardening (`th-book`, `th-server`):** Empty-depth market-closed `LIMIT`/`SL`/`SL-M` orders now park cleanly in `open_orders` instead of aborting with `NoLiquidity`; empty-depth `MARKET` orders honestly record `BLOCKED (NO_LIQUIDITY)` instead of a misleading `ALLOWED` verdict.
+- **WAL Open-Order Recovery (`th-server`):** Added backwards-compatible `PAPER_ORDER_OPEN|`, `PAPER_ORDER_MODIFIED|`, and `PAPER_ORDER_CLOSED|` `SessionMarker` recovery preserving resting orders, notes, and `order_seq` across restarts with zero binary WAL format changes.
+- **Collision-Free Synthetic Subscription Tokens (`th-server`):** `api_market_subscribe` allocates non-colliding synthetic tokens (`910_000+`) when a catalog token (e.g., `408_065`) is already bound to a different active symbol such as demo-replay `NFO:NIFTY26DECCE`.
+- **Test Console Isolation (`th-cli/tests/`, `ui/e2e/`, `ui/scripts/`, `scripts/`):** Isolated `TAPEHELM_CONSOLE_FILE` across automated tests so test suites never mutate or discover a user's live `~/.tapehelm/console.json`.
+
 ## [0.2.3] - 2026-12-26
 
 Live Zerodha `kite 0.3.0` production wire compatibility, guided terminal UX, and quant-display precision (`17.64 MB` single binary, `15/15` gates PASS, `138` automated tests).

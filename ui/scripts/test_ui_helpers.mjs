@@ -7,6 +7,7 @@ import test from 'node:test';
 import {
   appendSparkSample,
   buildGexRegimeSummary,
+  buildProofCardData,
   computeAuditChart,
   computeAuditCurves,
   computeDepthMetrics,
@@ -20,6 +21,8 @@ import {
   formatInr,
   formatInrPaise,
   formatInrSymbol,
+  formatIstTimestamp,
+  formatKillSwitchBanner,
   formatLatencyNs,
   formatPaise,
   formatPriceE4Inr,
@@ -295,5 +298,66 @@ test('formatCompactInr and buildGexRegimeSummary cover all 4 Spot-vs-Flip regime
   assert.match(
     shortAboveFlip,
     /^Short Gamma \(-₹5,423\.5 Cr\): Net dealer exposure is short gamma near ₹25,100 Flip/,
+  );
+});
+
+test('buildProofCardData formats metrics and masks rupee amounts cleanly', () => {
+  const sampleAudit = {
+    net_pnl_paise: -1_019_122,
+    total_fees_paise: 48_122,
+    fee_drag_bps: 495,
+    win_rate_bps: 4444,
+    profit_factor_x100: 15,
+    revenge_trades: 2,
+    size_up_trades: 2,
+    round_trip_count: 9,
+    total_fills: 18,
+    counterfactuals: [
+      { rule: 'DailyLossCap', delta_paise: 849_325 },
+      { rule: 'NoLateEntries', delta_paise: 186_441 },
+    ],
+  };
+
+  const unmasked = buildProofCardData(sampleAudit, 'ZERODHA CONSOLE', false);
+  assert.equal(unmasked.netValue, '-₹10,191.22');
+  assert.match(unmasked.feeValue, /₹481\.22/);
+  assert.match(unmasked.topRuleText, /\+₹8,493\.25 Saved with DailyLossCap/);
+  assert.equal(unmasked.footer, '100% local · Zero cloud upload · github.com/Sanvith6/Tapehelm');
+
+  const masked = buildProofCardData(sampleAudit, 'ZERODHA CONSOLE', true);
+  assert.equal(masked.netValue, '₹•••');
+  assert.equal(masked.feeValue, '5.0% |Gross|');
+  assert.doesNotMatch(masked.topRuleText, /8,493/);
+  assert.match(masked.topRuleText, /DailyLossCap/);
+});
+
+test('formatIstTimestamp and formatKillSwitchBanner convert UTC ms to IST deterministically', () => {
+  // 2026-12-27T08:50:00Z == 27 Dec 14:20 IST
+  const utcMs1 = Date.UTC(2026, 11, 27, 8, 50, 0);
+  assert.equal(formatIstTimestamp(utcMs1), '27 Dec 14:20 IST');
+
+  // Midnight rollover: 2026-12-26T20:15:00Z == 27 Dec 01:45 IST
+  const utcMs2 = Date.UTC(2026, 11, 26, 20, 15, 0);
+  assert.equal(formatIstTimestamp(utcMs2), '27 Dec 01:45 IST');
+
+  assert.equal(formatIstTimestamp(null), null);
+  assert.equal(formatIstTimestamp(0), null);
+  assert.equal(formatIstTimestamp(Number.NaN), null);
+
+  assert.equal(
+    formatKillSwitchBanner('Manual panic button', utcMs1, 'Risk-increasing orders are blocked.'),
+    'Latched 27 Dec 14:20 IST · Manual panic button — Risk-increasing orders are blocked.',
+  );
+  assert.equal(
+    formatKillSwitchBanner('Persisted WAL latch', null, 'Risk-increasing orders are blocked.'),
+    'Persisted WAL latch — Risk-increasing orders are blocked across restarts.',
+  );
+  assert.equal(
+    formatKillSwitchBanner(null, null, 'Persisted to WAL across restarts.'),
+    'Persisted WAL latch — Risk-increasing orders are blocked across restarts.',
+  );
+  assert.equal(
+    formatKillSwitchBanner(null, null, 'only position-reducing orders allowed'),
+    'Latched · Persisted WAL latch — only position-reducing orders allowed',
   );
 });

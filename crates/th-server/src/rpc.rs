@@ -327,6 +327,8 @@ fn dispatch_sync_request(rpc: &RpcState, req: SyncRequest) -> SyncResponse {
                         trigger_price: dto.trigger_price,
                         trailing_offset: dto.trailing_offset,
                         note: dto.note,
+                        source: None,
+                        live_confirm_blocked: false,
                     },
                 );
                 let _ = guard.wal.flush_and_sync();
@@ -400,7 +402,7 @@ fn dispatch_sync_request(rpc: &RpcState, req: SyncRequest) -> SyncResponse {
                     message: "engine lock poisoned".to_owned(),
                 };
             };
-            if let Err(msg) = guard.trip_manual_kill_switch() {
+            if let Err(msg) = guard.trip_manual_kill_switch_with_reason("API kill-switch trigger") {
                 return SyncResponse::Error {
                     code: 500,
                     message: msg,

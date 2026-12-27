@@ -79,7 +79,7 @@ fn stdio_jsonrpc_session_and_red_team_isolation() {
     // Notification produces no response -> 5 replies total.
     assert_eq!(lines.len(), 5);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "tapehelm");
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 15);
 
     // Health call succeeded.
     assert_eq!(lines[2]["result"]["isError"], false);
@@ -103,4 +103,81 @@ fn stdio_jsonrpc_session_and_red_team_isolation() {
     assert!(cfgs["claude_code"]["mcpServers"]["tapehelm"]["command"] == "tapehelm");
     assert!(cfgs["cursor"]["mcpServers"]["tapehelm"]["command"] == "tapehelm");
     assert!(cfgs["codex"].as_str().unwrap().contains("tapehelm"));
+}
+
+#[test]
+fn upgraded_mcp_tools_gex_risk_resting_orders_and_credential_rejection() {
+    std::env::set_var("MOCK_KITE_CONFIRM_TRIPWIRE", "1");
+    let kite = KiteAdapter::new(mock_kite_bin(), ExecutionMode::PaperOnly);
+    let mut server = McpServer::new(ExecutionMode::PaperOnly, kite).unwrap();
+
+    let fixture_csv = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("tests")
+        .join("fixtures")
+        .join("sample_console_tradebook.csv");
+    let fixture_json = serde_json::to_string(&fixture_csv.to_string_lossy()).unwrap();
+
+    let calls = [
+        r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"get_gex_regime","arguments":{"underlying":"NIFTY"}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"check_risk_status","arguments":{}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"paper_place_order","arguments":{"exchange":"NSE","symbol":"INFY","side":"BUY","qty":10,"order_type":"SL","trigger_price":"1525.00","price":"1526.00","thesis_note":"breakout"}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"paper_modify_order","arguments":{"order_id":"MCP-000001","qty":15,"price":"1527.00"}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"get_portfolio","arguments":{"include_live":true}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"paper_cancel_order","arguments":{"order_id":"MCP-000001"}}}"#.to_owned(),
+        format!(r#"{{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{{"name":"audit_tradebook","arguments":{{"csv_path":{fixture_json}}}}}}}"#),
+        r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"audit_tradebook","arguments":{"csv_path":"C:\\Users\\test\\AppData\\Roaming\\kite\\config.json"}}}"#.to_owned(),
+    ]
+    .join("\n");
+
+    let mut out = Vec::new();
+    server.serve_stdio(Cursor::new(calls), &mut out).unwrap();
+    let lines: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 8);
+
+    // 1. get_gex_regime
+    assert_eq!(lines[0]["result"]["isError"], false);
+    let gex: Value = serde_json::from_str(lines[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(gex["underlying"], "NIFTY");
+    assert!(gex["regime_summary"].as_str().unwrap().contains("Gamma"));
+
+    // 2. check_risk_status
+    let risk: Value = serde_json::from_str(lines[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(risk["limits"]["live_confirm_allowed"], false);
+
+    // 3. paper_place_order (SL parks in resting book)
+    let placed: Value = serde_json::from_str(lines[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(placed["status"], "open");
+    assert_eq!(placed["order_id"], "MCP-000001");
+
+    // 4. paper_modify_order
+    let modified: Value = serde_json::from_str(lines[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(modified["status"], "modified");
+    assert_eq!(modified["qty"], 15);
+
+    // 5. get_portfolio includes resting order & live Kite data
+    let port: Value = serde_json::from_str(lines[4]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(port["open_orders"].as_array().unwrap().len(), 1);
+    assert!(port["live_kite"]["holdings"].is_array());
+
+    // 6. paper_cancel_order
+    let cancelled: Value = serde_json::from_str(lines[5]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(cancelled["status"], "cancelled");
+
+    // 7. audit_tradebook on fixture CSV returns exact 9 round-trips
+    assert_eq!(lines[6]["result"]["isError"], false);
+    let aud: Value = serde_json::from_str(lines[6]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(aud["round_trip_count"], 9);
+
+    // 8. audit_tradebook refuses Zerodha config.json
+    assert_eq!(lines[7]["result"]["isError"], true);
+    assert!(lines[7]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("CREDENTIAL_FILE_BLOCKED"));
 }

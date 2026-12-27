@@ -85,7 +85,42 @@ impl L2Matcher {
 
         let top = levels[0];
         if top.price.raw() <= 0 || !top.quantity.is_positive() {
-            return Err(BookError::NoLiquidity(token.0));
+            // Market orders require live opposite-side depth; resting order types
+            // (`LIMIT`, `SL`, `SL-M`) return a zero-fill result so the OMS can park them
+            // cleanly during post-close / empty-depth sessions.
+            if matches!(intent.order_type, OrderType::Market) {
+                return Err(BookError::NoLiquidity(token.0));
+            }
+            match intent.order_type {
+                OrderType::Limit => {
+                    let _ = intent
+                        .limit_price
+                        .ok_or(BookError::InvalidOrder("limit order missing limit_price"))?;
+                }
+                OrderType::Sl => {
+                    let _ = intent
+                        .trigger_price
+                        .ok_or(BookError::InvalidOrder("SL order missing trigger_price"))?;
+                    let _ = intent
+                        .limit_price
+                        .ok_or(BookError::InvalidOrder("SL order missing limit_price"))?;
+                }
+                OrderType::Slm => {
+                    let _ = intent
+                        .trigger_price
+                        .ok_or(BookError::InvalidOrder("SL-M order missing trigger_price"))?;
+                }
+                OrderType::Market => unreachable!(),
+            }
+            return Ok(MatchResult {
+                filled_qty: Qty::ZERO,
+                remaining_qty: intent.qty,
+                avg_fill_price: None,
+                best_quote: Price::ZERO,
+                slippage_raw: 0,
+                levels_consumed: 0,
+                fees: FeeBreakdown::ZERO,
+            });
         }
 
         let effective_limit: Option<Price> = match intent.order_type {
@@ -338,5 +373,44 @@ mod tests {
         assert_eq!(res.remaining_qty.raw(), 50);
         assert_eq!(res.levels_consumed, 5);
         assert!(res.slippage_raw > 0);
+    }
+
+    #[test]
+    fn empty_depth_book_rejects_market_but_allows_resting_limit_and_sl() {
+        let mut m = L2Matcher::new();
+        let empty_depth_tick = L2Tick {
+            instrument_token: InstrumentToken(408_065),
+            ts_ns: 1_000,
+            last_price: Price::from_decimal_str("1083.50").unwrap(),
+            last_qty: Qty::ZERO,
+            volume: 1_000_000,
+            oi: 0,
+            bids: [DepthLevel::default(); 5],
+            asks: [DepthLevel::default(); 5],
+        };
+        m.update_tick(empty_depth_tick);
+
+        // Market order still fails with NoLiquidity on an empty book.
+        assert!(matches!(
+            m.match_order(
+                InstrumentToken(408_065),
+                &intent(Side::Buy, OrderType::Market, 10, None),
+                Segment::EquityIntraday
+            ),
+            Err(BookError::NoLiquidity(408_065))
+        ));
+
+        // Limit order returns zero-fill so the OMS parks it as a resting order.
+        let lim = m
+            .match_order(
+                InstrumentToken(408_065),
+                &intent(Side::Buy, OrderType::Limit, 10, Some("1080.00")),
+                Segment::EquityIntraday,
+            )
+            .unwrap();
+        assert_eq!(lim.filled_qty.raw(), 0);
+        assert_eq!(lim.remaining_qty.raw(), 10);
+        assert_eq!(lim.avg_fill_price, None);
+        assert_eq!(lim.fees, FeeBreakdown::ZERO);
     }
 }

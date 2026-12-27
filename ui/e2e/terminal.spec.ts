@@ -1,9 +1,11 @@
+import { execFileSync } from 'node:child_process';
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test } from '@playwright/test';
 import {
   attachStrictErrorGuards,
   FIXTURES,
   startTapehelmServer,
+  TAPEHELM_BIN,
   type LiveTapehelmServer,
 } from './harness';
 
@@ -159,13 +161,16 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
     expect(syncSnapshot!.legendLtp).toBe(syncSnapshot!.headerLtp);
     expect(syncSnapshot!.pillText).toBe(syncSnapshot!.headerLtp);
 
-    // Click first Ask depth row -> switches to Limit and populates Limit Price
-    const firstAskBtn = page.locator('.th-depth-grid > div').nth(1).locator('button.th-depth-row').first();
-    const askText = (await firstAskBtn.textContent()) ?? '';
-    const clickedPrice = askText.match(/([0-9]+\.[0-9]{2})/)?.[1];
+    // Click first Ask depth row atomically inside browser tick -> switches to Limit and populates live Limit Price
+    const clickedPrice = await page.evaluate(() => {
+      const btn = document.querySelectorAll('.th-depth-grid > div')[1]?.querySelector('button.th-depth-row');
+      if (!(btn instanceof HTMLElement)) return null;
+      const m = (btn.textContent ?? '').match(/([0-9]+\.[0-9]{2})/);
+      btn.click();
+      return m ? m[1] : null;
+    });
     expect(clickedPrice).toBeTruthy();
 
-    await firstAskBtn.click();
     await expect(page.locator('#ticket-limit')).toBeVisible();
     await expect(page.locator('#ticket-limit')).toHaveValue(clickedPrice!);
 
@@ -218,13 +223,21 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
     await expect(fillsPanel).toContainText('e2e market entry');
     await expect(fillsPanel).toContainText('₹20.00');
 
-    // Verify Positions tab & Flatten closes position back to 0
+    // Verify Positions tab shows Entry Thesis note & Flatten closes position back to 0
     await page.getByRole('tab', { name: /Positions/ }).click();
     const posPanel = page.locator('#blotter-panel-positions');
     await expect(posPanel).toContainText('LONG');
+    await expect(posPanel).toContainText('e2e market entry');
     await posPanel.getByRole('button', { name: 'Flatten' }).click();
     await expect(page.getByRole('tab', { name: /Positions\s*0/ })).toBeVisible();
     await expect(posPanel).toContainText('Flat book — 0 open positions');
+
+    // Verify in-browser Symbol Search popover subscribes NSE:RELIANCE
+    await page.getByRole('button', { name: 'Search symbols' }).click();
+    await page.getByLabel('Search symbol ticker').fill('RELIANCE');
+    await page.getByRole('button', { name: 'NSE:RELIANCE' }).click();
+    await expect(page.locator('#ticket-symbol')).toHaveValue('RELIANCE');
+    await expect(page.locator('#ticket-exchange')).toHaveValue('NSE');
 
     guard.assertZeroErrors();
   });
@@ -303,12 +316,16 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
       await expect(riskPanel.getByRole('button', { name: 'Connect Bot / MCP' })).toHaveCount(1);
       await expect(riskPanel.getByRole('button', { name: 'Fire Test Order' })).toBeVisible();
 
-      // Open Connect Bot / MCP modal -> verify live OpenAlgo /api/v1 URL & MCP snippet -> close
+      // Open 3-tab Connect Bot / MCP modal -> verify Claude/Cursor, Local MCP, Kite Proxy & OpenAlgo -> close
       await riskPanel.getByRole('button', { name: 'Connect Bot / MCP' }).click();
       const dialog = page.getByRole('dialog', { name: 'Connect Strategy Bot or AI MCP Agent' });
       await expect(dialog).toBeVisible();
+      await expect(dialog).toContainText('tapehelm agent install --target claude');
+      await dialog.getByRole('tab', { name: 'Local MCP (Zero-OAuth)' }).click();
+      await expect(dialog).toContainText('paper_place_order');
+      await dialog.getByRole('tab', { name: 'Kite Proxy & OpenAlgo' }).click();
       await expect(dialog).toContainText('/api/v1');
-      await expect(dialog).toContainText('tapehelm mcp config');
+      await expect(dialog).toContainText('tapehelm kite orders place');
       await page.keyboard.press('Escape');
       await expect(dialog).toBeHidden();
 
@@ -316,9 +333,17 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
       await page.getByRole('button', { name: 'Kill Switch' }).click();
       await page.getByRole('button', { name: 'Confirm Latch?' }).click();
       await expect(page.locator('header')).toContainText('Kill Switch Latched');
+      await expect(riskPanel).toContainText(/Latched \d+ [A-Z][a-z]{2} \d{2}:\d{2} IST · Manual panic button/);
       await expect(page.getByRole('button', { name: 'Disarm (Paper)' })).toHaveCount(1);
       await expect(riskPanel.getByRole('button', { name: 'Test Firewall Block' })).toBeVisible();
       await expect(riskPanel.getByRole('button', { name: 'Fire Test Order' })).toHaveCount(0);
+
+      // Verify Tab 1's latched ticket notice displays reason and IST timestamp as well
+      await page.getByRole('tab', { name: 'L2 Shadow' }).click();
+      await expect(page.locator('#panel-l2')).toContainText(
+        /Latched \d+ [A-Z][a-z]{2} \d{2}:\d{2} IST · Manual panic button/,
+      );
+      await page.getByRole('tab', { name: 'Risk Kernel' }).click();
 
       // Disarm from canonical TopBar button -> reverts to `Fire Test Order`
       await page.locator('header').getByRole('button', { name: 'Disarm (Paper)' }).click();
@@ -331,6 +356,32 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
       await expect(riskPanel).toContainText(/µs|ns|ms/);
       await expect(riskPanel.locator('table tbody')).toContainText('ALLOWED');
       await expect(riskPanel.getByRole('button', { name: 'Connect Bot / MCP' })).toHaveCount(1);
+
+      // Post HOOK_GUARD, KITE_PROXY, and MCP events via /api/risk/agent-event and verify Agent filter + badges
+      const [baseUrl, bearerTok] = freshSrv.authUrl.split('/#token=');
+      for (const [src, sym, rule] of [
+        ['HOOK_GUARD', 'KITE-CLI', 'LIVE_CONFIRM_BLOCKED'],
+        ['KITE_PROXY', 'INFY', null],
+        ['MCP', 'NIFTY26DECCE', null],
+      ] as const) {
+        const resp = await page.request.post(`${baseUrl}/api/risk/agent-event`, {
+          headers: { Authorization: `Bearer ${bearerTok}` },
+          data: {
+            source: src,
+            verdict: rule ? 'BLOCKED' : 'ALLOWED',
+            symbol: sym,
+            rule,
+            reason: `e2e ${src}`,
+            latency_ns: 1500,
+          },
+        });
+        expect(resp.ok()).toBe(true);
+      }
+      await riskPanel.getByRole('button', { name: /Agent \(3\)/ }).click();
+      await expect(riskPanel.locator('table tbody')).toContainText('HOOK');
+      await expect(riskPanel.locator('table tbody')).toContainText('PROXY');
+      await expect(riskPanel.locator('table tbody')).toContainText('MCP');
+      await riskPanel.getByRole('button', { name: /All \(/ }).click();
 
       // Flatten the 1-lot test position on L2 Shadow so position returns to 0
       await page.getByRole('tab', { name: 'L2 Shadow' }).click();
@@ -417,6 +468,19 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
     await fileInput.setInputFiles(FIXTURES.upstox);
     await expect(auditPanel).toContainText('UPSTOX');
     await expect(auditPanel).toContainText('₹28.86');
+
+    // Open local 1200x630 Proof Card exporter modal & toggle `Mask ₹`
+    await auditPanel.getByRole('button', { name: 'Export Proof Card' }).click();
+    const proofDialog = page.getByRole('dialog', {
+      name: 'Export Autopsy Proof Card (1200×630 PNG)',
+    });
+    await expect(proofDialog).toBeVisible();
+    await expect(proofDialog.locator('canvas')).toBeVisible();
+    const maskCheckbox = proofDialog.getByLabel(/Mask ₹/);
+    await maskCheckbox.check();
+    await expect(maskCheckbox).toBeChecked();
+    await page.keyboard.press('Escape');
+    await expect(proofDialog).toBeHidden();
 
     guard.assertZeroErrors();
   });
@@ -533,5 +597,171 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
     }
 
     guard.assertZeroErrors();
+  });
+
+  test('11. Live CLI proxy + multi-tab WS sync (kill switch -> disarm -> resting LIMIT -> reload -> CLI cancel)', async ({
+    page,
+  }) => {
+    const freshSrv = await startTapehelmServer();
+    try {
+      const guard = attachStrictErrorGuards(page);
+      await page.goto(freshSrv.authUrl, { waitUntil: 'domcontentloaded' });
+
+      // Subscribe synthetic NSE:INFY (mid Rs 1,520.00) so BUY LIMIT 1080 rests cleanly
+      await page.getByRole('button', { name: 'Search symbols' }).click();
+      await page.getByLabel('Search symbol ticker').fill('INFY');
+      await page.getByRole('button', { name: 'NSE:INFY' }).click();
+      await expect(page.locator('#ticket-symbol')).toHaveValue('INFY');
+      await expect(page.locator('#ticket-exchange')).toHaveValue('NSE');
+
+      // Ensure console discovery file is present before invoking CLI proxy
+      await expect.poll(() => freshSrv.consoleFile.length > 0).toBe(true);
+      const cliEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        TAPEHELM_CONSOLE_FILE: freshSrv.consoleFile,
+        TAPEHELM_KITE_BIN: 'nonexistent_kite_e2e',
+        MOCK_KITE_CONFIRM_TRIPWIRE: '1',
+      };
+      delete cliEnv.TAPEHELM_TOKEN;
+      delete cliEnv.TAPEHELM_CONSOLE_URL;
+
+      const runKiteProxy = (args: string[]) => {
+        const raw = execFileSync(TAPEHELM_BIN, ['kite', ...args], {
+          env: cliEnv,
+          encoding: 'utf8',
+        });
+        return JSON.parse(raw.trim()) as Record<string, unknown>;
+      };
+
+      // 1. Latch Kill Switch on Tab 3 -> CLI MARKET order MUST block with KILL_SWITCH_LATCHED live
+      await page.getByRole('tab', { name: 'Risk Kernel' }).click();
+      const riskPanel = page.locator('#panel-risk');
+      await page.getByRole('button', { name: 'Kill Switch' }).click();
+      await page.getByRole('button', { name: 'Confirm Latch?' }).click();
+      await expect(page.locator('header')).toContainText('Kill Switch Latched');
+
+      const blockedRes = runKiteProxy([
+        'orders',
+        'place',
+        '--symbol',
+        'INFY',
+        '--exchange',
+        'NSE',
+        '--side',
+        'BUY',
+        '--qty',
+        '10',
+        '--order-type',
+        'MARKET',
+        '--market-protection',
+        '-1',
+        '--confirm',
+        '--json',
+      ]);
+      expect(blockedRes.verdict).toBe('BLOCKED');
+      expect(blockedRes.rule).toBe('KILL_SWITCH_LATCHED');
+      expect(blockedRes.routed_to_console).toBe(true);
+      expect(blockedRes.live_confirm_blocked).toBe(true);
+
+      // Tab 3 updates live without page reload
+      await expect(riskPanel.locator('table tbody')).toContainText('KILL_SWITCH_LATCHED');
+      await expect(riskPanel.locator('table tbody')).toContainText('PROXY');
+
+      // 2. Disarm via TopBar -> CLI LIMIT 1080 with --tag rests cleanly in console OMS
+      await page.locator('header').getByRole('button', { name: 'Disarm (Paper)' }).click();
+      await expect(riskPanel).toContainText('Firewall Armed');
+
+      const limitRes = runKiteProxy([
+        'orders',
+        'place',
+        '--symbol',
+        'INFY',
+        '--exchange',
+        'NSE',
+        '--side',
+        'BUY',
+        '--qty',
+        '10',
+        '--order-type',
+        'LIMIT',
+        '--price',
+        '1080',
+        '--tag',
+        'post-close proxy check',
+        '--confirm',
+        '--json',
+      ]);
+      expect(limitRes.verdict).toBe('ALLOWED');
+      expect(limitRes.status).toBe('open');
+      expect(limitRes.routed_to_console).toBe(true);
+      expect(limitRes.live_confirm_blocked).toBe(true);
+      expect(limitRes.note).toBe('post-close proxy check');
+      const orderId = String(limitRes.order_id ?? '');
+      expect(orderId).toMatch(/^PAPER-\d+$/);
+
+      // 3. Assert Tab 3 updates live without reload (1 ok · 1 blocked + PAPER_SANDBOX_INTERCEPT)
+      await expect(riskPanel).toContainText('1 ok');
+      await expect(riskPanel).toContainText('1 blocked');
+      await expect(riskPanel.locator('table tbody')).toContainText('PAPER_SANDBOX_INTERCEPT');
+
+      // 4. Switch to Tab 1 WITHOUT reload -> Open Orders (1) renders resting INFY order + note live
+      await page.getByRole('tab', { name: 'L2 Shadow' }).click();
+      await expect(page.getByRole('tab', { name: /Open Orders\s*1/ })).toBeVisible();
+      const ordersPanel = page.locator('#blotter-panel-orders');
+      await expect(ordersPanel).toContainText(orderId);
+      await expect(ordersPanel).toContainText('INFY');
+      await expect(ordersPanel).toContainText('BUY');
+      await expect(ordersPanel).toContainText('10 / 10');
+      await expect(ordersPanel).toContainText('1080.00');
+      await expect(ordersPanel).toContainText('post-close proxy check');
+      await expect(page.locator('#panel-l2')).toContainText('1 / 0');
+
+      // 5. Reload page -> verify resting order, note, and Tab 3 verdicts persist identically
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await expect(page.getByRole('tab', { name: /Open Orders\s*1/ })).toBeVisible();
+      await expect(page.locator('#blotter-panel-orders')).toContainText('post-close proxy check');
+      await expect(page.locator('#blotter-panel-orders')).toContainText('1080.00');
+      await page.getByRole('tab', { name: 'Risk Kernel' }).click();
+      await expect(page.locator('#panel-risk')).toContainText('1 ok');
+      await expect(page.locator('#panel-risk')).toContainText('1 blocked');
+
+      // WCAG 2.1 AA check on resting order view in both Dark & Light modes
+      await page.getByRole('tab', { name: 'L2 Shadow' }).click();
+      for (const mode of ['dark', 'light'] as const) {
+        const cur = await page.evaluate(() => document.documentElement.dataset.theme);
+        if (cur !== mode) {
+          await page.keyboard.press('Alt+t');
+          await expect
+            .poll(() => page.evaluate(() => document.documentElement.dataset.theme))
+            .toBe(mode);
+          await page.waitForTimeout(200);
+        }
+        const axe = await new AxeBuilder({ page })
+          .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+          .analyze();
+        const severe = axe.violations.filter(
+          (v) => v.impact === 'critical' || v.impact === 'serious',
+        );
+        expect(severe, `WCAG AA violations in ${mode} mode with resting proxy order`).toEqual([]);
+      }
+
+      // 6. Cancel via CLI (positional uppercase order ID) -> Open Orders drops to 0 live without reload
+      const cancelRes = runKiteProxy([
+        'orders',
+        'cancel',
+        orderId,
+        '--confirm',
+        '--json',
+      ]);
+      expect(cancelRes.verdict).toBe('ALLOWED');
+      expect(cancelRes.status).toBe('cancelled');
+      expect(cancelRes.routed_to_console).toBe(true);
+      await expect(page.getByRole('tab', { name: /Open Orders\s*0/ })).toBeVisible();
+      await expect(page.locator('#blotter-panel-orders')).toContainText('No resting orders');
+
+      guard.assertZeroErrors();
+    } finally {
+      await freshSrv.stop();
+    }
   });
 });

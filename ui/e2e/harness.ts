@@ -23,6 +23,7 @@ export const FIXTURES = {
 export interface LiveTapehelmServer {
   child: ChildProcess;
   tmpDir: string;
+  consoleFile: string;
   baseUrl: string;
   authUrl: string;
   port: number;
@@ -42,10 +43,12 @@ export async function startTapehelmServer(): Promise<LiveTapehelmServer> {
   }
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tapehelm-pw-e2e-'));
   const walPath = path.join(tmpDir, 'e2e.wal');
+  const consoleFile = path.join(tmpDir, 'console.json');
 
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     TAPEHELM_KITE_BIN: 'nonexistent_kite_e2e',
+    TAPEHELM_CONSOLE_FILE: consoleFile,
     MOCK_KITE_CONFIRM_TRIPWIRE: '1',
   };
 
@@ -128,7 +131,7 @@ export async function startTapehelmServer(): Promise<LiveTapehelmServer> {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   };
 
-  return { child, tmpDir, ...info, stop };
+  return { child, tmpDir, consoleFile, ...info, stop };
 }
 
 export interface ErrorCollector {

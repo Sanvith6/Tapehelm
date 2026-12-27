@@ -7,7 +7,8 @@ import {
   formatInrPaise,
   groupIndianInteger,
 } from './Formatters';
-import { IconAlert, IconAutopsy, IconCheck, IconUpload } from './Icons';
+import { downloadProofCardPng, renderProofCardToCanvas } from '../utils/proofCard';
+import { IconAlert, IconAutopsy, IconCheck, IconUpload, IconX } from './Icons';
 
 interface AuditWorkspaceProps {
   audit: AuditReport | null;
@@ -28,7 +29,10 @@ export function AuditWorkspace({
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [detailTab, setDetailTab] = useState<DetailTab>('rules');
   const [chartWidth, setChartWidth] = useState(1200);
+  const [proofOpen, setProofOpen] = useState(false);
+  const [maskRupees, setMaskRupees] = useState(false);
   const chartBoxRef = useRef<HTMLDivElement | null>(null);
+  const proofCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
     const el = chartBoxRef.current;
@@ -54,6 +58,23 @@ export function AuditWorkspace({
     if (uploadedBrokerHint) return uploadedBrokerHint;
     return detectBrokerCsvLabel(audit?.broker_format ?? null, null);
   }, [audit?.broker_format, uploadedBrokerHint]);
+
+  useEffect(() => {
+    if (!proofOpen || !audit || !proofCanvasRef.current) return;
+    renderProofCardToCanvas(proofCanvasRef.current, audit, brokerLabel, maskRupees);
+  }, [proofOpen, audit, brokerLabel, maskRupees]);
+
+  useEffect(() => {
+    if (!proofOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setProofOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [proofOpen]);
 
   const hourlyBuckets = audit?.hourly_buckets ?? [];
   const maxAbsHourly = useMemo(() => {
@@ -134,21 +155,33 @@ export function AuditWorkspace({
           )}
         </div>
 
-        <label className={`th-dropzone ${dragging ? 'is-dragging' : ''}`}>
-          <IconUpload size={14} />
-          <span>{uploading ? 'Analyzing…' : 'Upload CSV'}</span>
-          <input
-            type="file"
-            accept=".csv,text/csv"
-            className="sr-only"
-            disabled={uploading}
-            onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) void onUploadCsv(f);
-              e.currentTarget.value = '';
-            }}
-          />
-        </label>
+        <div className="flex items-center gap-2 flex-wrap">
+          {audit && (
+            <button
+              type="button"
+              onClick={() => setProofOpen(true)}
+              className="th-chip-btn !h-[32px] !px-2.5 text-[12px] font-medium"
+            >
+              <IconAutopsy size={14} />
+              <span>Export Proof Card</span>
+            </button>
+          )}
+          <label className={`th-dropzone ${dragging ? 'is-dragging' : ''}`}>
+            <IconUpload size={14} />
+            <span>{uploading ? 'Analyzing…' : 'Upload CSV'}</span>
+            <input
+              type="file"
+              accept=".csv,text/csv"
+              className="sr-only"
+              disabled={uploading}
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void onUploadCsv(f);
+                e.currentTarget.value = '';
+              }}
+            />
+          </label>
+        </div>
       </div>
 
       {/* 4 Executive KPI Cards */}
@@ -663,6 +696,85 @@ export function AuditWorkspace({
           )}
         </section>
       </div>
+
+      {/* Local 1200x630 Proof Card PNG Export Modal */}
+      {proofOpen && audit && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ background: 'rgba(9, 9, 11, 0.68)' }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setProofOpen(false);
+            }
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="proof-card-title"
+            className="th-panel w-full max-w-3xl p-4 flex flex-col gap-3 shadow-2xl"
+            style={{
+              background: 'var(--bg-panel)',
+              borderColor: 'var(--border-strong)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2.5">
+                <IconAutopsy size={16} />
+                <h3
+                  id="proof-card-title"
+                  className="m-0 font-sans text-[15px] font-semibold"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  Export Autopsy Proof Card (1200×630 PNG)
+                </h3>
+              </div>
+              <button
+                type="button"
+                aria-label="Close proof card exporter"
+                onClick={() => setProofOpen(false)}
+                className="th-icon-btn"
+              >
+                <IconX size={14} />
+              </button>
+            </div>
+
+            <div className="rounded-md overflow-hidden border" style={{ borderColor: 'var(--border-hairline)' }}>
+              <canvas
+                ref={proofCanvasRef}
+                aria-label="Tradebook autopsy proof card preview"
+                className="w-full h-auto block"
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <label
+                className="inline-flex items-center gap-2 text-[12.5px] cursor-pointer select-none"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                <input
+                  type="checkbox"
+                  checked={maskRupees}
+                  onChange={(e) => setMaskRupees(e.target.checked)}
+                />
+                <span>Mask ₹ (show percentages & ₹•••)</span>
+              </label>
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (proofCanvasRef.current) {
+                    downloadProofCardPng(proofCanvasRef.current, 'tapehelm-autopsy-card.png');
+                  }
+                }}
+                className="th-btn th-btn-buy !h-[34px] !px-4 text-[12.5px]"
+              >
+                Download PNG
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

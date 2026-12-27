@@ -31,11 +31,16 @@ pub fn build_router_with_compat(state: AppState, compat_v1: Option<Router>) -> R
         .route("/health", get(api_health))
         .route("/paper", get(api_paper))
         .route("/paper/order", post(api_paper_order))
+        .route("/paper/proxy-order", post(api_paper_proxy_order))
         .route("/paper/order/:order_id/cancel", post(api_cancel_paper_order))
         .route("/paper/order/:order_id/modify", post(api_modify_paper_order))
+        .route("/risk", get(api_risk_feed))
         .route("/risk/kill-switch", post(api_kill_switch))
         .route("/risk/kill-switch/reset", post(api_reset_kill_switch))
+        .route("/risk/agent-event", post(api_risk_agent_event))
         .route("/risk/feed", get(api_risk_feed))
+        .route("/market/search", get(api_market_search))
+        .route("/market/subscribe", post(api_market_subscribe))
         .route("/gex", get(api_gex))
         .route("/audit", get(api_audit))
         .route(
@@ -122,13 +127,14 @@ async fn static_handler(uri: Uri) -> Response {
 }
 
 async fn api_health(State(state): State<AppState>) -> Response {
-    let (kite, mode, kill_switch_tripped, wal_seq, wh) = {
+    let (kite, mode, demo_replay, kill_switch_tripped, wal_seq, wh) = {
         let Ok(guard) = state.engine.lock() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
         };
         (
             guard.kite.clone(),
             guard.mode,
+            guard.demo_replay,
             guard.risk.is_kill_switch_tripped(),
             guard.wal.next_seq_id().saturating_sub(1),
             guard.warehouse.warehouse_stats(),
@@ -171,6 +177,7 @@ async fn api_health(State(state): State<AppState>) -> Response {
         "user_id": user_id,
         "session_nudge": session_nudge,
         "mode": mode_str,
+        "demo_replay": demo_replay,
         "kill_switch_tripped": kill_switch_tripped,
         "wal_seq": wal_seq,
         "warehouse_stats": {
@@ -211,7 +218,8 @@ async fn api_paper(State(state): State<AppState>) -> Response {
                 "instrument_token": tok.0,
                 "symbol": guard.token_symbols.get(tok).cloned().unwrap_or_default(),
                 "qty": pos.qty,
-                "avg_entry_price_e4": pos.avg_entry_price.raw()
+                "avg_entry_price_e4": pos.avg_entry_price.raw(),
+                "thesis_note": guard.position_theses.get(tok).cloned()
             })
         })
         .collect();
@@ -242,6 +250,9 @@ async fn api_paper(State(state): State<AppState>) -> Response {
 
     Json(json!({
         "demo_replay": guard.demo_replay,
+        "kill_switch_tripped": guard.risk.is_kill_switch_tripped(),
+        "kill_switch_reason": guard.kill_switch_reason,
+        "kill_switch_latched_at_ms": guard.kill_switch_latched_at_ms,
         "ticks": ticks,
         "symbol_tokens": sym_map,
         "token_to_symbol": tok_meta,
@@ -273,6 +284,9 @@ struct PaperOrderRequest {
     trailing_offset: Option<String>,
     note: Option<String>,
     client_order_id: Option<String>,
+    source: Option<String>,
+    #[serde(default)]
+    live_confirm_blocked: Option<bool>,
 }
 
 fn default_exchange() -> String {
@@ -288,6 +302,21 @@ fn default_product() -> String {
 async fn api_paper_order(
     State(state): State<AppState>,
     Json(req): Json<PaperOrderRequest>,
+) -> Response {
+    execute_paper_order(state, req, None).await
+}
+
+async fn api_paper_proxy_order(
+    State(state): State<AppState>,
+    Json(req): Json<PaperOrderRequest>,
+) -> Response {
+    execute_paper_order(state, req, Some("KITE_PROXY")).await
+}
+
+async fn execute_paper_order(
+    state: AppState,
+    req: PaperOrderRequest,
+    forced_source: Option<&str>,
 ) -> Response {
     if validate_param("symbol", &req.symbol).is_err()
         || validate_param("exchange", &req.exchange).is_err()
@@ -349,6 +378,8 @@ async fn api_paper_order(
             trigger_price,
             trailing_offset,
             note: req.note,
+            source: forced_source.map(str::to_owned).or(req.source),
+            live_confirm_blocked: req.live_confirm_blocked.unwrap_or(false),
         },
     );
 
@@ -385,7 +416,12 @@ async fn api_paper_order(
             );
             Json(val).into_response()
         }
-        Err(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        Err(msg) => {
+            let _ = state
+                .events_tx
+                .send(json!({ "type": "RiskEvent", "error": msg }).to_string());
+            (StatusCode::BAD_REQUEST, msg).into_response()
+        }
     }
 }
 
@@ -507,11 +543,28 @@ async fn api_modify_paper_order(
             Json(val).into_response()
         }
         Err(msg) if msg.contains("not found") => (StatusCode::NOT_FOUND, msg).into_response(),
-        Err(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        Err(msg) => {
+            let _ = state
+                .events_tx
+                .send(json!({ "type": "RiskEvent", "error": msg }).to_string());
+            (StatusCode::BAD_REQUEST, msg).into_response()
+        }
     }
 }
 
-async fn api_kill_switch(State(state): State<AppState>) -> Response {
+async fn api_kill_switch(
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> Response {
+    let reason = if body.is_empty() {
+        "API kill-switch trigger".to_owned()
+    } else {
+        serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|v| v.get("reason").and_then(Value::as_str).map(str::to_owned))
+            .map(|r| crate::state::sanitize_latch_reason(&r))
+            .unwrap_or_else(|| "API kill-switch trigger".to_owned())
+    };
     let forwarder = {
         let Ok(guard) = state.engine.lock() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
@@ -525,7 +578,7 @@ async fn api_kill_switch(State(state): State<AppState>) -> Response {
         }
         guard.remote_forwarder.clone()
     };
-    if let Some(fwd) = forwarder {
+    let (ks_reason, ks_ts_ms) = if let Some(fwd) = forwarder {
         let res = tokio::task::spawn_blocking(move || fwd.trip_kill_switch())
             .await
             .map_err(|e| e.to_string())
@@ -533,18 +586,38 @@ async fn api_kill_switch(State(state): State<AppState>) -> Response {
         if let Err(msg) = res {
             return (StatusCode::BAD_GATEWAY, msg).into_response();
         }
+        let guard = state.engine.lock().ok();
+        (
+            guard
+                .as_ref()
+                .and_then(|g| g.kill_switch_reason.clone())
+                .or(Some(reason)),
+            guard.and_then(|g| g.kill_switch_latched_at_ms),
+        )
     } else {
         let Ok(mut guard) = state.engine.lock() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
         };
-        if let Err(msg) = guard.trip_manual_kill_switch() {
+        if let Err(msg) = guard.trip_manual_kill_switch_with_reason(&reason) {
             return (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response();
         }
-    }
+        (guard.kill_switch_reason.clone(), guard.kill_switch_latched_at_ms)
+    };
     let _ = state.events_tx.send(
-        json!({ "type": "RiskEvent", "kill_switch_tripped": true }).to_string(),
+        json!({
+            "type": "RiskEvent",
+            "kill_switch_tripped": true,
+            "kill_switch_reason": ks_reason,
+            "kill_switch_latched_at_ms": ks_ts_ms
+        })
+        .to_string(),
     );
-    Json(json!({ "kill_switch_tripped": true })).into_response()
+    Json(json!({
+        "kill_switch_tripped": true,
+        "kill_switch_reason": ks_reason,
+        "kill_switch_latched_at_ms": ks_ts_ms
+    }))
+    .into_response()
 }
 
 async fn api_reset_kill_switch(State(state): State<AppState>) -> Response {
@@ -582,6 +655,91 @@ async fn api_reset_kill_switch(State(state): State<AppState>) -> Response {
     .into_response()
 }
 
+#[derive(Debug, Deserialize)]
+struct AgentEventRequest {
+    source: String,
+    verdict: String,
+    #[serde(default)]
+    client_order_id: Option<String>,
+    #[serde(default)]
+    symbol: Option<String>,
+    #[serde(default)]
+    rule: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    latency_ns: Option<u64>,
+}
+
+fn sanitize_agent_text(raw: Option<String>, max_chars: usize, fallback: &str) -> String {
+    match raw {
+        Some(s) => {
+            let clean: String = s
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(max_chars)
+                .collect();
+            let trimmed = clean.trim();
+            if trimmed.is_empty() {
+                fallback.to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        }
+        None => fallback.to_owned(),
+    }
+}
+
+async fn api_risk_agent_event(
+    State(state): State<AppState>,
+    Json(req): Json<AgentEventRequest>,
+) -> Response {
+    let source = req.source.trim().to_ascii_uppercase();
+    if !crate::state::ALLOWED_RISK_SOURCES.contains(&source.as_str()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "invalid source (expected UI|OPENALGO|MCP|HOOK_GUARD|KITE_PROXY)",
+        )
+            .into_response();
+    }
+    let verdict = req.verdict.trim().to_ascii_uppercase();
+    if verdict != "ALLOWED" && verdict != "BLOCKED" {
+        return (
+            StatusCode::BAD_REQUEST,
+            "invalid verdict (expected ALLOWED|BLOCKED)",
+        )
+            .into_response();
+    }
+    let rule = req.rule.and_then(|r| {
+        let s = sanitize_agent_text(Some(r), 64, "");
+        if s.is_empty() { None } else { Some(s) }
+    });
+    let reason = req.reason.and_then(|r| {
+        let s = sanitize_agent_text(Some(r), 240, "");
+        if s.is_empty() { None } else { Some(s) }
+    });
+    let ev = crate::state::RiskFeedEvent {
+        ts_ns: 0,
+        client_order_id: sanitize_agent_text(req.client_order_id, 64, "agent-event"),
+        symbol: sanitize_agent_text(req.symbol, 48, "KITE-CLI"),
+        verdict,
+        rule,
+        reason,
+        latency_ns: req.latency_ns.unwrap_or(0),
+        source,
+    };
+    let stored = {
+        let Ok(mut guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        guard.record_agent_event(ev)
+    };
+    let _ = state
+        .events_tx
+        .send(json!({ "type": "RiskEvent", "data": stored }).to_string());
+    Json(json!({ "ok": true, "event": stored })).into_response()
+}
+
 async fn api_risk_feed(State(state): State<AppState>) -> Response {
     let Ok(guard) = state.engine.lock() else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
@@ -594,10 +752,248 @@ async fn api_risk_feed(State(state): State<AppState>) -> Response {
         .collect();
     Json(json!({
         "kill_switch_tripped": guard.risk.is_kill_switch_tripped(),
+        "kill_switch_reason": guard.kill_switch_reason,
+        "kill_switch_latched_at_ms": guard.kill_switch_latched_at_ms,
         "p50_ns": p50_ns,
         "p95_ns": p95_ns,
         "p99_ns": p99_ns,
         "events": events
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MarketSearchQuery {
+    q: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MarketSubscribeRequest {
+    symbol: String,
+}
+
+const KNOWN_SEARCH_CATALOG: &[(u32, &str, &str, i64)] = &[
+    (408_065, "NSE", "INFY", 15_200_000),
+    (738_561, "NSE", "RELIANCE", 13_000_000),
+    (2_953_217, "NSE", "TCS", 40_000_000),
+    (341_249, "NSE", "HDFCBANK", 17_500_000),
+    (1_270_529, "NSE", "ICICIBANK", 12_800_000),
+    (779_521, "NSE", "SBIN", 8_200_000),
+    (1_510_401, "NSE", "AXISBANK", 11_600_000),
+    (13_500_162, "NFO", "NIFTY26DECCE", 1_950_000),
+    (13_600_162, "NFO", "BANKNIFTY26DECCE", 3_400_000),
+];
+
+fn validate_search_query(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("query must not be empty");
+    }
+    if trimmed.len() > 32 {
+        return Err("query exceeds 32 character limit");
+    }
+    if trimmed.starts_with('-') || trimmed.contains("--confirm") {
+        return Err("invalid characters in search query");
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | ' '))
+    {
+        return Err("query accepts only alphanumeric, ':', '-', '_', or space");
+    }
+    Ok(trimmed.to_ascii_uppercase())
+}
+
+async fn api_market_search(
+    State(state): State<AppState>,
+    Query(query): Query<MarketSearchQuery>,
+) -> Response {
+    let raw = query.q.unwrap_or_default();
+    let q = match validate_search_query(&raw) {
+        Ok(clean) => clean,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+
+    let (kite, mut local_items) = {
+        let Ok(guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        let mut items: Vec<(u32, String, String)> = guard
+            .token_to_symbol
+            .iter()
+            .map(|(&tok, (ex, sy))| (tok, ex.clone(), sy.clone()))
+            .collect();
+        for &(tok, ex, sy, _) in KNOWN_SEARCH_CATALOG {
+            if !items.iter().any(|(_, e, s)| e == ex && s == sy) {
+                items.push((tok, ex.to_owned(), sy.to_owned()));
+            }
+        }
+        (guard.kite.clone(), items)
+    };
+
+    // Match local/subscribed + catalog entries first.
+    let mut results: Vec<Value> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (tok, ex, sy) in local_items.drain(..) {
+        let display = format!("{ex}:{sy}");
+        if (display.contains(&q) || sy.contains(&q)) && seen.insert(display.clone()) {
+            results.push(json!({
+                "instrument_token": tok,
+                "exchange": ex,
+                "symbol": sy,
+                "display": display
+            }));
+        }
+    }
+
+    // Best-effort live Kite symbol resolution (never blocks engine lock).
+    if results.len() < 8 && !q.contains(' ') {
+        let q_live = q.clone();
+        if let Ok(Ok(resolved)) =
+            tokio::task::spawn_blocking(move || kite.market_resolve(&q_live)).await
+        {
+            let ex = resolved.exchange.trim().to_ascii_uppercase();
+            let sy = resolved.tradingsymbol.trim().to_ascii_uppercase();
+            let display = format!("{ex}:{sy}");
+            if seen.insert(display.clone()) {
+                results.push(json!({
+                    "instrument_token": resolved.instrument_token,
+                    "exchange": ex,
+                    "symbol": sy,
+                    "display": display
+                }));
+            }
+        }
+    }
+
+    results.truncate(8);
+    Json(json!({ "query": q, "results": results })).into_response()
+}
+
+fn synthetic_subscribe_tick(token: th_core::InstrumentToken, mid_e4: i64) -> th_core::L2Tick {
+    let step: i64 = 500;
+    let mk = |p: i64, q: i64| th_core::DepthLevel {
+        price: Price::from_raw(p.max(1)),
+        quantity: Qty::from_raw(q),
+        orders: 4,
+    };
+    let ts_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    th_core::L2Tick {
+        instrument_token: token,
+        ts_ns,
+        last_price: Price::from_raw(mid_e4),
+        last_qty: Qty::from_raw(10),
+        volume: 100_000,
+        oi: 0,
+        bids: [
+            mk(mid_e4 - step, 150),
+            mk(mid_e4 - step * 2, 220),
+            mk(mid_e4 - step * 3, 300),
+            mk(mid_e4 - step * 4, 410),
+            mk(mid_e4 - step * 5, 500),
+        ],
+        asks: [
+            mk(mid_e4 + step, 150),
+            mk(mid_e4 + step * 2, 220),
+            mk(mid_e4 + step * 3, 300),
+            mk(mid_e4 + step * 4, 410),
+            mk(mid_e4 + step * 5, 500),
+        ],
+    }
+}
+
+async fn api_market_subscribe(
+    State(state): State<AppState>,
+    Json(req): Json<MarketSubscribeRequest>,
+) -> Response {
+    let raw = req.symbol.trim().to_ascii_uppercase();
+    if validate_param("symbol", &raw).is_err() || raw.len() > 32 {
+        return (StatusCode::BAD_REQUEST, "invalid symbol").into_response();
+    }
+    let (exch, sym) = if let Some((e, s)) = raw.split_once(':') {
+        (e.trim().to_owned(), s.trim().to_owned())
+    } else if raw.ends_with("CE") || raw.ends_with("PE") || raw.ends_with("FUT") {
+        ("NFO".to_owned(), raw.clone())
+    } else {
+        ("NSE".to_owned(), raw.clone())
+    };
+    if exch.is_empty() || sym.is_empty() {
+        return (StatusCode::BAD_REQUEST, "invalid symbol format").into_response();
+    }
+    let display = format!("{exch}:{sym}");
+    let kite = {
+        let Ok(guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        guard.kite.clone()
+    };
+
+    let disp_clone = display.clone();
+    let live_res = tokio::task::spawn_blocking(move || {
+        kite.market_quotes(&[disp_clone])
+    })
+    .await;
+
+    let (mut tick, is_synthetic) = match live_res {
+        Ok(Ok(map)) => {
+            if let Some(t) = map.get(&display).copied().or_else(|| map.values().next().copied()) {
+                (t, false)
+            } else {
+                let (tok, px) = KNOWN_SEARCH_CATALOG
+                    .iter()
+                    .find(|(_, e, s, _)| *e == exch && *s == sym)
+                    .map_or((900_001, 10_000_000), |&(t, _, _, p)| (t, p));
+                (synthetic_subscribe_tick(th_core::InstrumentToken(tok), px), true)
+            }
+        }
+        _ => {
+            let (tok, px) = KNOWN_SEARCH_CATALOG
+                .iter()
+                .find(|(_, e, s, _)| *e == exch && *s == sym)
+                .map_or((900_001, 10_000_000), |&(t, _, _, p)| (t, p));
+            (synthetic_subscribe_tick(th_core::InstrumentToken(tok), px), true)
+        }
+    };
+
+    if let Ok(mut guard) = state.engine.lock() {
+        // Avoid clobbering an active symbol's book (e.g., demo-replay `NFO:NIFTY26DECCE`
+        // shares `DEFAULT_TOKEN = 408_065` with catalog `NSE:INFY`) on synthetic subscribes.
+        if is_synthetic {
+            let collides = guard
+                .token_to_symbol
+                .get(&tick.instrument_token.0)
+                .is_some_and(|(existing_ex, existing_sym)| {
+                    !existing_ex.eq_ignore_ascii_case(&exch)
+                        || !existing_sym.eq_ignore_ascii_case(&sym)
+                });
+            if collides {
+                let mut candidate = 910_000_u32;
+                while guard.token_to_symbol.contains_key(&candidate) {
+                    candidate = candidate.saturating_add(1);
+                }
+                tick.instrument_token = th_core::InstrumentToken(candidate);
+            }
+        }
+        guard.register_token_symbol(tick.instrument_token, &exch, &sym);
+        guard.ingest_tick(Some(&display), tick);
+    }
+    let _ = state.events_tx.send(
+        json!({
+            "type": "Tick",
+            "token": tick.instrument_token.0,
+            "last_price_e4": tick.last_price.raw()
+        })
+        .to_string(),
+    );
+    Json(json!({
+        "ok": true,
+        "instrument_token": tick.instrument_token.0,
+        "exchange": exch,
+        "symbol": sym,
+        "display": display,
+        "is_synthetic": is_synthetic
     }))
     .into_response()
 }
