@@ -64,7 +64,7 @@ pub fn inspect_file_path(path: &str) -> GuardDecision {
     if is_sensitive_credential_path(path) {
         return GuardDecision::Block {
             rule: "CREDENTIAL_FILE_BLOCKED",
-            reason: "Reading Zerodha kite config.json or session credentials is blocked. Use `tapehelm doctor` or `tapehelm mcp` instead.".to_owned(),
+            reason: "Reading Zerodha kite config.json or session credentials is blocked. Use tapehelm doctor or tapehelm mcp instead.".to_owned(),
         };
     }
     GuardDecision::Allow {
@@ -346,7 +346,7 @@ pub fn validate_readonly_kite_passthrough(args: &[String]) -> Result<(), String>
     for a in args {
         let low = a.to_ascii_lowercase();
         if low == "--confirm" || low.starts_with("--confirm=") || low.contains("--confirm") {
-            return Err("`--confirm` is forbidden on real kite pass-through".to_owned());
+            return Err("--confirm is forbidden on real kite pass-through".to_owned());
         }
     }
     let first_raw = args[0].to_ascii_lowercase();
@@ -396,7 +396,7 @@ fn inspect_command_recursive(command: &str, depth: u8) -> GuardDecision {
     if mentions_secret_env_var(&low_full) {
         return GuardDecision::Block {
             rule: "CREDENTIAL_ENV_BLOCKED",
-            reason: "Direct shell access to KITE_ACCESS_TOKEN or KITE_API_SECRET is blocked. Use `tapehelm doctor` or `tapehelm mcp` instead.".to_owned(),
+            reason: "Direct shell access to KITE_ACCESS_TOKEN or KITE_API_SECRET is blocked. Use tapehelm doctor or tapehelm mcp instead.".to_owned(),
         };
     }
 
@@ -408,7 +408,7 @@ fn inspect_command_recursive(command: &str, depth: u8) -> GuardDecision {
     {
         return GuardDecision::Block {
             rule: "CREDENTIAL_FILE_BLOCKED",
-            reason: "Direct shell access to Zerodha kite/config.json is blocked. Use `tapehelm doctor` or `tapehelm mcp` instead.".to_owned(),
+            reason: "Direct shell access to Zerodha kite/config.json is blocked. Use tapehelm doctor or tapehelm mcp instead.".to_owned(),
         };
     }
 
@@ -447,14 +447,14 @@ fn inspect_command_recursive(command: &str, depth: u8) -> GuardDecision {
             if has_confirm {
                 return GuardDecision::Block {
                     rule: "LIVE_CONFIRM_BLOCKED",
-                    reason: "Blocked direct `kite --confirm` invocation. Route through `tapehelm kite ...` (L2 paper sandbox) or `tapehelm mcp` paper tools instead.".to_owned(),
+                    reason: "Blocked direct kite --confirm invocation. Route through tapehelm kite ... (L2 paper sandbox) or tapehelm mcp paper tools instead.".to_owned(),
                 };
             }
             if is_mutating_kite_positionals(&pos) {
                 return GuardDecision::Block {
                     rule: "LIVE_MUTATION_BLOCKED",
                     reason: format!(
-                        "Blocked mutating command `kite {}`. Use `tapehelm kite {}` (paper sandbox) or `tapehelm mcp` `paper_place_order` instead.",
+                        "Blocked mutating command kite {}. Use tapehelm kite {} (paper sandbox) or tapehelm mcp paper_place_order instead.",
                         pos.join(" "),
                         pos.join(" ")
                     ),

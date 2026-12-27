@@ -328,6 +328,7 @@ fn dispatch_sync_request(rpc: &RpcState, req: SyncRequest) -> SyncResponse {
                         trailing_offset: dto.trailing_offset,
                         note: dto.note,
                         source: None,
+                        live_confirm_blocked: false,
                     },
                 );
                 let _ = guard.wal.flush_and_sync();

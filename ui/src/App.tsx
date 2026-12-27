@@ -625,6 +625,7 @@ export default function App() {
   }
 
   const hasLiveTicks = (paper?.ticks?.length ?? 0) > 0;
+  const demoReplay = Boolean(health?.demo_replay ?? paper?.demo_replay);
   const openOrdersCount = paper?.open_orders?.length ?? 0;
   const blockedRiskCount = (risk?.events ?? []).filter((e) => e.verdict === 'BLOCKED').length;
   const killTripped = Boolean(health?.kill_switch_tripped || risk?.kill_switch_tripped);
@@ -643,6 +644,7 @@ export default function App() {
         health={health}
         wsConnected={wsConnected}
         hasLiveTicks={hasLiveTicks}
+        demoReplay={demoReplay}
         openOrdersCount={openOrdersCount}
         blockedRiskCount={blockedRiskCount}
         onTriggerKillSwitch={triggerKillSwitch}

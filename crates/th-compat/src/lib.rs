@@ -222,6 +222,7 @@ async fn handle_placeorder(State(state): State<CompatState>, Json(body): Json<Va
                 trailing_offset: None,
                 note: body.get("note").and_then(Value::as_str).map(str::to_owned),
                 source: Some("OPENALGO".to_owned()),
+                live_confirm_blocked: false,
             },
         )
     };

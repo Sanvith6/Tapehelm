@@ -5,6 +5,7 @@ export interface HealthResponse {
   user_id: string | null;
   session_nudge: string | null;
   mode: string;
+  demo_replay?: boolean;
   kill_switch_tripped: boolean;
   wal_seq: number;
   warehouse_stats: {

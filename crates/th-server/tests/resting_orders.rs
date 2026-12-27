@@ -78,6 +78,7 @@ fn trailing_sl_trails_up_monotonically_and_triggers_with_note() {
                 trailing_offset: Some(Price::from_raw(20_000)), // Rs 2.00
                 note: Some("  lock breakout profit  ".to_owned()),
                 source: None,
+                live_confirm_blocked: false,
             },
         )
         .unwrap();

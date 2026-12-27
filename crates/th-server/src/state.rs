@@ -223,6 +223,8 @@ pub struct ExtendedOrderMeta {
     pub note: Option<String>,
     /// Optional verdict origin tag (defaults to `"UI"`).
     pub source: Option<String>,
+    /// True when an upstream `kite --confirm` flag was stripped/blocked by the sandbox proxy.
+    pub live_confirm_blocked: bool,
 }
 
 /// Callback interface installed in `tapehelm connect` (write-forwarding mode) to proxy
@@ -681,7 +683,7 @@ impl EngineState {
         }))
     }
 
-    /// Returns `(p50_ns, p95_ns, p99_ns)` from recorded latency samples.
+    /// Returns `(p50_ns, p95_ns, p99_ns)` using nearest-rank percentiles from recorded latency samples.
     #[must_use]
     pub fn latency_percentiles(&self) -> (u64, u64, u64) {
         if self.latencies_ns.is_empty() {
@@ -690,11 +692,11 @@ impl EngineState {
         let mut sorted: Vec<u64> = self.latencies_ns.iter().copied().collect();
         sorted.sort_unstable();
         let n = sorted.len();
-        (
-            sorted[n / 2],
-            sorted[(n * 95) / 100],
-            sorted[(n * 99) / 100],
-        )
+        let pick = |pct: usize| -> u64 {
+            let rank_idx = (n * pct).div_ceil(100).saturating_sub(1).min(n - 1);
+            sorted[rank_idx]
+        };
+        (pick(50), pick(95), pick(99))
     }
 
     /// Evaluates and simulates a paper order strictly through `RiskKernel` -> `L2Matcher`
@@ -745,7 +747,14 @@ impl EngineState {
         let t0 = Instant::now();
         let now_ns = self.clock.now_ns();
 
-        let token = self
+        let verdict_source = meta
+            .source
+            .as_deref()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| ALLOWED_RISK_SOURCES.contains(&s.as_str()))
+            .unwrap_or_else(default_risk_source);
+
+        let token_opt = self
             .symbol_tokens
             .get(symbol.as_str())
             .copied()
@@ -762,8 +771,45 @@ impl EngineState {
                     })
                     .map(|(&tok, _)| InstrumentToken(tok))
             })
-            .or_else(|| self.matcher.iter_books().next().map(|(tok, _)| *tok))
-            .ok_or_else(|| format!("no L2 liquidity cached for symbol '{symbol}'"))?;
+            .or_else(|| self.matcher.iter_books().next().map(|(tok, _)| *tok));
+
+        // Fail closed on latched kill switch even if no L2 book ticks have arrived yet.
+        let Some(token) = token_opt else {
+            if self.risk.is_kill_switch_tripped() {
+                self.order_seq = self.order_seq.saturating_add(1);
+                let cid = client_order_id.unwrap_or_else(|| format!("ui-{:06}", self.order_seq));
+                let rule = if verdict_source == "KITE_PROXY" {
+                    "KILL_SWITCH_LATCHED".to_owned()
+                } else {
+                    "DAILY_LOSS_KILL_SWITCH".to_owned()
+                };
+                let reason = self
+                    .kill_switch_reason
+                    .clone()
+                    .map(|r| format!("kill switch latched ({r})"))
+                    .unwrap_or_else(|| "kill switch latched".to_owned());
+                let latency_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                self.record_latency(latency_ns);
+                self.push_risk_event(RiskFeedEvent {
+                    ts_ns: now_ns,
+                    client_order_id: cid.clone(),
+                    symbol: symbol.clone(),
+                    verdict: "BLOCKED".to_owned(),
+                    rule: Some(rule.clone()),
+                    reason: Some(reason.clone()),
+                    latency_ns,
+                    source: verdict_source,
+                });
+                return Ok(serde_json::json!({
+                    "status": "blocked",
+                    "client_order_id": cid,
+                    "rule": rule,
+                    "reason": reason,
+                    "latency_ns": latency_ns
+                }));
+            }
+            return Err(format!("no L2 liquidity cached for symbol '{symbol}'"));
+        };
         let mark_price = self.marks.get(&token).copied().unwrap_or(Price::ZERO);
 
         // Validate extended order-type parameters before consuming risk slots.
@@ -865,20 +911,20 @@ impl EngineState {
         let latency_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.record_latency(latency_ns);
 
-        let verdict_source = meta
-            .source
-            .as_deref()
-            .map(|s| s.trim().to_ascii_uppercase())
-            .filter(|s| ALLOWED_RISK_SOURCES.contains(&s.as_str()))
-            .unwrap_or_else(default_risk_source);
-
         if let RiskVerdict::Blocked { rule, reason } = verdict {
+            let reported_rule = if verdict_source == "KITE_PROXY"
+                && rule == "DAILY_LOSS_KILL_SWITCH"
+            {
+                "KILL_SWITCH_LATCHED".to_owned()
+            } else {
+                rule
+            };
             self.push_risk_event(RiskFeedEvent {
                 ts_ns: now_ns,
                 client_order_id: cid.clone(),
                 symbol: symbol.clone(),
                 verdict: "BLOCKED".to_owned(),
-                rule: Some(rule.clone()),
+                rule: Some(reported_rule.clone()),
                 reason: Some(reason.clone()),
                 latency_ns,
                 source: verdict_source,
@@ -886,19 +932,29 @@ impl EngineState {
             return Ok(serde_json::json!({
                 "status": "blocked",
                 "client_order_id": cid,
-                "rule": rule,
+                "rule": reported_rule,
                 "reason": reason,
                 "latency_ns": latency_ns
             }));
         }
 
+        let (allowed_rule, allowed_reason) = if verdict_source == "KITE_PROXY" {
+            let msg = if meta.live_confirm_blocked {
+                "Intercepted live --confirm order and simulated strictly in console L2 paper sandbox"
+            } else {
+                "Simulated strictly in console L2 paper sandbox"
+            };
+            (Some("PAPER_SANDBOX_INTERCEPT".to_owned()), Some(msg.to_owned()))
+        } else {
+            (None, None)
+        };
         self.push_risk_event(RiskFeedEvent {
             ts_ns: now_ns,
             client_order_id: cid.clone(),
             symbol: symbol.clone(),
             verdict: "ALLOWED".to_owned(),
-            rule: None,
-            reason: None,
+            rule: allowed_rule,
+            reason: allowed_reason,
             latency_ns,
             source: verdict_source,
         });
@@ -1042,6 +1098,7 @@ impl EngineState {
             "user_id": user_id,
             "session_nudge": session_nudge,
             "mode": mode_str,
+            "demo_replay": self.demo_replay,
             "kill_switch_tripped": self.risk.is_kill_switch_tripped(),
             "wal_seq": self.wal.next_seq_id().saturating_sub(1),
             "warehouse_stats": {
@@ -1337,6 +1394,67 @@ fn wal_latched_kill_switch_info(path: &std::path::Path) -> Option<(String, Optio
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latency_percentiles_uses_nearest_rank_across_sample_sizes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wal_path = dir.path().join("lat.wal");
+        let (wal, _) =
+            th_wal::WalWriter::open_or_recover_with_policy(&wal_path, th_wal::SyncPolicy::Never)
+                .unwrap();
+        let kite = KiteAdapter::from_env(ExecutionMode::PaperOnly);
+        let mut engine = EngineState::new(
+            ExecutionMode::PaperOnly,
+            kite,
+            wal,
+            Warehouse::new(dir.path()),
+            "NIFTY".to_owned(),
+        );
+
+        assert_eq!(engine.latency_percentiles(), (0, 0, 0));
+
+        // n = 1
+        engine.record_latency(42_000);
+        assert_eq!(engine.latency_percentiles(), (42_000, 42_000, 42_000));
+
+        // n = 2: [32_100, 728_000] -> p50 = index 0 (32_100), p95/p99 = index 1 (728_000)
+        engine.latencies_ns.clear();
+        engine.record_agent_event(RiskFeedEvent {
+            ts_ns: 1,
+            client_order_id: "h1".to_owned(),
+            symbol: "KITE-CLI".to_owned(),
+            verdict: "BLOCKED".to_owned(),
+            rule: Some("LIVE_CONFIRM_BLOCKED".to_owned()),
+            reason: None,
+            latency_ns: 728_000,
+            source: "HOOK_GUARD".to_owned(),
+        });
+        engine.record_agent_event(RiskFeedEvent {
+            ts_ns: 2,
+            client_order_id: "h2".to_owned(),
+            symbol: "INFY".to_owned(),
+            verdict: "ALLOWED".to_owned(),
+            rule: Some("PAPER_SANDBOX_INTERCEPT".to_owned()),
+            reason: None,
+            latency_ns: 32_100,
+            source: "KITE_PROXY".to_owned(),
+        });
+        assert_eq!(engine.latency_percentiles(), (32_100, 728_000, 728_000));
+
+        // n = 5: [10, 20, 30, 40, 50] -> p50 = 30 (idx 2), p95 = 50 (idx 4), p99 = 50 (idx 4)
+        engine.latencies_ns.clear();
+        for v in [50_u64, 10, 40, 20, 30] {
+            engine.record_latency(v);
+        }
+        assert_eq!(engine.latency_percentiles(), (30, 50, 50));
+
+        // n = 100: [1..=100] -> p50 = 50, p95 = 95, p99 = 99
+        engine.latencies_ns.clear();
+        for v in 1_u64..=100 {
+            engine.record_latency(v);
+        }
+        assert_eq!(engine.latency_percentiles(), (50, 95, 99));
+    }
 
     #[test]
     fn sanitize_note_strips_control_chars_and_caps_length() {

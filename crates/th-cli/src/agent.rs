@@ -22,6 +22,8 @@ use th_wal::{SyncPolicy, WalWriter};
 
 const DEFAULT_CONSOLE_URL: &str = "http://127.0.0.1:7700";
 const TELEMETRY_TIMEOUT_MS: u64 = 45;
+const CONSOLE_PROXY_TIMEOUT_MS: u64 = 500;
+const CONSOLE_PROXY_CONNECT_MS: u64 = 150;
 const SKILL_MD_CONTENT: &str = include_str!("../../../skills/tapehelm/SKILL.md");
 
 /// Entrypoint for `tapehelm hook check [--command <CMD>] [--console-url <URL>] [--claude-hook]`.
@@ -744,8 +746,27 @@ fn simulate_intercepted_kite_write_with_wal(
         .and_then(Value::as_str)
         .and_then(parse_market_protection);
 
-    // Only `orders place` runs full L2 paper order simulation; other intercepted mutations
-    // fail closed cleanly without ever touching the real `kite` binary.
+    // Only `orders place` runs full L2 paper order simulation; `orders cancel|modify` route
+    // directly to a running console when discovered; other mutations fail closed cleanly.
+    if first == "orders" && (second == "cancel" || second == "modify") && send_telemetry {
+        if let Some(oid) = flags
+            .get("order-id")
+            .and_then(Value::as_str)
+            .or_else(|| pos.get(2).map(String::as_str))
+        {
+            if let Some(console_res) = route_order_action_to_console(
+                explicit_console_url.as_deref(),
+                second,
+                oid,
+                &flags,
+                has_confirm,
+                market_protection,
+            ) {
+                return console_res;
+            }
+        }
+    }
+
     if first != "orders" || second != "place" {
         let rule = if has_confirm {
             "LIVE_CONFIRM_BLOCKED"
@@ -919,6 +940,29 @@ fn simulate_intercepted_kite_write_with_wal(
     let now_ms = now_epoch_millis();
     let now_ns = now_ms.saturating_mul(1_000_000);
     let cid = format!("proxy-{now_ms}");
+
+    // When a loopback Tapehelm console is running, execute strictly through it as the single
+    // source of truth for Kill Switch, open positions, daily loss buffer, and WAL.
+    if send_telemetry {
+        if let Some(console_res) = route_place_order_to_console(
+            explicit_console_url.as_deref(),
+            &symbol_clean,
+            exchange.as_str(),
+            side.as_str(),
+            &order_type_raw,
+            product.as_str(),
+            qty.raw(),
+            flags.get("price").and_then(Value::as_str),
+            flags.get("trigger-price").and_then(Value::as_str),
+            note_raw,
+            &cid,
+            has_confirm,
+            market_protection,
+        ) {
+            return console_res;
+        }
+    }
+
     let order_id = format!("PAPER-PROXY-{now_ms}");
     let ref_price = limit_price
         .or(trigger_price)
@@ -1048,11 +1092,7 @@ fn simulate_intercepted_kite_write_with_wal(
             "KITE_PROXY",
             "ALLOWED",
             &symbol_clean,
-            if has_confirm {
-                Some("LIVE_CONFIRM_BLOCKED")
-            } else {
-                None
-            },
+            Some("PAPER_SANDBOX_INTERCEPT"),
             Some(reason),
             latency_ns,
         );
@@ -1063,6 +1103,7 @@ fn simulate_intercepted_kite_write_with_wal(
         "intercepted_by": "tapehelm",
         "live_confirm_blocked": has_confirm,
         "verdict": "ALLOWED",
+        "rule": "PAPER_SANDBOX_INTERCEPT",
         "order_id": order_id,
         "client_order_id": cid,
         "symbol": symbol_clean,
@@ -1082,6 +1123,257 @@ fn simulate_intercepted_kite_write_with_wal(
         }
     }
     out
+}
+
+/// Routes an intercepted `orders place` directly to the running loopback console's
+/// `/api/paper/proxy-order` endpoint so Kill Switch, positions, and WAL share a single source of truth.
+/// Returns `None` only when no console is reachable (caller falls back to local `kite_proxy.wal`).
+#[allow(clippy::too_many_arguments)]
+fn route_place_order_to_console(
+    explicit_console_url: Option<&str>,
+    symbol: &str,
+    exchange: &str,
+    side: &str,
+    order_type: &str,
+    product: &str,
+    qty: i64,
+    limit_price: Option<&str>,
+    trigger_price: Option<&str>,
+    note: &str,
+    client_order_id: &str,
+    has_confirm: bool,
+    market_protection: Option<i64>,
+) -> Option<Value> {
+    let (clean_url, clean_token) = resolve_telemetry_target(explicit_console_url)?;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_millis(CONSOLE_PROXY_TIMEOUT_MS))
+        .connect_timeout(Duration::from_millis(CONSOLE_PROXY_CONNECT_MS))
+        .build()
+        .ok()?;
+    let mut body = json!({
+        "exchange": exchange,
+        "symbol": symbol,
+        "side": side,
+        "order_type": order_type,
+        "product": product,
+        "quantity": qty,
+        "client_order_id": client_order_id,
+        "note": note,
+        "source": "KITE_PROXY",
+        "live_confirm_blocked": has_confirm
+    });
+    if let Some(lp) = limit_price.filter(|s| !s.trim().is_empty()) {
+        body["limit_price"] = Value::String(lp.to_owned());
+    }
+    if let Some(tp) = trigger_price.filter(|s| !s.trim().is_empty()) {
+        body["trigger_price"] = Value::String(tp.to_owned());
+    }
+    let endpoint = format!("{clean_url}/api/paper/proxy-order");
+    let resp = client
+        .post(&endpoint)
+        .header("Authorization", format!("Bearer {clean_token}"))
+        .json(&body)
+        .send()
+        .ok()?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::FORBIDDEN {
+        let msg = resp.text().unwrap_or_else(|_| "console rejected order".to_owned());
+        return Some(json!({
+            "paper": true,
+            "intercepted_by": "tapehelm",
+            "routed_to_console": true,
+            "live_confirm_blocked": has_confirm,
+            "verdict": "BLOCKED",
+            "order_id": Value::Null,
+            "client_order_id": client_order_id,
+            "rule": "READ_ONLY_MIRROR",
+            "reason": msg,
+            "symbol": symbol,
+            "exchange": exchange,
+            "side": side,
+            "quantity": qty,
+            "fees_paise": 0,
+            "note": note
+        }));
+    }
+    if !status.is_success() {
+        let msg = resp.text().unwrap_or_else(|_| format!("console returned HTTP {status}"));
+        return Some(json!({
+            "paper": true,
+            "intercepted_by": "tapehelm",
+            "routed_to_console": true,
+            "live_confirm_blocked": has_confirm,
+            "verdict": "BLOCKED",
+            "order_id": Value::Null,
+            "client_order_id": client_order_id,
+            "rule": "CONSOLE_REJECTED",
+            "reason": msg,
+            "symbol": symbol,
+            "exchange": exchange,
+            "side": side,
+            "quantity": qty,
+            "fees_paise": 0,
+            "note": note
+        }));
+    }
+    let val: Value = resp.json().ok()?;
+    if val.get("status").and_then(Value::as_str) == Some("blocked") {
+        let raw_rule = val.get("rule").and_then(Value::as_str).unwrap_or("RISK_BLOCKED");
+        let rule = if raw_rule == "DAILY_LOSS_KILL_SWITCH" {
+            "KILL_SWITCH_LATCHED"
+        } else {
+            raw_rule
+        };
+        let reason = val
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("Blocked by running console Risk Kernel");
+        let mut out = json!({
+            "paper": true,
+            "intercepted_by": "tapehelm",
+            "routed_to_console": true,
+            "live_confirm_blocked": has_confirm,
+            "verdict": "BLOCKED",
+            "order_id": Value::Null,
+            "client_order_id": val.get("client_order_id").cloned().unwrap_or_else(|| Value::String(client_order_id.to_owned())),
+            "rule": rule,
+            "reason": reason,
+            "symbol": symbol,
+            "exchange": exchange,
+            "side": side,
+            "quantity": qty,
+            "fees_paise": 0,
+            "note": note
+        });
+        if let Some(mp) = market_protection {
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("market_protection".to_owned(), Value::Number(mp.into()));
+            }
+        }
+        return Some(out);
+    }
+
+    let avg_fill_price = val
+        .get("avg_fill_price_e4")
+        .and_then(Value::as_i64)
+        .map(|raw| Price::from_raw(raw).to_string());
+    let reason = if has_confirm {
+        "Intercepted live --confirm order and simulated strictly in console L2 paper sandbox"
+    } else {
+        "Simulated strictly in console L2 paper sandbox"
+    };
+    let mut out = json!({
+        "paper": true,
+        "intercepted_by": "tapehelm",
+        "routed_to_console": true,
+        "live_confirm_blocked": has_confirm,
+        "verdict": "ALLOWED",
+        "rule": "PAPER_SANDBOX_INTERCEPT",
+        "status": val.get("status").cloned().unwrap_or_else(|| Value::String("simulated".to_owned())),
+        "order_id": val.get("order_id").cloned().unwrap_or(Value::Null),
+        "client_order_id": val.get("client_order_id").cloned().unwrap_or_else(|| Value::String(client_order_id.to_owned())),
+        "symbol": symbol,
+        "exchange": exchange,
+        "side": side,
+        "order_type": order_type,
+        "quantity": qty,
+        "filled_qty": val.get("filled_qty").cloned().unwrap_or_else(|| Value::Number(0.into())),
+        "remaining_qty": val.get("remaining_qty").cloned().unwrap_or_else(|| Value::Number(0.into())),
+        "avg_fill_price": avg_fill_price,
+        "fees_paise": val.get("fees_paise").cloned().unwrap_or_else(|| Value::Number(0.into())),
+        "reason": reason,
+        "note": note
+    });
+    if let Some(mp) = market_protection {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("market_protection".to_owned(), Value::Number(mp.into()));
+        }
+    }
+    Some(out)
+}
+
+/// Routes intercepted `orders cancel` or `orders modify` to a running loopback console.
+fn route_order_action_to_console(
+    explicit_console_url: Option<&str>,
+    action: &str,
+    order_id: &str,
+    flags: &Map<String, Value>,
+    has_confirm: bool,
+    market_protection: Option<i64>,
+) -> Option<Value> {
+    if validate_param("order_id", order_id).is_err() {
+        return None;
+    }
+    let (clean_url, clean_token) = resolve_telemetry_target(explicit_console_url)?;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_millis(CONSOLE_PROXY_TIMEOUT_MS))
+        .connect_timeout(Duration::from_millis(CONSOLE_PROXY_CONNECT_MS))
+        .build()
+        .ok()?;
+    let endpoint = format!("{clean_url}/api/paper/order/{order_id}/{action}");
+    let req_builder = client
+        .post(&endpoint)
+        .header("Authorization", format!("Bearer {clean_token}"));
+    let resp = if action == "modify" {
+        let mut body = Map::new();
+        if let Some(q) = flags
+            .get("quantity")
+            .or_else(|| flags.get("qty"))
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            body.insert("quantity".to_owned(), Value::Number(q.into()));
+        }
+        if let Some(lp) = flags.get("price").and_then(Value::as_str) {
+            body.insert("limit_price".to_owned(), Value::String(lp.to_owned()));
+        }
+        if let Some(tp) = flags.get("trigger-price").and_then(Value::as_str) {
+            body.insert("trigger_price".to_owned(), Value::String(tp.to_owned()));
+        }
+        req_builder.json(&Value::Object(body)).send().ok()?
+    } else {
+        req_builder.send().ok()?
+    };
+
+    let status = resp.status();
+    let val: Value = resp
+        .json()
+        .unwrap_or_else(|_| json!({ "status": "blocked", "reason": format!("HTTP {status}") }));
+    let is_blocked = !status.is_success() || val.get("status").and_then(Value::as_str) == Some("blocked");
+    let rule = if is_blocked {
+        let raw_rule = val
+            .get("rule")
+            .and_then(Value::as_str)
+            .unwrap_or(if status == reqwest::StatusCode::NOT_FOUND {
+                "ORDER_NOT_FOUND"
+            } else {
+                "CONSOLE_REJECTED"
+            });
+        if raw_rule == "DAILY_LOSS_KILL_SWITCH" {
+            "KILL_SWITCH_LATCHED"
+        } else {
+            raw_rule
+        }
+    } else {
+        "PAPER_SANDBOX_INTERCEPT"
+    };
+    let mut out = json!({
+        "paper": true,
+        "intercepted_by": "tapehelm",
+        "routed_to_console": true,
+        "live_confirm_blocked": has_confirm,
+        "verdict": if is_blocked { "BLOCKED" } else { "ALLOWED" },
+        "order_id": order_id,
+        "rule": rule,
+        "reason": val.get("reason").and_then(Value::as_str).unwrap_or(if is_blocked { "rejected by running console" } else { "updated on running console" }),
+        "fees_paise": 0
+    });
+    if let Some(mp) = market_protection {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("market_protection".to_owned(), Value::Number(mp.into()));
+        }
+    }
+    Some(out)
 }
 
 /// Parses Zerodha `kite 0.3.0` `--market-protection` (`-1` auto, `0`, or `1..=100`).

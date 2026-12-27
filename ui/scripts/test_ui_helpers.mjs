@@ -345,8 +345,16 @@ test('formatIstTimestamp and formatKillSwitchBanner convert UTC ms to IST determ
   assert.equal(formatIstTimestamp(Number.NaN), null);
 
   assert.equal(
-    formatKillSwitchBanner('Manual panic button', utcMs1, 'Persisted to WAL across restarts.'),
-    'Latched 27 Dec 14:20 IST · Manual panic button — Persisted to WAL across restarts.',
+    formatKillSwitchBanner('Manual panic button', utcMs1, 'Risk-increasing orders are blocked.'),
+    'Latched 27 Dec 14:20 IST · Manual panic button — Risk-increasing orders are blocked.',
+  );
+  assert.equal(
+    formatKillSwitchBanner('Persisted WAL latch', null, 'Risk-increasing orders are blocked.'),
+    'Persisted WAL latch — Risk-increasing orders are blocked across restarts.',
+  );
+  assert.equal(
+    formatKillSwitchBanner(null, null, 'Persisted to WAL across restarts.'),
+    'Persisted WAL latch — Risk-increasing orders are blocked across restarts.',
   );
   assert.equal(
     formatKillSwitchBanner(null, null, 'only position-reducing orders allowed'),

@@ -174,10 +174,20 @@ export function L2Workspace(props: L2WorkspaceProps) {
     return computeIntradayChart(syncedSamples, 468, 138);
   }, [syncedSamples]);
 
-  // Clear hover index on symbol switch or when a replay wrap shrinks the series.
+  // Clear hover index on symbol/token switch, window blur/scroll, or replay wrap.
   useEffect(() => {
     setHoverIdx(null);
-  }, [activeSymbol]);
+  }, [activeBook?.token, activeSymbol]);
+
+  useEffect(() => {
+    const clearHover = () => setHoverIdx(null);
+    window.addEventListener('blur', clearHover);
+    window.addEventListener('scroll', clearHover, true);
+    return () => {
+      window.removeEventListener('blur', clearHover);
+      window.removeEventListener('scroll', clearHover, true);
+    };
+  }, []);
 
   useEffect(() => {
     if (hoverIdx !== null && (!chart || hoverIdx >= chart.points.length)) {
@@ -187,6 +197,8 @@ export function L2Workspace(props: L2WorkspaceProps) {
 
   const readout = useMemo(() => resolveChartReadout(chart, hoverIdx), [chart, hoverIdx]);
   const liveLtpE4 = chart ? chart.latestLtp : activeTick?.last_price ?? null;
+  const legendLtpE4 = readout?.isHovering ? readout.point.price : chart?.latestLtp ?? null;
+  const legendVwapE4 = readout?.isHovering ? readout.point.vwap : chart?.latestVwap ?? null;
 
   const depth = useMemo(() => {
     return computeDepthMetrics(activeTick?.bids ?? [], activeTick?.asks ?? []);
@@ -416,7 +428,7 @@ export function L2Workspace(props: L2WorkspaceProps) {
                       className="inline-block w-2.5 h-[2px]"
                       style={{ background: 'var(--chart-line)' }}
                     />
-                    LTP {readout ? formatE4(readout.point.price) : '—'}
+                    LTP {legendLtpE4 !== null ? formatE4(legendLtpE4) : '—'}
                   </span>
                   <span
                     className="inline-flex items-center gap-1.5"
@@ -426,7 +438,7 @@ export function L2Workspace(props: L2WorkspaceProps) {
                       className="inline-block w-2.5 h-0 border-t-2 border-dashed"
                       style={{ borderColor: 'var(--vwap-fg)' }}
                     />
-                    VWAP {readout ? formatE4(readout.point.vwap) : '—'}
+                    VWAP {legendVwapE4 !== null ? formatE4(legendVwapE4) : '—'}
                   </span>
                 </div>
                 <div className="font-mono-num text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
@@ -445,6 +457,7 @@ export function L2Workspace(props: L2WorkspaceProps) {
                 aria-label={`Intraday LTP and VWAP chart for ${activeSymbol}`}
                 onMouseLeave={() => setHoverIdx(null)}
                 onPointerLeave={() => setHoverIdx(null)}
+                onPointerCancel={() => setHoverIdx(null)}
                 onMouseMove={(e) => {
                   if (!chart || chart.points.length === 0) return;
                   const rect = e.currentTarget.getBoundingClientRect();

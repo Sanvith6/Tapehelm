@@ -31,6 +31,7 @@ pub fn build_router_with_compat(state: AppState, compat_v1: Option<Router>) -> R
         .route("/health", get(api_health))
         .route("/paper", get(api_paper))
         .route("/paper/order", post(api_paper_order))
+        .route("/paper/proxy-order", post(api_paper_proxy_order))
         .route("/paper/order/:order_id/cancel", post(api_cancel_paper_order))
         .route("/paper/order/:order_id/modify", post(api_modify_paper_order))
         .route("/risk", get(api_risk_feed))
@@ -126,13 +127,14 @@ async fn static_handler(uri: Uri) -> Response {
 }
 
 async fn api_health(State(state): State<AppState>) -> Response {
-    let (kite, mode, kill_switch_tripped, wal_seq, wh) = {
+    let (kite, mode, demo_replay, kill_switch_tripped, wal_seq, wh) = {
         let Ok(guard) = state.engine.lock() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
         };
         (
             guard.kite.clone(),
             guard.mode,
+            guard.demo_replay,
             guard.risk.is_kill_switch_tripped(),
             guard.wal.next_seq_id().saturating_sub(1),
             guard.warehouse.warehouse_stats(),
@@ -175,6 +177,7 @@ async fn api_health(State(state): State<AppState>) -> Response {
         "user_id": user_id,
         "session_nudge": session_nudge,
         "mode": mode_str,
+        "demo_replay": demo_replay,
         "kill_switch_tripped": kill_switch_tripped,
         "wal_seq": wal_seq,
         "warehouse_stats": {
@@ -282,6 +285,8 @@ struct PaperOrderRequest {
     note: Option<String>,
     client_order_id: Option<String>,
     source: Option<String>,
+    #[serde(default)]
+    live_confirm_blocked: Option<bool>,
 }
 
 fn default_exchange() -> String {
@@ -297,6 +302,21 @@ fn default_product() -> String {
 async fn api_paper_order(
     State(state): State<AppState>,
     Json(req): Json<PaperOrderRequest>,
+) -> Response {
+    execute_paper_order(state, req, None).await
+}
+
+async fn api_paper_proxy_order(
+    State(state): State<AppState>,
+    Json(req): Json<PaperOrderRequest>,
+) -> Response {
+    execute_paper_order(state, req, Some("KITE_PROXY")).await
+}
+
+async fn execute_paper_order(
+    state: AppState,
+    req: PaperOrderRequest,
+    forced_source: Option<&str>,
 ) -> Response {
     if validate_param("symbol", &req.symbol).is_err()
         || validate_param("exchange", &req.exchange).is_err()
@@ -358,7 +378,8 @@ async fn api_paper_order(
             trigger_price,
             trailing_offset,
             note: req.note,
-            source: req.source,
+            source: forced_source.map(str::to_owned).or(req.source),
+            live_confirm_blocked: req.live_confirm_blocked.unwrap_or(false),
         },
     );
 

@@ -201,7 +201,7 @@ export function RiskWorkspace({
                   ? formatKillSwitchBanner(
                       risk?.kill_switch_reason,
                       risk?.kill_switch_latched_at_ms,
-                      'Persisted to WAL across restarts.',
+                      'Risk-increasing orders are blocked.',
                     )
                   : 'All 6 pre-trade gates actively guarding UI, OpenAlgo, MCP, and agent hooks.'}
               </div>

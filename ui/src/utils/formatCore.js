@@ -681,6 +681,12 @@ export function formatKillSwitchBanner(reason, latchedAtMs, suffix) {
   const ist = formatIstTimestamp(latchedAtMs);
   const cleanReason =
     typeof reason === 'string' && reason.trim().length > 0 ? reason.trim() : 'Persisted WAL latch';
+  if (!ist && cleanReason === 'Persisted WAL latch') {
+    if (!suffix || /risk-increasing orders are blocked|persisted/i.test(suffix)) {
+      return 'Persisted WAL latch — Risk-increasing orders are blocked across restarts.';
+    }
+    return `Latched · ${cleanReason} — ${suffix}`;
+  }
   const head = ist ? `Latched ${ist} · ${cleanReason}` : `Latched · ${cleanReason}`;
   return suffix ? `${head} — ${suffix}` : head;
 }

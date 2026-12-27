@@ -490,9 +490,214 @@ async fn console_discovery_auto_streams_hook_and_proxy_without_token_env_or_leak
         "missing auto-discovered HOOK_GUARD event: {events:?}"
     );
     assert!(
-        events.iter().any(|e| e["source"] == "KITE_PROXY" && e["verdict"] == "ALLOWED"),
+        events.iter().any(|e| e["source"] == "KITE_PROXY"
+            && e["verdict"] == "ALLOWED"
+            && e["rule"] == "PAPER_SANDBOX_INTERCEPT"),
         "missing auto-discovered KITE_PROXY event: {events:?}"
     );
+    let proxy_count = events
+        .iter()
+        .filter(|e| e["source"] == "KITE_PROXY")
+        .count();
+    assert_eq!(proxy_count, 1, "expected single KITE_PROXY verdict (no double-log): {events:?}");
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[tokio::test]
+async fn kite_proxy_routes_through_live_console_kill_switch_and_ledger() {
+    use std::io::{BufRead, BufReader};
+
+    let bin = find_bin("tapehelm", "th-cli");
+    let mk = find_bin("mock-kite", "th-mock-kite");
+    let tmp = TempDir::new().unwrap();
+    let wal_path = tmp.path().join("sync_proxy.wal");
+    let disc_path = tmp.path().join("console.json");
+
+    let mut child = Command::new(&bin)
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+        .env("TAPEHELM_CONSOLE_FILE", &disc_path)
+        .args([
+            "up",
+            "--port",
+            "0",
+            "--demo-replay",
+            "--wal",
+            wal_path.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+
+    for _ in 0..40 {
+        if disc_path.is_file() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let disc: Value =
+        serde_json::from_str(&std::fs::read_to_string(&disc_path).unwrap()).unwrap();
+    let base_url = disc["url"].as_str().unwrap().to_owned();
+    let token = disc["token"].as_str().unwrap().to_owned();
+
+    let client = reqwest::Client::new();
+
+    // Wait until demo-replay populates at least one L2 tick on the console.
+    let mut has_tick = false;
+    for _ in 0..40 {
+        let paper: Value = client
+            .get(format!("{base_url}/api/paper"))
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if paper["ticks"].as_array().is_some_and(|a| !a.is_empty()) {
+            has_tick = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(has_tick, "demo-replay console never published an L2 tick");
+
+    // 1. Latch Kill Switch on the running console.
+    let ks_resp = client
+        .post(format!("{base_url}/api/risk/kill-switch"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({ "reason": "Test state sync" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(ks_resp.status().is_success());
+
+    // 2. `tapehelm kite orders place ... --confirm --json` MUST be BLOCKED with KILL_SWITCH_LATCHED.
+    let blocked_out = Command::new(&bin)
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+        .env("TAPEHELM_CONSOLE_FILE", &disc_path)
+        .env_remove("TAPEHELM_TOKEN")
+        .env_remove("TAPEHELM_CONSOLE_URL")
+        .args([
+            "kite",
+            "orders",
+            "place",
+            "--symbol",
+            "INFY",
+            "--exchange",
+            "NSE",
+            "--side",
+            "BUY",
+            "--qty",
+            "10",
+            "--order-type",
+            "MARKET",
+            "--confirm",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(blocked_out.status.code(), Some(0));
+    let bv: Value = serde_json::from_slice(&blocked_out.stdout).unwrap();
+    assert_eq!(bv["verdict"], "BLOCKED", "got {bv}");
+    assert_eq!(bv["rule"], "KILL_SWITCH_LATCHED", "got {bv}");
+    assert_eq!(bv["routed_to_console"], true, "got {bv}");
+    assert_eq!(bv["live_confirm_blocked"], true, "got {bv}");
+    assert_eq!(bv["fees_paise"], 0, "got {bv}");
+
+    // 3. Disarm kill switch in PAPER_ONLY mode -> next proxy order executes against live console ledger.
+    let reset_resp = client
+        .post(format!("{base_url}/api/risk/kill-switch/reset"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert!(reset_resp.status().is_success());
+
+    let allowed_out = Command::new(&bin)
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+        .env("TAPEHELM_CONSOLE_FILE", &disc_path)
+        .env_remove("TAPEHELM_TOKEN")
+        .env_remove("TAPEHELM_CONSOLE_URL")
+        .args([
+            "kite",
+            "orders",
+            "place",
+            "--symbol",
+            "INFY",
+            "--exchange",
+            "NSE",
+            "--side",
+            "BUY",
+            "--qty",
+            "10",
+            "--order-type",
+            "MARKET",
+            "--confirm",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(allowed_out.status.code(), Some(0));
+    let av: Value = serde_json::from_slice(&allowed_out.stdout).unwrap();
+    assert_eq!(av["verdict"], "ALLOWED", "got {av}");
+    assert_eq!(av["rule"], "PAPER_SANDBOX_INTERCEPT", "got {av}");
+    assert_eq!(av["routed_to_console"], true, "got {av}");
+    assert_eq!(av["live_confirm_blocked"], true, "got {av}");
+    assert!(av["fees_paise"].as_i64().unwrap() > 0, "got {av}");
+
+    // 4. Verify live console paper ledger & risk feed both reflect exactly 1 BLOCKED + 1 ALLOWED verdict (no double-log).
+    let paper_after: Value = client
+        .get(format!("{base_url}/api/paper"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let fills = paper_after["recent_fills"].as_array().unwrap();
+    assert_eq!(fills.len(), 1, "expected 1 live fill on console: {fills:?}");
+    assert_eq!(fills[0]["symbol"], "INFY");
+
+    let feed: Value = client
+        .get(format!("{base_url}/api/risk/feed"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let events = feed["events"].as_array().unwrap();
+    let proxy_events: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["source"] == "KITE_PROXY")
+        .collect();
+    assert_eq!(proxy_events.len(), 2, "expected exact 2 KITE_PROXY events (no double-log): {events:?}");
+    assert!(proxy_events.iter().any(|e| e["verdict"] == "BLOCKED" && e["rule"] == "KILL_SWITCH_LATCHED"));
+    assert!(proxy_events.iter().any(|e| e["verdict"] == "ALLOWED" && e["rule"] == "PAPER_SANDBOX_INTERCEPT"));
+
+    // Verify /api/health reports demo_replay: true even if auth is queried.
+    let health: Value = client
+        .get(format!("{base_url}/api/health"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["demo_replay"], true);
 
     let _ = child.kill();
     let _ = child.wait();
