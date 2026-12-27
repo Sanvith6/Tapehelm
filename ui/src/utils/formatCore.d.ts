@@ -113,6 +113,38 @@ export function buildGexRegimeSummary(gex: {
   top_put_wall?: [number, number] | null;
   rows?: unknown[];
 } | null): string | null;
+
+export interface ProofCardData {
+  title: string;
+  broker: string;
+  masked: boolean;
+  netValue: string;
+  netPositive: boolean;
+  feeValue: string;
+  winRateValue: string;
+  tiltValue: string;
+  topRuleText: string;
+  footer: string;
+  roundTrips: number;
+  fills: number;
+}
+
+export function buildProofCardData(
+  audit: {
+    net_pnl_paise?: number;
+    total_fees_paise?: number;
+    fee_drag_bps?: number;
+    win_rate_bps?: number;
+    profit_factor_x100?: number;
+    revenge_trades?: number;
+    size_up_trades?: number;
+    round_trip_count?: number;
+    total_fills?: number;
+    counterfactuals?: { rule: string; delta_paise: number }[];
+  } | null,
+  brokerLabel?: string,
+  maskRupees?: boolean,
+): ProofCardData | null;
 export function formatE4(raw: number): string;
 export function formatPriceE4Inr(raw: number, signed?: boolean): string;
 export function formatLatencyNs(ns: number): string;

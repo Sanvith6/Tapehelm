@@ -327,6 +327,7 @@ fn dispatch_sync_request(rpc: &RpcState, req: SyncRequest) -> SyncResponse {
                         trigger_price: dto.trigger_price,
                         trailing_offset: dto.trailing_offset,
                         note: dto.note,
+                        source: None,
                     },
                 );
                 let _ = guard.wal.flush_and_sync();

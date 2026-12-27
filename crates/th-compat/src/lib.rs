@@ -221,6 +221,7 @@ async fn handle_placeorder(State(state): State<CompatState>, Json(body): Json<Va
                 trigger_price,
                 trailing_offset: None,
                 note: body.get("note").and_then(Value::as_str).map(str::to_owned),
+                source: Some("OPENALGO".to_owned()),
             },
         )
     };
@@ -505,16 +506,22 @@ async fn handle_closeposition(
             let Ok(mut guard) = state.app.engine.lock() else {
                 return err_json("engine lock poisoned");
             };
-            guard.submit_paper_order(PaperOrderParams {
-                symbol: sym.clone(),
-                exchange: exchange.to_owned(),
-                side,
-                order_type: OrderType::Market,
-                product: Product::Nrml,
-                qty,
-                limit_price: None,
-                client_order_id: Some(format!("oa_close_{seq}")),
-            })
+            guard.submit_extended_paper_order(
+                PaperOrderParams {
+                    symbol: sym.clone(),
+                    exchange: exchange.to_owned(),
+                    side,
+                    order_type: OrderType::Market,
+                    product: Product::Nrml,
+                    qty,
+                    limit_price: None,
+                    client_order_id: Some(format!("oa_close_{seq}")),
+                },
+                ExtendedOrderMeta {
+                    source: Some("OPENALGO".to_owned()),
+                    ..Default::default()
+                },
+            )
         };
         if let Ok(val) = res {
             closed.push(json!({ "symbol": sym, "result": val }));

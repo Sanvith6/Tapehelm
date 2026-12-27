@@ -1,6 +1,7 @@
 export {
   appendSparkSample,
   buildGexRegimeSummary,
+  buildProofCardData,
   computeAuditChart,
   computeAuditCurves,
   computeDepthMetrics,

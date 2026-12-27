@@ -469,3 +469,170 @@ async fn token_to_symbol_mapping_and_paper_only_kill_switch_reset_persists_in_wa
         .unwrap();
     assert_eq!(ro_reset.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn risk_agent_event_endpoint_tracks_sources_and_rejects_bad_input() {
+    let (state, _wal) = make_state();
+    let bearer = format!("Bearer {}", state.token);
+    let app = build_router(state);
+
+    // Unauthenticated call -> 401
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/risk/agent-event")
+                .header(header::HOST, "127.0.0.1:7700")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "source": "HOOK_GUARD", "verdict": "BLOCKED" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Invalid source -> 400
+    let bad = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/risk/agent-event")
+                .header(header::HOST, "127.0.0.1:7700")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "source": "UNKNOWN_BOT", "verdict": "BLOCKED" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // Valid HOOK_GUARD event -> 200 and visible in /api/risk/feed
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/risk/agent-event")
+                .header(header::HOST, "127.0.0.1:7700")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "source": "HOOK_GUARD",
+                        "verdict": "BLOCKED",
+                        "symbol": "KITE-CLI",
+                        "rule": "LIVE_CONFIRM_BLOCKED",
+                        "reason": "blocked direct kite --confirm",
+                        "latency_ns": 1200
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+
+    let feed_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/risk/feed")
+                .header(header::HOST, "127.0.0.1:7700")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let feed: Value =
+        serde_json::from_slice(&feed_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let ev = &feed["events"][0];
+    assert_eq!(ev["source"], "HOOK_GUARD");
+    assert_eq!(ev["verdict"], "BLOCKED");
+    assert_eq!(ev["rule"], "LIVE_CONFIRM_BLOCKED");
+}
+
+#[tokio::test]
+async fn market_search_and_subscribe_enforce_auth_validation_and_seed_tick() {
+    let (state, _wal) = make_state();
+    let bearer = format!("Bearer {}", state.token);
+    let app = build_router(state);
+
+    // Unauthenticated search -> 401
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/market/search?q=RELIANCE")
+                .header(header::HOST, "127.0.0.1:7700")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Injection query -> 400
+    let bad = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/market/search?q=--confirm")
+                .header(header::HOST, "127.0.0.1:7700")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // Valid search -> 200 with NSE:RELIANCE
+    let ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/market/search?q=REL")
+                .header(header::HOST, "127.0.0.1:7700")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let sj: Value =
+        serde_json::from_slice(&ok.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(sj["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["display"] == "NSE:RELIANCE"));
+
+    // Subscribe NSE:TCS -> seeds book & exposes token mapping
+    let sub = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/market/subscribe")
+                .header(header::HOST, "127.0.0.1:7700")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "symbol": "NSE:TCS" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sub.status(), StatusCode::OK);
+    let sub_j: Value =
+        serde_json::from_slice(&sub.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(sub_j["display"], "NSE:TCS");
+}

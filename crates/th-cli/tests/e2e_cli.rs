@@ -220,7 +220,7 @@ fn mcp_serve_over_real_stdio_pipes() {
         .collect();
     assert!(child.wait().unwrap().success());
     assert_eq!(lines.len(), 4);
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 15);
     assert_eq!(lines[2]["result"]["isError"], false);
     assert_eq!(lines[3]["result"]["isError"], false);
 }

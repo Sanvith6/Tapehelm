@@ -26,6 +26,8 @@ pub struct WatchOptions {
     pub poll_secs: u64,
     /// Optional validated webhook URL.
     pub webhook_url: Option<String>,
+    /// Optional underlying symbol (e.g., `"NIFTY"`) for Zero-Gamma Flip crossing alerts.
+    pub flip_alert_underlying: Option<String>,
     /// Local WAL path used to record deduplicated alert markers.
     pub wal_path: PathBuf,
     /// Run a single poll cycle and exit.
@@ -34,27 +36,64 @@ pub struct WatchOptions {
     pub json_mode: bool,
 }
 
-/// Validates that a webhook URL uses `https://` (or explicit loopback `http://` for tests).
+/// Returns `true` if `ip` is a private RFC1918, link-local/metadata, unspecified,
+/// or unique-local/link-local IPv6 address (SSRF guard for external webhooks).
+fn is_forbidden_private_ip(host: &str) -> bool {
+    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = clean.parse::<std::net::Ipv4Addr>() {
+        return ip.is_private()
+            || ip.is_link_local()
+            || ip.is_unspecified()
+            || ip.is_broadcast()
+            || ip.is_multicast()
+            || ip.is_loopback();
+    }
+    if let Ok(ip6) = clean.parse::<std::net::Ipv6Addr>() {
+        let seg0 = ip6.segments()[0];
+        let is_ula = (seg0 & 0xfe00) == 0xfc00;
+        let is_ll = (seg0 & 0xffc0) == 0xfe80;
+        return ip6.is_loopback() || ip6.is_unspecified() || is_ula || is_ll;
+    }
+    false
+}
+
+/// Extracts hostname (without `:port` or `/path`) from URL remainder after scheme.
+fn extract_host_from_url_rest(rest: &str) -> &str {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        after_open.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    }
+}
+
+/// Validates that a webhook URL uses `https://` to a public host (or explicit loopback
+/// `http://127.0.0.1` / `http://localhost` for offline tests), blocking SSRF targets.
 pub fn validate_webhook_url(raw: &str) -> Result<(), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("webhook URL cannot be empty".to_owned());
     }
     if let Some(rest) = trimmed.strip_prefix("https://") {
-        let host = rest.split('/').next().unwrap_or("");
+        let host = extract_host_from_url_rest(rest);
         if host.is_empty() {
             return Err("webhook URL missing host".to_owned());
+        }
+        if host.eq_ignore_ascii_case("metadata.google.internal")
+            || is_forbidden_private_ip(host)
+        {
+            return Err(format!(
+                "SSRF guard rejected private/metadata webhook host '{host}'"
+            ));
         }
         return Ok(());
     }
     if let Some(rest) = trimmed.strip_prefix("http://") {
-        let host_port = rest.split('/').next().unwrap_or("");
-        let is_loopback = host_port == "127.0.0.1"
-            || host_port.starts_with("127.0.0.1:")
-            || host_port == "localhost"
-            || host_port.starts_with("localhost:")
-            || host_port == "[::1]"
-            || host_port.starts_with("[::1]:");
+        let host = extract_host_from_url_rest(rest);
+        let is_loopback = host.eq_ignore_ascii_case("127.0.0.1")
+            || host.eq_ignore_ascii_case("localhost")
+            || host == "::1";
         if is_loopback {
             return Ok(());
         }
@@ -78,6 +117,7 @@ pub fn run_watch(opts: WatchOptions) -> Result<(), String> {
         WalWriter::open_or_recover_with_policy(&opts.wal_path, SyncPolicy::AlwaysFsync)
             .map_err(|e| e.to_string())?;
     let mut seen_alerts: BTreeSet<String> = BTreeSet::new();
+    let mut last_flip_above: Option<bool> = None;
     let clock = SystemClock;
 
     let http = reqwest::blocking::Client::builder()
@@ -86,11 +126,17 @@ pub fn run_watch(opts: WatchOptions) -> Result<(), String> {
         .map_err(|e| format!("failed to build webhook HTTP client: {e}"))?;
 
     loop {
-        let (pnl_paise, alerts) = match opts.broker.as_str() {
+        let (pnl_paise, mut alerts) = match opts.broker.as_str() {
             "kite" => poll_kite_read_only(opts.max_daily_loss_paise, opts.max_qty_jump_pct)?,
             "dhan" => poll_dhan_read_only(opts.max_daily_loss_paise, opts.max_qty_jump_pct)?,
             other => return Err(format!("unsupported watch --broker '{other}' (use kite|dhan)")),
         };
+
+        if let Some(ref ul) = opts.flip_alert_underlying {
+            if let Some(flip_alert) = poll_gamma_flip_alert(ul, &mut last_flip_above) {
+                alerts.push(flip_alert);
+            }
+        }
 
         let mut emitted = Vec::new();
         for alert in alerts {
@@ -105,6 +151,7 @@ pub fn run_watch(opts: WatchOptions) -> Result<(), String> {
                     let payload = json!({
                         "content": format!("TAPEHELM WATCH ALERT [{}]: {}", alert.kind, alert.summary),
                         "text": format!("TAPEHELM WATCH ALERT [{}]: {}", alert.kind, alert.summary),
+                        "event": alert.kind,
                         "tapehelm_alert": {
                             "broker": opts.broker,
                             "kind": alert.kind,
@@ -167,6 +214,31 @@ struct WatchAlert {
     kind: &'static str,
     dedup_key: String,
     summary: String,
+}
+
+fn poll_gamma_flip_alert(underlying: &str, last_above: &mut Option<bool>) -> Option<WatchAlert> {
+    let kite = KiteAdapter::from_env(ExecutionMode::ReadOnly);
+    let chain = kite.options_chain(underlying, None, Some(6)).ok()?;
+    let dte = th_kite::days_to_expiry_from_ist(&chain.expiry);
+    let report = th_store::analyze_option_chain_gex(&chain, dte, 650);
+    let flip = report.gamma_flip_price?;
+    let spot = report.spot_price;
+    let is_above = spot.raw() >= flip.raw();
+    let prev = *last_above;
+    *last_above = Some(is_above);
+    if let Some(was_above) = prev {
+        if was_above != is_above {
+            let dir = if is_above { "ABOVE" } else { "BELOW" };
+            return Some(WatchAlert {
+                kind: "GAMMA_FLIP_CROSS",
+                dedup_key: format!("FLIP:{underlying}:{dir}:{}", flip.raw() / 10_000),
+                summary: format!(
+                    "{underlying} spot {spot} crossed {dir} Zero-Gamma Flip {flip}"
+                ),
+            });
+        }
+    }
+    None
 }
 
 fn poll_kite_read_only(
@@ -324,5 +396,47 @@ mod tests {
         assert!(validate_webhook_url("http://example.com/hook").is_err());
         assert!(validate_webhook_url("ftp://example.com/hook").is_err());
         assert!(validate_webhook_url("").is_err());
+        // SSRF private/metadata rejections
+        assert!(validate_webhook_url("https://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_webhook_url("https://10.0.0.1/hook").is_err());
+        assert!(validate_webhook_url("https://192.168.1.10/hook").is_err());
+        assert!(validate_webhook_url("https://172.16.5.5/hook").is_err());
+        assert!(validate_webhook_url("https://metadata.google.internal/computeMetadata").is_err());
+    }
+
+    #[test]
+    fn webhook_delivers_json_payload_to_local_ephemeral_listener() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            req
+        });
+
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let url = format!("http://{addr}/hook");
+        assert!(validate_webhook_url(&url).is_ok());
+        let resp = client
+            .post(&url)
+            .json(&json!({
+                "content": "TAPEHELM WATCH ALERT [DAILY_LOSS_BREACH]: test",
+                "text": "TAPEHELM WATCH ALERT [DAILY_LOSS_BREACH]: test",
+                "event": "DAILY_LOSS_BREACH"
+            }))
+            .send()
+            .unwrap();
+        assert!(resp.status().is_success());
+        let received = handle.join().unwrap();
+        assert!(received.contains("DAILY_LOSS_BREACH"));
     }
 }

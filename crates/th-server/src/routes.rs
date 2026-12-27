@@ -35,7 +35,10 @@ pub fn build_router_with_compat(state: AppState, compat_v1: Option<Router>) -> R
         .route("/paper/order/:order_id/modify", post(api_modify_paper_order))
         .route("/risk/kill-switch", post(api_kill_switch))
         .route("/risk/kill-switch/reset", post(api_reset_kill_switch))
+        .route("/risk/agent-event", post(api_risk_agent_event))
         .route("/risk/feed", get(api_risk_feed))
+        .route("/market/search", get(api_market_search))
+        .route("/market/subscribe", post(api_market_subscribe))
         .route("/gex", get(api_gex))
         .route("/audit", get(api_audit))
         .route(
@@ -211,7 +214,8 @@ async fn api_paper(State(state): State<AppState>) -> Response {
                 "instrument_token": tok.0,
                 "symbol": guard.token_symbols.get(tok).cloned().unwrap_or_default(),
                 "qty": pos.qty,
-                "avg_entry_price_e4": pos.avg_entry_price.raw()
+                "avg_entry_price_e4": pos.avg_entry_price.raw(),
+                "thesis_note": guard.position_theses.get(tok).cloned()
             })
         })
         .collect();
@@ -273,6 +277,7 @@ struct PaperOrderRequest {
     trailing_offset: Option<String>,
     note: Option<String>,
     client_order_id: Option<String>,
+    source: Option<String>,
 }
 
 fn default_exchange() -> String {
@@ -349,6 +354,7 @@ async fn api_paper_order(
             trigger_price,
             trailing_offset,
             note: req.note,
+            source: req.source,
         },
     );
 
@@ -582,6 +588,91 @@ async fn api_reset_kill_switch(State(state): State<AppState>) -> Response {
     .into_response()
 }
 
+#[derive(Debug, Deserialize)]
+struct AgentEventRequest {
+    source: String,
+    verdict: String,
+    #[serde(default)]
+    client_order_id: Option<String>,
+    #[serde(default)]
+    symbol: Option<String>,
+    #[serde(default)]
+    rule: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    latency_ns: Option<u64>,
+}
+
+fn sanitize_agent_text(raw: Option<String>, max_chars: usize, fallback: &str) -> String {
+    match raw {
+        Some(s) => {
+            let clean: String = s
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(max_chars)
+                .collect();
+            let trimmed = clean.trim();
+            if trimmed.is_empty() {
+                fallback.to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        }
+        None => fallback.to_owned(),
+    }
+}
+
+async fn api_risk_agent_event(
+    State(state): State<AppState>,
+    Json(req): Json<AgentEventRequest>,
+) -> Response {
+    let source = req.source.trim().to_ascii_uppercase();
+    if !crate::state::ALLOWED_RISK_SOURCES.contains(&source.as_str()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "invalid source (expected UI|OPENALGO|MCP|HOOK_GUARD|KITE_PROXY)",
+        )
+            .into_response();
+    }
+    let verdict = req.verdict.trim().to_ascii_uppercase();
+    if verdict != "ALLOWED" && verdict != "BLOCKED" {
+        return (
+            StatusCode::BAD_REQUEST,
+            "invalid verdict (expected ALLOWED|BLOCKED)",
+        )
+            .into_response();
+    }
+    let rule = req.rule.and_then(|r| {
+        let s = sanitize_agent_text(Some(r), 64, "");
+        if s.is_empty() { None } else { Some(s) }
+    });
+    let reason = req.reason.and_then(|r| {
+        let s = sanitize_agent_text(Some(r), 240, "");
+        if s.is_empty() { None } else { Some(s) }
+    });
+    let ev = crate::state::RiskFeedEvent {
+        ts_ns: 0,
+        client_order_id: sanitize_agent_text(req.client_order_id, 64, "agent-event"),
+        symbol: sanitize_agent_text(req.symbol, 48, "KITE-CLI"),
+        verdict,
+        rule,
+        reason,
+        latency_ns: req.latency_ns.unwrap_or(0),
+        source,
+    };
+    let stored = {
+        let Ok(mut guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        guard.record_agent_event(ev)
+    };
+    let _ = state
+        .events_tx
+        .send(json!({ "type": "RiskEvent", "data": stored }).to_string());
+    Json(json!({ "ok": true, "event": stored })).into_response()
+}
+
 async fn api_risk_feed(State(state): State<AppState>) -> Response {
     let Ok(guard) = state.engine.lock() else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
@@ -598,6 +689,224 @@ async fn api_risk_feed(State(state): State<AppState>) -> Response {
         "p95_ns": p95_ns,
         "p99_ns": p99_ns,
         "events": events
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MarketSearchQuery {
+    q: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MarketSubscribeRequest {
+    symbol: String,
+}
+
+const KNOWN_SEARCH_CATALOG: &[(u32, &str, &str, i64)] = &[
+    (408_065, "NSE", "INFY", 15_200_000),
+    (738_561, "NSE", "RELIANCE", 13_000_000),
+    (2_953_217, "NSE", "TCS", 40_000_000),
+    (341_249, "NSE", "HDFCBANK", 17_500_000),
+    (1_270_529, "NSE", "ICICIBANK", 12_800_000),
+    (779_521, "NSE", "SBIN", 8_200_000),
+    (1_510_401, "NSE", "AXISBANK", 11_600_000),
+    (13_500_162, "NFO", "NIFTY26DECCE", 1_950_000),
+    (13_600_162, "NFO", "BANKNIFTY26DECCE", 3_400_000),
+];
+
+fn validate_search_query(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("query must not be empty");
+    }
+    if trimmed.len() > 32 {
+        return Err("query exceeds 32 character limit");
+    }
+    if trimmed.starts_with('-') || trimmed.contains("--confirm") {
+        return Err("invalid characters in search query");
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | ' '))
+    {
+        return Err("query accepts only alphanumeric, ':', '-', '_', or space");
+    }
+    Ok(trimmed.to_ascii_uppercase())
+}
+
+async fn api_market_search(
+    State(state): State<AppState>,
+    Query(query): Query<MarketSearchQuery>,
+) -> Response {
+    let raw = query.q.unwrap_or_default();
+    let q = match validate_search_query(&raw) {
+        Ok(clean) => clean,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+
+    let (kite, mut local_items) = {
+        let Ok(guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        let mut items: Vec<(u32, String, String)> = guard
+            .token_to_symbol
+            .iter()
+            .map(|(&tok, (ex, sy))| (tok, ex.clone(), sy.clone()))
+            .collect();
+        for &(tok, ex, sy, _) in KNOWN_SEARCH_CATALOG {
+            if !items.iter().any(|(_, e, s)| e == ex && s == sy) {
+                items.push((tok, ex.to_owned(), sy.to_owned()));
+            }
+        }
+        (guard.kite.clone(), items)
+    };
+
+    // Match local/subscribed + catalog entries first.
+    let mut results: Vec<Value> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (tok, ex, sy) in local_items.drain(..) {
+        let display = format!("{ex}:{sy}");
+        if (display.contains(&q) || sy.contains(&q)) && seen.insert(display.clone()) {
+            results.push(json!({
+                "instrument_token": tok,
+                "exchange": ex,
+                "symbol": sy,
+                "display": display
+            }));
+        }
+    }
+
+    // Best-effort live Kite symbol resolution (never blocks engine lock).
+    if results.len() < 8 && !q.contains(' ') {
+        let q_live = q.clone();
+        if let Ok(Ok(resolved)) =
+            tokio::task::spawn_blocking(move || kite.market_resolve(&q_live)).await
+        {
+            let ex = resolved.exchange.trim().to_ascii_uppercase();
+            let sy = resolved.tradingsymbol.trim().to_ascii_uppercase();
+            let display = format!("{ex}:{sy}");
+            if seen.insert(display.clone()) {
+                results.push(json!({
+                    "instrument_token": resolved.instrument_token,
+                    "exchange": ex,
+                    "symbol": sy,
+                    "display": display
+                }));
+            }
+        }
+    }
+
+    results.truncate(8);
+    Json(json!({ "query": q, "results": results })).into_response()
+}
+
+fn synthetic_subscribe_tick(token: th_core::InstrumentToken, mid_e4: i64) -> th_core::L2Tick {
+    let step: i64 = 500;
+    let mk = |p: i64, q: i64| th_core::DepthLevel {
+        price: Price::from_raw(p.max(1)),
+        quantity: Qty::from_raw(q),
+        orders: 4,
+    };
+    let ts_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    th_core::L2Tick {
+        instrument_token: token,
+        ts_ns,
+        last_price: Price::from_raw(mid_e4),
+        last_qty: Qty::from_raw(10),
+        volume: 100_000,
+        oi: 0,
+        bids: [
+            mk(mid_e4 - step, 150),
+            mk(mid_e4 - step * 2, 220),
+            mk(mid_e4 - step * 3, 300),
+            mk(mid_e4 - step * 4, 410),
+            mk(mid_e4 - step * 5, 500),
+        ],
+        asks: [
+            mk(mid_e4 + step, 150),
+            mk(mid_e4 + step * 2, 220),
+            mk(mid_e4 + step * 3, 300),
+            mk(mid_e4 + step * 4, 410),
+            mk(mid_e4 + step * 5, 500),
+        ],
+    }
+}
+
+async fn api_market_subscribe(
+    State(state): State<AppState>,
+    Json(req): Json<MarketSubscribeRequest>,
+) -> Response {
+    let raw = req.symbol.trim().to_ascii_uppercase();
+    if validate_param("symbol", &raw).is_err() || raw.len() > 32 {
+        return (StatusCode::BAD_REQUEST, "invalid symbol").into_response();
+    }
+    let (exch, sym) = if let Some((e, s)) = raw.split_once(':') {
+        (e.trim().to_owned(), s.trim().to_owned())
+    } else if raw.ends_with("CE") || raw.ends_with("PE") || raw.ends_with("FUT") {
+        ("NFO".to_owned(), raw.clone())
+    } else {
+        ("NSE".to_owned(), raw.clone())
+    };
+    if exch.is_empty() || sym.is_empty() {
+        return (StatusCode::BAD_REQUEST, "invalid symbol format").into_response();
+    }
+    let display = format!("{exch}:{sym}");
+    let kite = {
+        let Ok(guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        guard.kite.clone()
+    };
+
+    let disp_clone = display.clone();
+    let live_res = tokio::task::spawn_blocking(move || {
+        kite.market_quotes(&[disp_clone])
+    })
+    .await;
+
+    let (tick, is_synthetic) = match live_res {
+        Ok(Ok(map)) => {
+            if let Some(t) = map.get(&display).copied().or_else(|| map.values().next().copied()) {
+                (t, false)
+            } else {
+                let (tok, px) = KNOWN_SEARCH_CATALOG
+                    .iter()
+                    .find(|(_, e, s, _)| *e == exch && *s == sym)
+                    .map_or((900_001, 10_000_000), |&(t, _, _, p)| (t, p));
+                (synthetic_subscribe_tick(th_core::InstrumentToken(tok), px), true)
+            }
+        }
+        _ => {
+            let (tok, px) = KNOWN_SEARCH_CATALOG
+                .iter()
+                .find(|(_, e, s, _)| *e == exch && *s == sym)
+                .map_or((900_001, 10_000_000), |&(t, _, _, p)| (t, p));
+            (synthetic_subscribe_tick(th_core::InstrumentToken(tok), px), true)
+        }
+    };
+
+    if let Ok(mut guard) = state.engine.lock() {
+        guard.register_token_symbol(tick.instrument_token, &exch, &sym);
+        guard.ingest_tick(Some(&display), tick);
+    }
+    let _ = state.events_tx.send(
+        json!({
+            "type": "Tick",
+            "token": tick.instrument_token.0,
+            "last_price_e4": tick.last_price.raw()
+        })
+        .to_string(),
+    );
+    Json(json!({
+        "ok": true,
+        "instrument_token": tick.instrument_token.0,
+        "exchange": exch,
+        "symbol": sym,
+        "display": display,
+        "is_synthetic": is_synthetic
     }))
     .into_response()
 }

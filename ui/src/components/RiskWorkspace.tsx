@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import type { RiskFeedResponse } from '../types';
 import { formatLatencyNs, groupIndianInteger } from './Formatters';
 import {
@@ -17,15 +17,44 @@ interface RiskWorkspaceProps {
   onFireTestOrder: () => Promise<void>;
 }
 
-type VerdictFilter = 'ALL' | 'ALLOWED' | 'BLOCKED';
+type VerdictFilter = 'ALL' | 'ALLOWED' | 'BLOCKED' | 'AGENT';
+type GuideTab = 'claude' | 'mcp' | 'proxy';
 
 const POLICIES = [
   'Live --confirm blocked',
+  'Config/Token read blocked',
   'Cross-zero sign-flip guard',
-  'Client ID deduplication',
   'Rate limit ≤ 9 ops/s',
   'WAL crash re-latch',
 ] as const;
+
+const GUIDE_TABS: { id: GuideTab; label: string }[] = [
+  { id: 'claude', label: 'Claude / Cursor (1-Paste)' },
+  { id: 'mcp', label: 'Local MCP (Zero-OAuth)' },
+  { id: 'proxy', label: 'Kite Proxy & OpenAlgo' },
+];
+
+const AGENT_SOURCES = new Set(['HOOK_GUARD', 'KITE_PROXY', 'MCP', 'OPENALGO']);
+
+function normalizeSource(raw?: string): string {
+  const s = (raw ?? 'UI').trim().toUpperCase();
+  return s || 'UI';
+}
+
+function sourceBadgeMeta(raw?: string): { label: string; className: string } {
+  switch (normalizeSource(raw)) {
+    case 'HOOK_GUARD':
+      return { label: 'HOOK', className: 'th-badge th-badge-info' };
+    case 'KITE_PROXY':
+      return { label: 'PROXY', className: 'th-badge th-badge-info' };
+    case 'MCP':
+      return { label: 'MCP', className: 'th-badge th-badge-mono' };
+    case 'OPENALGO':
+      return { label: 'OPENALGO', className: 'th-badge th-badge-mono' };
+    default:
+      return { label: 'UI', className: 'th-badge' };
+  }
+}
 
 export function RiskWorkspace({
   risk,
@@ -37,7 +66,9 @@ export function RiskWorkspace({
   const [query, setQuery] = useState('');
   const [firingTest, setFiringTest] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
+  const [guideTab, setGuideTab] = useState<GuideTab>('claude');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const guideTabRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   useEffect(() => {
     if (!guideOpen) return;
@@ -51,24 +82,39 @@ export function RiskWorkspace({
     return () => window.removeEventListener('keydown', onKey);
   }, [guideOpen]);
 
+  const handleGuideTabKeyDown = (idx: number, e: ReactKeyboardEvent<HTMLButtonElement>) => {
+    let nextIdx: number | null = null;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % GUIDE_TABS.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + GUIDE_TABS.length) % GUIDE_TABS.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = GUIDE_TABS.length - 1;
+    if (nextIdx === null) return;
+    e.preventDefault();
+    setGuideTab(GUIDE_TABS[nextIdx].id);
+    guideTabRefs.current[nextIdx]?.focus();
+  };
+
   const openAlgoUrl = `${window.location.origin}/api/v1`;
-  const mcpCmd = 'tapehelm mcp config';
-  const pySnippet = `import requests
-resp = requests.post(
-    "${openAlgoUrl}/placeorder",
-    json={
-        "apikey": "<SESSION_TOKEN>",
-        "strategy": "orb_v1",
-        "symbol": "INFY",
-        "exchange": "NSE",
-        "action": "BUY",
-        "pricetype": "MARKET",
-        "product": "MIS",
-        "quantity": "1",
+  const agentInstallCmd = 'tapehelm agent install --target claude';
+  const agentPrompt = `Set up Tapehelm as my local safety firewall and L2 paper sandbox for Zerodha kite-cli:
+1. Install tapehelm via install.ps1 (Windows) or install.sh (macOS/Linux).
+2. Preview: tapehelm agent install --target claude --dry-run (then install on confirm).
+3. Register zero-OAuth stdio MCP from: tapehelm mcp config
+4. Self-test: tapehelm hook check --command "kite orders place --symbol INFY --qty 10 --confirm" (must exit 2).`;
+  const mcpJsonConfig = JSON.stringify(
+    {
+      mcpServers: {
+        tapehelm: {
+          command: 'tapehelm',
+          args: ['mcp', 'serve', '--mode', 'paper-only'],
+        },
+      },
     },
-    timeout=2,
-)
-print(resp.json())`;
+    null,
+    2,
+  );
+  const kiteProxyCmd =
+    'tapehelm kite orders place --exchange NSE --tradingsymbol INFY --transaction-type BUY --quantity 10 --json';
 
   const copySnippet = async (key: string, value: string) => {
     try {
@@ -88,21 +134,26 @@ print(resp.json())`;
   const counts = useMemo(() => {
     let allowed = 0;
     let blocked = 0;
+    let agent = 0;
     for (const ev of events) {
       if (ev.verdict === 'ALLOWED') allowed += 1;
       else blocked += 1;
+      if (AGENT_SOURCES.has(normalizeSource(ev.source))) agent += 1;
     }
-    return { total: events.length, allowed, blocked };
+    return { total: events.length, allowed, blocked, agent };
   }, [events]);
 
   const filteredEvents = useMemo(() => {
     const q = query.trim().toLowerCase();
     return events.filter((ev) => {
-      if (filter !== 'ALL' && ev.verdict !== filter) return false;
+      const src = normalizeSource(ev.source);
+      if (filter === 'AGENT' && !AGENT_SOURCES.has(src)) return false;
+      if ((filter === 'ALLOWED' || filter === 'BLOCKED') && ev.verdict !== filter) return false;
       if (!q) return true;
       return (
         ev.symbol.toLowerCase().includes(q) ||
         ev.client_order_id.toLowerCase().includes(q) ||
+        src.toLowerCase().includes(q) ||
         (ev.rule ?? '').toLowerCase().includes(q) ||
         (ev.reason ?? '').toLowerCase().includes(q)
       );
@@ -148,7 +199,7 @@ print(resp.json())`;
               <div className="text-[12px] mt-0.5" style={{ color: 'var(--text-secondary)' }}>
                 {latched
                   ? 'Persisted to WAL across restarts. Risk-increasing orders are blocked.'
-                  : 'All 6 pre-trade gates actively guarding UI, OpenAlgo, and MCP orders.'}
+                  : 'All 6 pre-trade gates actively guarding UI, OpenAlgo, MCP, and agent hooks.'}
               </div>
             </div>
           </div>
@@ -247,7 +298,7 @@ print(resp.json())`;
         ))}
       </div>
 
-      {/* Filterable Evaluated Order Feed */}
+      {/* Filterable Evaluated Order & Agent Firewall Feed */}
       <section className="th-panel">
         <div className="th-panel-header">
           <div className="flex items-center gap-3 flex-wrap">
@@ -258,6 +309,7 @@ print(resp.json())`;
                   ['ALL', `All (${counts.total})`],
                   ['ALLOWED', `Allowed (${counts.allowed})`],
                   ['BLOCKED', `Blocked (${counts.blocked})`],
+                  ['AGENT', `Agent (${counts.agent})`],
                 ] as [VerdictFilter, string][]
               ).map(([id, label]) => (
                 <button
@@ -288,7 +340,7 @@ print(resp.json())`;
               aria-label="Filter risk events by symbol, rule, or client order ID"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Filter symbol, rule, or ID…"
+              placeholder="Filter symbol, source, rule…"
               className="th-input !h-[30px] !w-[220px] max-w-full"
             />
           </div>
@@ -309,8 +361,8 @@ print(resp.json())`;
                     className="text-[12px] max-w-md text-center leading-relaxed"
                     style={{ color: 'var(--text-secondary)' }}
                   >
-                    Route orders from the L2 ticket, an OpenAlgo strategy, or an AI MCP client to
-                    measure microsecond firewall checks in real time.
+                    Route orders from the L2 ticket, an OpenAlgo strategy, Claude/Cursor hooks, or
+                    the local MCP server to verify firewall checks in real time.
                   </div>
                   <div className="flex items-center justify-center gap-2 pt-1 flex-wrap">
                     <button
@@ -366,6 +418,7 @@ print(resp.json())`;
             <table className="th-table">
               <thead>
                 <tr>
+                  <th>Source</th>
                   <th>Client Order ID</th>
                   <th>Symbol</th>
                   <th>Verdict</th>
@@ -377,8 +430,12 @@ print(resp.json())`;
               <tbody>
                 {filteredEvents.map((ev, i) => {
                   const allowed = ev.verdict === 'ALLOWED';
+                  const badge = sourceBadgeMeta(ev.source);
                   return (
                     <tr key={`${ev.ts_ns}-${ev.client_order_id}-${i}`}>
+                      <td>
+                        <span className={badge.className}>{badge.label}</span>
+                      </td>
                       <td className="font-mono-num" style={{ color: 'var(--text-secondary)' }}>
                         {ev.client_order_id}
                       </td>
@@ -412,7 +469,7 @@ print(resp.json())`;
         </div>
       </section>
 
-      {/* Accessible Connect Bot / MCP Modal */}
+      {/* Accessible 3-Tab Agent Firewall / MCP / Proxy Setup Modal */}
       {guideOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4"
@@ -427,7 +484,7 @@ print(resp.json())`;
             role="dialog"
             aria-modal="true"
             aria-labelledby="bot-guide-title"
-            className="th-panel w-full max-w-lg p-5 flex flex-col gap-3.5 shadow-2xl"
+            className="th-panel w-full max-w-xl p-5 flex flex-col gap-3.5 shadow-2xl"
             style={{
               background: 'var(--bg-panel)',
               borderColor: 'var(--border-strong)',
@@ -454,89 +511,223 @@ print(resp.json())`;
               </button>
             </div>
 
-            <p className="m-0 text-[12.5px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-              Every external order flows through the exact same synchronous 6-gate RiskKernel,
-              5-level L2 paper matcher, and CRC32 WAL — live <code className="font-mono-num">--confirm</code>{' '}
-              is physically blocked.
-            </p>
-
-            <div className="flex flex-col gap-1.5">
-              <div className="flex items-center justify-between text-[12px]">
-                <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
-                  OpenAlgo v1 Base URL (<code className="font-mono-num">--compat openalgo-v1</code>)
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void copySnippet('url', openAlgoUrl)}
-                  className="th-chip-btn !h-[24px] !px-2 text-[11.5px]"
-                >
-                  {copiedKey === 'url' ? <IconCheck size={12} /> : <IconCopy size={12} />}
-                  <span>{copiedKey === 'url' ? 'Copied' : 'Copy URL'}</span>
-                </button>
-              </div>
-              <pre
-                className="m-0 p-2.5 rounded-md font-mono-num text-[12px] overflow-x-auto border"
-                style={{
-                  background: 'var(--bg-elevated)',
-                  borderColor: 'var(--border-hairline)',
-                  color: 'var(--text-primary)',
-                }}
-              >
-                {openAlgoUrl}
-              </pre>
+            <div
+              className="th-nav-tabs w-full flex-wrap"
+              role="tablist"
+              aria-label="Setup guides"
+            >
+              {GUIDE_TABS.map((t, idx) => {
+                const selected = guideTab === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    ref={(el) => {
+                      guideTabRefs.current[idx] = el;
+                    }}
+                    id={`guide-tab-${t.id}`}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    aria-controls={`guide-panel-${t.id}`}
+                    tabIndex={selected ? 0 : -1}
+                    onClick={() => setGuideTab(t.id)}
+                    onKeyDown={(e) => handleGuideTabKeyDown(idx, e)}
+                    className="th-nav-tab !py-1.5 !px-2.5 text-[12px]"
+                  >
+                    {t.label}
+                  </button>
+                );
+              })}
             </div>
 
-            <div className="flex flex-col gap-1.5">
-              <div className="flex items-center justify-between text-[12px]">
-                <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
-                  Claude Code / Cursor / Codex Read-Only MCP Config
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void copySnippet('mcp', mcpCmd)}
-                  className="th-chip-btn !h-[24px] !px-2 text-[11.5px]"
-                >
-                  {copiedKey === 'mcp' ? <IconCheck size={12} /> : <IconCopy size={12} />}
-                  <span>{copiedKey === 'mcp' ? 'Copied' : 'Copy Command'}</span>
-                </button>
-              </div>
-              <pre
-                className="m-0 p-2.5 rounded-md font-mono-num text-[12px] overflow-x-auto border"
-                style={{
-                  background: 'var(--bg-elevated)',
-                  borderColor: 'var(--border-hairline)',
-                  color: 'var(--text-primary)',
-                }}
+            {guideTab === 'claude' && (
+              <div
+                id="guide-panel-claude"
+                role="tabpanel"
+                aria-labelledby="guide-tab-claude"
+                className="flex flex-col gap-3"
               >
-                {mcpCmd}
-              </pre>
-            </div>
+                <p
+                  className="m-0 text-[12.5px] leading-relaxed"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  Install the OS-level <code className="font-mono-num">PreToolUse</code> hook to
+                  block direct <code className="font-mono-num">kite --confirm</code>, live orders,
+                  and <code className="font-mono-num">config.json</code> reads across Claude Code
+                  and Cursor.
+                </p>
 
-            <div className="flex flex-col gap-1.5">
-              <div className="flex items-center justify-between text-[12px]">
-                <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
-                  Python Bot Order Test
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void copySnippet('py', pySnippet)}
-                  className="th-chip-btn !h-[24px] !px-2 text-[11.5px]"
-                >
-                  {copiedKey === 'py' ? <IconCheck size={12} /> : <IconCopy size={12} />}
-                  <span>{copiedKey === 'py' ? 'Copied' : 'Copy Python'}</span>
-                </button>
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between text-[12px]">
+                    <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                      1-Command Hook Installer
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void copySnippet('install', agentInstallCmd)}
+                      className="th-chip-btn !h-[24px] !px-2 text-[11.5px]"
+                    >
+                      {copiedKey === 'install' ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                      <span>{copiedKey === 'install' ? 'Copied' : 'Copy Command'}</span>
+                    </button>
+                  </div>
+                  <pre
+                    className="m-0 p-2.5 rounded-md font-mono-num text-[12px] overflow-x-auto border"
+                    style={{
+                      background: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-hairline)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    {agentInstallCmd}
+                  </pre>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between text-[12px]">
+                    <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                      1-Paste Onboarding Prompt (<code className="font-mono-num">skills/prompt.md</code>)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void copySnippet('prompt', agentPrompt)}
+                      className="th-chip-btn !h-[24px] !px-2 text-[11.5px]"
+                    >
+                      {copiedKey === 'prompt' ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                      <span>{copiedKey === 'prompt' ? 'Copied' : 'Copy Prompt'}</span>
+                    </button>
+                  </div>
+                  <pre
+                    className="m-0 p-2.5 rounded-md font-mono-num text-[11.5px] leading-snug whitespace-pre-wrap overflow-x-auto border"
+                    style={{
+                      background: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-hairline)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    {agentPrompt}
+                  </pre>
+                </div>
               </div>
-              <pre
-                className="m-0 p-2.5 rounded-md font-mono-num text-[11.5px] leading-snug overflow-x-auto border"
-                style={{
-                  background: 'var(--bg-elevated)',
-                  borderColor: 'var(--border-hairline)',
-                  color: 'var(--text-primary)',
-                }}
+            )}
+
+            {guideTab === 'mcp' && (
+              <div
+                id="guide-panel-mcp"
+                role="tabpanel"
+                aria-labelledby="guide-tab-mcp"
+                className="flex flex-col gap-3"
               >
-                {pySnippet}
-              </pre>
-            </div>
+                <p
+                  className="m-0 text-[12.5px] leading-relaxed"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  Zero-OAuth local stdio MCP exposing <code className="font-mono-num">get_quote</code>,{' '}
+                  <code className="font-mono-num">get_gex_regime</code>,{' '}
+                  <code className="font-mono-num">get_portfolio</code>,{' '}
+                  <code className="font-mono-num">check_risk_status</code>,{' '}
+                  <code className="font-mono-num">paper_place_order</code>, and{' '}
+                  <code className="font-mono-num">audit_tradebook</code>.
+                </p>
+
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between text-[12px]">
+                    <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                      Claude Code / Cursor JSON Config
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void copySnippet('mcp', mcpJsonConfig)}
+                      className="th-chip-btn !h-[24px] !px-2 text-[11.5px]"
+                    >
+                      {copiedKey === 'mcp' ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                      <span>{copiedKey === 'mcp' ? 'Copied' : 'Copy JSON'}</span>
+                    </button>
+                  </div>
+                  <pre
+                    className="m-0 p-2.5 rounded-md font-mono-num text-[11.5px] leading-snug overflow-x-auto border"
+                    style={{
+                      background: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-hairline)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    {mcpJsonConfig}
+                  </pre>
+                </div>
+              </div>
+            )}
+
+            {guideTab === 'proxy' && (
+              <div
+                id="guide-panel-proxy"
+                role="tabpanel"
+                aria-labelledby="guide-tab-proxy"
+                className="flex flex-col gap-3"
+              >
+                <p
+                  className="m-0 text-[12.5px] leading-relaxed"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  Transparent <code className="font-mono-num">kite</code> sandbox proxy forwards
+                  read-only calls and intercepts all writes or{' '}
+                  <code className="font-mono-num">--confirm</code> locally. OpenAlgo bots can point
+                  straight at the loopback shim.
+                </p>
+
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between text-[12px]">
+                    <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                      Transparent Kite Sandbox Proxy
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void copySnippet('proxy', kiteProxyCmd)}
+                      className="th-chip-btn !h-[24px] !px-2 text-[11.5px]"
+                    >
+                      {copiedKey === 'proxy' ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                      <span>{copiedKey === 'proxy' ? 'Copied' : 'Copy Command'}</span>
+                    </button>
+                  </div>
+                  <pre
+                    className="m-0 p-2.5 rounded-md font-mono-num text-[11.5px] leading-snug whitespace-pre-wrap overflow-x-auto border"
+                    style={{
+                      background: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-hairline)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    {kiteProxyCmd}
+                  </pre>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between text-[12px]">
+                    <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                      OpenAlgo v1 Base URL (<code className="font-mono-num">--compat openalgo-v1</code>)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void copySnippet('url', openAlgoUrl)}
+                      className="th-chip-btn !h-[24px] !px-2 text-[11.5px]"
+                    >
+                      {copiedKey === 'url' ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                      <span>{copiedKey === 'url' ? 'Copied' : 'Copy URL'}</span>
+                    </button>
+                  </div>
+                  <pre
+                    className="m-0 p-2.5 rounded-md font-mono-num text-[12px] overflow-x-auto border"
+                    style={{
+                      background: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-hairline)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    {openAlgoUrl}
+                  </pre>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

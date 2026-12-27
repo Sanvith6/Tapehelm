@@ -1864,6 +1864,7 @@ dependencies = [
  "th-core",
  "th-kite",
  "th-risk",
+ "th-store",
  "thiserror 2.0.24",
 ]
 

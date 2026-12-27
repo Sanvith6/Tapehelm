@@ -162,6 +162,49 @@ export function buildGexRegimeSummary(gex) {
   return `Short Gamma (${netCompact}): Net dealer exposure is short gamma near ${flip} Flip — watch for wider swings${bounds}.`;
 }
 
+/**
+ * Pure data builder for the 1200x630 local Proof Card PNG exporter.
+ * Supports privacy masking (`maskRupees`) replacing rupee amounts with percentages / `₹•••`.
+ */
+export function buildProofCardData(audit, brokerLabel = 'ZERODHA CONSOLE', maskRupees = false) {
+  if (!audit) return null;
+  const feePct = `${(Number(audit.fee_drag_bps ?? 0) / 100).toFixed(1)}% |Gross|`;
+  const winPct = `${(Number(audit.win_rate_bps ?? 0) / 100).toFixed(1)}%`;
+  const pf = (Number(audit.profit_factor_x100 ?? 0) / 100).toFixed(2);
+  const netPaise = Number(audit.net_pnl_paise ?? 0);
+  const feesPaise = Number(audit.total_fees_paise ?? 0);
+  const topRule = Array.isArray(audit.counterfactuals)
+    ? [...audit.counterfactuals].sort((a, b) => Number(b.delta_paise ?? 0) - Number(a.delta_paise ?? 0))[0] ?? null
+    : null;
+
+  let topRuleText = 'No rule delta available';
+  if (topRule) {
+    const delta = Number(topRule.delta_paise ?? 0);
+    if (maskRupees) {
+      const denom = Math.max(1, Math.abs(netPaise));
+      const pct = Math.min(999, Math.round((Math.abs(delta) / denom) * 100));
+      topRuleText = `${delta >= 0 ? '+' : '-'}${pct}% drawdown delta via ${topRule.rule}`;
+    } else {
+      topRuleText = `${formatInrPaise(delta, true)} Saved with ${topRule.rule}`;
+    }
+  }
+
+  return {
+    title: 'TAPEHELM · TRADEBOOK AUTOPSY',
+    broker: brokerLabel,
+    masked: Boolean(maskRupees),
+    netValue: maskRupees ? '₹•••' : formatInrPaise(netPaise, true),
+    netPositive: netPaise >= 0,
+    feeValue: maskRupees ? feePct : `${formatInrPaise(feesPaise)} (${feePct})`,
+    winRateValue: `${winPct} · PF ${pf}`,
+    tiltValue: `${Number(audit.revenge_trades ?? 0)} Revenge (${Number(audit.size_up_trades ?? 0)} size-ups)`,
+    topRuleText,
+    footer: '100% local · Zero cloud upload · github.com/Sanvith6/Tapehelm',
+    roundTrips: Number(audit.round_trip_count ?? 0),
+    fills: Number(audit.total_fills ?? 0),
+  };
+}
+
 /** Fixed-point e4 price formatter (15204500 -> "1520.45"). */
 export function formatE4(raw) {
   const neg = raw < 0;

@@ -556,6 +556,36 @@ export default function App() {
     pushToast('info', 'Limit Price Loaded', `₹${priceStr}`);
   };
 
+  const subscribeSymbol = async (display: string) => {
+    try {
+      const res = await apiFetch<{
+        instrument_token: number;
+        exchange: string;
+        symbol: string;
+        display: string;
+        is_synthetic: boolean;
+      }>('/api/market/subscribe', {
+        method: 'POST',
+        body: JSON.stringify({ symbol: display }),
+      });
+      const freshPaper = await apiFetch<PaperResponse>('/api/paper');
+      ticketEditedRef.current = false;
+      lastSyncedBookKeyRef.current = `${res.instrument_token}:${res.exchange}:${res.symbol}`;
+      setPaper(freshPaper);
+      setSelectedBookToken(res.instrument_token);
+      setSymbol(res.symbol);
+      setExchange(res.exchange);
+      pushToast(
+        'info',
+        res.is_synthetic ? 'Subscribed (Synthetic)' : 'Subscribed Live',
+        res.display,
+      );
+      void refreshCore().catch(() => undefined);
+    } catch (e) {
+      pushToast('error', 'Subscribe failed', e instanceof Error ? e.message : String(e));
+    }
+  };
+
   if (!token) {
     return (
       <div
@@ -646,6 +676,7 @@ export default function App() {
             onModifyOrder={modifyOpenOrder}
             onQuickFlattenPosition={quickFlattenPosition}
             onPickDepthPrice={handlePickDepthPrice}
+            onSubscribeSymbol={subscribeSymbol}
           />
         )}
 

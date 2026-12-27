@@ -159,13 +159,16 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
     expect(syncSnapshot!.legendLtp).toBe(syncSnapshot!.headerLtp);
     expect(syncSnapshot!.pillText).toBe(syncSnapshot!.headerLtp);
 
-    // Click first Ask depth row -> switches to Limit and populates Limit Price
-    const firstAskBtn = page.locator('.th-depth-grid > div').nth(1).locator('button.th-depth-row').first();
-    const askText = (await firstAskBtn.textContent()) ?? '';
-    const clickedPrice = askText.match(/([0-9]+\.[0-9]{2})/)?.[1];
+    // Click first Ask depth row atomically inside browser tick -> switches to Limit and populates live Limit Price
+    const clickedPrice = await page.evaluate(() => {
+      const btn = document.querySelectorAll('.th-depth-grid > div')[1]?.querySelector('button.th-depth-row');
+      if (!(btn instanceof HTMLElement)) return null;
+      const m = (btn.textContent ?? '').match(/([0-9]+\.[0-9]{2})/);
+      btn.click();
+      return m ? m[1] : null;
+    });
     expect(clickedPrice).toBeTruthy();
 
-    await firstAskBtn.click();
     await expect(page.locator('#ticket-limit')).toBeVisible();
     await expect(page.locator('#ticket-limit')).toHaveValue(clickedPrice!);
 
@@ -218,13 +221,21 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
     await expect(fillsPanel).toContainText('e2e market entry');
     await expect(fillsPanel).toContainText('₹20.00');
 
-    // Verify Positions tab & Flatten closes position back to 0
+    // Verify Positions tab shows Entry Thesis note & Flatten closes position back to 0
     await page.getByRole('tab', { name: /Positions/ }).click();
     const posPanel = page.locator('#blotter-panel-positions');
     await expect(posPanel).toContainText('LONG');
+    await expect(posPanel).toContainText('e2e market entry');
     await posPanel.getByRole('button', { name: 'Flatten' }).click();
     await expect(page.getByRole('tab', { name: /Positions\s*0/ })).toBeVisible();
     await expect(posPanel).toContainText('Flat book — 0 open positions');
+
+    // Verify in-browser Symbol Search popover subscribes NSE:RELIANCE
+    await page.getByRole('button', { name: 'Search symbols' }).click();
+    await page.getByLabel('Search symbol ticker').fill('RELIANCE');
+    await page.getByRole('button', { name: 'NSE:RELIANCE' }).click();
+    await expect(page.locator('#ticket-symbol')).toHaveValue('RELIANCE');
+    await expect(page.locator('#ticket-exchange')).toHaveValue('NSE');
 
     guard.assertZeroErrors();
   });
@@ -303,12 +314,16 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
       await expect(riskPanel.getByRole('button', { name: 'Connect Bot / MCP' })).toHaveCount(1);
       await expect(riskPanel.getByRole('button', { name: 'Fire Test Order' })).toBeVisible();
 
-      // Open Connect Bot / MCP modal -> verify live OpenAlgo /api/v1 URL & MCP snippet -> close
+      // Open 3-tab Connect Bot / MCP modal -> verify Claude/Cursor, Local MCP, Kite Proxy & OpenAlgo -> close
       await riskPanel.getByRole('button', { name: 'Connect Bot / MCP' }).click();
       const dialog = page.getByRole('dialog', { name: 'Connect Strategy Bot or AI MCP Agent' });
       await expect(dialog).toBeVisible();
+      await expect(dialog).toContainText('tapehelm agent install --target claude');
+      await dialog.getByRole('tab', { name: 'Local MCP (Zero-OAuth)' }).click();
+      await expect(dialog).toContainText('paper_place_order');
+      await dialog.getByRole('tab', { name: 'Kite Proxy & OpenAlgo' }).click();
       await expect(dialog).toContainText('/api/v1');
-      await expect(dialog).toContainText('tapehelm mcp config');
+      await expect(dialog).toContainText('tapehelm kite orders place');
       await page.keyboard.press('Escape');
       await expect(dialog).toBeHidden();
 
@@ -331,6 +346,32 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
       await expect(riskPanel).toContainText(/µs|ns|ms/);
       await expect(riskPanel.locator('table tbody')).toContainText('ALLOWED');
       await expect(riskPanel.getByRole('button', { name: 'Connect Bot / MCP' })).toHaveCount(1);
+
+      // Post HOOK_GUARD, KITE_PROXY, and MCP events via /api/risk/agent-event and verify Agent filter + badges
+      const [baseUrl, bearerTok] = freshSrv.authUrl.split('/#token=');
+      for (const [src, sym, rule] of [
+        ['HOOK_GUARD', 'KITE-CLI', 'LIVE_CONFIRM_BLOCKED'],
+        ['KITE_PROXY', 'INFY', null],
+        ['MCP', 'NIFTY26DECCE', null],
+      ] as const) {
+        const resp = await page.request.post(`${baseUrl}/api/risk/agent-event`, {
+          headers: { Authorization: `Bearer ${bearerTok}` },
+          data: {
+            source: src,
+            verdict: rule ? 'BLOCKED' : 'ALLOWED',
+            symbol: sym,
+            rule,
+            reason: `e2e ${src}`,
+            latency_ns: 1500,
+          },
+        });
+        expect(resp.ok()).toBe(true);
+      }
+      await riskPanel.getByRole('button', { name: /Agent \(3\)/ }).click();
+      await expect(riskPanel.locator('table tbody')).toContainText('HOOK');
+      await expect(riskPanel.locator('table tbody')).toContainText('PROXY');
+      await expect(riskPanel.locator('table tbody')).toContainText('MCP');
+      await riskPanel.getByRole('button', { name: /All \(/ }).click();
 
       // Flatten the 1-lot test position on L2 Shadow so position returns to 0
       await page.getByRole('tab', { name: 'L2 Shadow' }).click();
@@ -417,6 +458,19 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
     await fileInput.setInputFiles(FIXTURES.upstox);
     await expect(auditPanel).toContainText('UPSTOX');
     await expect(auditPanel).toContainText('₹28.86');
+
+    // Open local 1200x630 Proof Card exporter modal & toggle `Mask ₹`
+    await auditPanel.getByRole('button', { name: 'Export Proof Card' }).click();
+    const proofDialog = page.getByRole('dialog', {
+      name: 'Export Autopsy Proof Card (1200×630 PNG)',
+    });
+    await expect(proofDialog).toBeVisible();
+    await expect(proofDialog.locator('canvas')).toBeVisible();
+    const maskCheckbox = proofDialog.getByLabel(/Mask ₹/);
+    await maskCheckbox.check();
+    await expect(maskCheckbox).toBeChecked();
+    await page.keyboard.press('Escape');
+    await expect(proofDialog).toBeHidden();
 
     guard.assertZeroErrors();
   });

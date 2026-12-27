@@ -28,6 +28,13 @@ pub const KILL_SWITCH_RESET_PAPER_MARKER: &str = "KILL_SWITCH:RESET_PAPER";
 /// Legacy durable WAL `SessionMarker` note recognized during replay.
 pub const KILL_SWITCH_RESET_MARKER: &str = "KILL_SWITCH:RESET";
 
+fn default_risk_source() -> String {
+    "UI".to_owned()
+}
+
+/// Valid verdict source tags accepted by `RiskFeedEvent` and `/api/risk/agent-event`.
+pub const ALLOWED_RISK_SOURCES: &[&str] = &["UI", "OPENALGO", "MCP", "HOOK_GUARD", "KITE_PROXY"];
+
 /// Recorded risk evaluation verdict for the live AI Risk Kernel feed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RiskFeedEvent {
@@ -45,6 +52,9 @@ pub struct RiskFeedEvent {
     pub reason: Option<String>,
     /// Evaluation + dispatch latency in nanoseconds.
     pub latency_ns: u64,
+    /// Verdict origin tag (`"UI"`, `"OPENALGO"`, `"MCP"`, `"HOOK_GUARD"`, `"KITE_PROXY"`).
+    #[serde(default = "default_risk_source")]
+    pub source: String,
 }
 
 /// Recorded paper execution fill with itemized post-April 2026 fee breakdown.
@@ -132,6 +142,8 @@ pub struct ExtendedOrderMeta {
     pub trailing_offset: Option<Price>,
     /// Optional short operator note.
     pub note: Option<String>,
+    /// Optional verdict origin tag (defaults to `"UI"`).
+    pub source: Option<String>,
 }
 
 /// Callback interface installed in `tapehelm connect` (write-forwarding mode) to proxy
@@ -196,6 +208,8 @@ pub struct EngineState {
     pub token_symbols: BTreeMap<InstrumentToken, String>,
     /// Reverse mapping between symbol and token.
     pub symbol_tokens: BTreeMap<String, InstrumentToken>,
+    /// Latest opening entry thesis note per open position token.
+    pub position_theses: BTreeMap<InstrumentToken, String>,
     /// Whether `cached_audit` was preloaded from the bundled sample tradebook fixture.
     pub audit_is_sample: bool,
     /// Active resting paper orders (`LIMIT`, `SL`, `SL-M`, `TRAILING_SL`).
@@ -284,6 +298,7 @@ impl EngineState {
             token_to_symbol: std::collections::HashMap::new(),
             token_symbols: BTreeMap::new(),
             symbol_tokens: BTreeMap::new(),
+            position_theses: BTreeMap::new(),
             audit_is_sample: false,
             open_orders: Vec::new(),
             cancelled_orders: VecDeque::new(),
@@ -507,6 +522,7 @@ impl EngineState {
                     rule: Some(rule.clone()),
                     reason: Some(reason.clone()),
                     latency_ns: 0,
+                    source: "UI".to_owned(),
                 });
                 return Ok(serde_json::json!({
                     "status": "blocked",
@@ -734,6 +750,13 @@ impl EngineState {
         let latency_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.record_latency(latency_ns);
 
+        let verdict_source = meta
+            .source
+            .as_deref()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| ALLOWED_RISK_SOURCES.contains(&s.as_str()))
+            .unwrap_or_else(default_risk_source);
+
         if let RiskVerdict::Blocked { rule, reason } = verdict {
             self.push_risk_event(RiskFeedEvent {
                 ts_ns: now_ns,
@@ -743,6 +766,7 @@ impl EngineState {
                 rule: Some(rule.clone()),
                 reason: Some(reason.clone()),
                 latency_ns,
+                source: verdict_source,
             });
             return Ok(serde_json::json!({
                 "status": "blocked",
@@ -761,6 +785,7 @@ impl EngineState {
             rule: None,
             reason: None,
             latency_ns,
+            source: verdict_source,
         });
 
         let segment = infer_segment(&exchange, product, &symbol);
@@ -996,6 +1021,7 @@ impl EngineState {
                     rule: Some("DAILY_LOSS_KILL_SWITCH".to_owned()),
                     reason: Some("resting order cancelled while kill switch latched".to_owned()),
                     latency_ns: 0,
+                    source: "UI".to_owned(),
                 });
                 continue;
             }
@@ -1079,6 +1105,13 @@ impl EngineState {
         }
         self.token_symbols.insert(token, symbol.to_owned());
         self.symbol_tokens.insert(symbol.to_owned(), token);
+        if self.ledger.position(token).qty == 0 {
+            self.position_theses.remove(&token);
+        } else if let Some(ref thesis) = note {
+            if !thesis.trim().is_empty() {
+                self.position_theses.insert(token, thesis.clone());
+            }
+        }
 
         let _ = self.wal.append_at(
             ts_ns,
@@ -1113,6 +1146,20 @@ impl EngineState {
             let _ = self.recent_fills.pop_back();
         }
         Ok(())
+    }
+
+    /// Appends an external authenticated agent-firewall verdict (`HOOK_GUARD`, `KITE_PROXY`,
+    /// `MCP`, `OPENALGO`, or `UI`) to the live Risk Kernel feed.
+    pub fn record_agent_event(
+        &mut self,
+        mut ev: RiskFeedEvent,
+    ) -> RiskFeedEvent {
+        if ev.ts_ns == 0 {
+            ev.ts_ns = self.clock.now_ns();
+        }
+        self.record_latency(ev.latency_ns);
+        self.push_risk_event(ev.clone());
+        ev
     }
 
     fn record_latency(&mut self, ns: u64) {

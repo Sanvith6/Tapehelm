@@ -37,6 +37,14 @@ export interface PaperPosition {
   symbol: string;
   qty: number;
   avg_entry_price_e4: number;
+  thesis_note?: string | null;
+}
+
+export interface MarketSearchResult {
+  instrument_token: number;
+  exchange: string;
+  symbol: string;
+  display: string;
 }
 
 export interface OpenPaperOrder {
@@ -105,6 +113,7 @@ export interface RiskEvent {
   rule: string | null;
   reason: string | null;
   latency_ns: number;
+  source?: string;
 }
 
 export interface RiskFeedResponse {

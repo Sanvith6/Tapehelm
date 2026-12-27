@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { apiFetch } from '../api';
 import type { OpenPaperOrder, PaperResponse, UiOrderType } from '../types';
 import {
   computeDepthMetrics,
@@ -55,6 +56,7 @@ interface L2WorkspaceProps {
   ) => Promise<void>;
   onQuickFlattenPosition: (symbol: string, side: 'BUY' | 'SELL', absQty: number) => Promise<void>;
   onPickDepthPrice: (priceStr: string) => void;
+  onSubscribeSymbol: (symbol: string) => Promise<void>;
 }
 
 type BlotterTab = 'orders' | 'positions' | 'fills';
@@ -75,6 +77,31 @@ export function L2Workspace(props: L2WorkspaceProps) {
   const [editQty, setEditQty] = useState('');
   const [editLimit, setEditLimit] = useState('');
   const [editTrigger, setEditTrigger] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<
+    { instrument_token: number; exchange: string; symbol: string; display: string }[]
+  >([]);
+  const [searching, setSearching] = useState(false);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      setSearchResults([]);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setSearching(true);
+      void apiFetch<{
+        results: { instrument_token: number; exchange: string; symbol: string; display: string }[];
+      }>(`/api/market/search?q=${encodeURIComponent(trimmed)}`)
+        .then((res) => setSearchResults(res.results ?? []))
+        .catch(() => setSearchResults([]))
+        .finally(() => setSearching(false));
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [searchOpen, searchQuery]);
 
   const availableBooks = useMemo(() => {
     const ticks = paper?.ticks ?? [];
@@ -280,6 +307,69 @@ export function L2Workspace(props: L2WorkspaceProps) {
               ) : (
                 <span className="th-panel-title font-mono-num">{props.symbol}</span>
               )}
+              <div className="relative">
+                <button
+                  type="button"
+                  aria-label="Search symbols"
+                  aria-expanded={searchOpen}
+                  onClick={() => setSearchOpen((v) => !v)}
+                  className="th-chip-btn !h-[26px] !px-2 text-[11.5px]"
+                >
+                  Search
+                </button>
+                {searchOpen && (
+                  <div
+                    role="dialog"
+                    aria-label="Symbol search"
+                    className="absolute left-0 top-8 z-30 w-[230px] rounded-md border p-2 shadow-xl flex flex-col gap-1.5"
+                    style={{
+                      background: 'var(--bg-panel)',
+                      borderColor: 'var(--border-strong)',
+                    }}
+                  >
+                    <input
+                      aria-label="Search symbol ticker"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') {
+                          setSearchOpen(false);
+                        }
+                      }}
+                      placeholder="RELIANCE, TCS, SBIN…"
+                      className="th-input !h-[28px] !text-[12px]"
+                      autoFocus
+                    />
+                    <div className="flex flex-col gap-0.5 max-h-[180px] overflow-y-auto">
+                      {searching && (
+                        <div className="text-[11.5px] px-1.5 py-1" style={{ color: 'var(--text-muted)' }}>
+                          Searching…
+                        </div>
+                      )}
+                      {!searching && searchQuery.trim() && searchResults.length === 0 && (
+                        <div className="text-[11.5px] px-1.5 py-1" style={{ color: 'var(--text-muted)' }}>
+                          No matches found
+                        </div>
+                      )}
+                      {searchResults.map((r) => (
+                        <button
+                          key={r.display}
+                          type="button"
+                          onClick={async () => {
+                            await props.onSubscribeSymbol(r.display);
+                            setSearchOpen(false);
+                            setSearchQuery('');
+                          }}
+                          className="text-left px-2 py-1 rounded text-[12px] font-mono-num border-0 bg-transparent cursor-pointer hover:opacity-90"
+                          style={{ color: 'var(--text-primary)' }}
+                        >
+                          {r.display}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
               {chart && (
                 <span
                   className={`th-badge th-badge-mono ${
@@ -512,7 +602,7 @@ export function L2Workspace(props: L2WorkspaceProps) {
                   <strong className="font-mono-num" style={{ color: 'var(--text-primary)' }}>
                     {formatPriceE4Inr(activeTick.last_price)}
                   </strong>
-                  . Live 5-level depth streams 09:15–15:30 IST, or restart with{' '}
+                  . Live 5-level depth streams 09:15–15:30 IST EQ · 09:15–15:45 IST NFO, or restart with{' '}
                   <code className="font-mono-num" style={{ color: 'var(--text-primary)' }}>
                     --demo-replay
                   </code>{' '}
@@ -1231,6 +1321,7 @@ export function L2Workspace(props: L2WorkspaceProps) {
                         <td
                           className="max-w-[220px] truncate"
                           style={{ color: 'var(--text-secondary)' }}
+                          title={o.note || undefined}
                         >
                           {o.note || '—'}
                         </td>
@@ -1318,6 +1409,7 @@ export function L2Workspace(props: L2WorkspaceProps) {
                     <th className="num">Avg Entry ₹</th>
                     <th className="num">Mark LTP ₹</th>
                     <th className="num">Unrealized MTM</th>
+                    <th>Entry Thesis</th>
                     <th className="num">Action</th>
                   </tr>
                 </thead>
@@ -1345,6 +1437,13 @@ export function L2Workspace(props: L2WorkspaceProps) {
                           style={{ color: mtmPaise >= 0 ? 'var(--bid-fg)' : 'var(--ask-fg)' }}
                         >
                           {formatInrPaise(mtmPaise, true)}
+                        </td>
+                        <td
+                          className="max-w-[200px] truncate text-[12px]"
+                          style={{ color: 'var(--text-secondary)' }}
+                          title={pos.thesis_note || undefined}
+                        >
+                          {pos.thesis_note || '—'}
                         </td>
                         <td className="num">
                           <button
@@ -1431,6 +1530,7 @@ export function L2Workspace(props: L2WorkspaceProps) {
                         <td
                           className="max-w-[200px] truncate"
                           style={{ color: 'var(--text-secondary)' }}
+                          title={f.note || undefined}
                         >
                           {f.note || '—'}
                         </td>
