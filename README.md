@@ -69,6 +69,12 @@ curl -fsSL https://raw.githubusercontent.com/Sanvith6/Tapehelm/main/scripts/inst
 irm https://raw.githubusercontent.com/Sanvith6/Tapehelm/main/scripts/install.ps1 | iex
 ```
 
+Verify GitHub build provenance on any release archive:
+
+```sh
+gh attestation verify tapehelm-*.tar.gz --repo Sanvith6/Tapehelm
+```
+
 ### Build from Source
 
 ```sh

@@ -16,6 +16,33 @@ export interface HealthResponse {
   };
 }
 
+export interface KiteHoldingSummary {
+  symbol: string;
+  exchange: string;
+  total_qty: number;
+  cnc_qty: number;
+  mtf_qty: number;
+  avg_paise: number;
+  ltp_paise: number;
+  pnl_paise: number;
+}
+
+export interface KiteAccountResponse {
+  authenticated: boolean;
+  demo_replay: boolean;
+  fetched_at_utc_ms: number;
+  stale: boolean;
+  error: string | null;
+  available_margin_paise: number;
+  used_margin_paise: number;
+  holdings_count: number;
+  holdings_invested_paise: number;
+  holdings_current_paise: number;
+  holdings_pnl_paise: number;
+  open_orders_count: number;
+  top_holdings: KiteHoldingSummary[];
+}
+
 export interface DepthLevel {
   price: number;
   quantity: number;

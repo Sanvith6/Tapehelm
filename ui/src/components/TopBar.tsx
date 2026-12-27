@@ -33,10 +33,10 @@ interface TopBarProps {
 }
 
 const NAV_ITEMS: { id: WorkspaceTab; label: string; keyHint: string }[] = [
-  { id: 'l2', label: 'L2 Shadow', keyHint: '1' },
-  { id: 'gex', label: 'Greeks & GEX', keyHint: '2' },
-  { id: 'risk', label: 'Risk Kernel', keyHint: '3' },
-  { id: 'audit', label: 'Autopsy', keyHint: '4' },
+  { id: 'l2', label: 'Paper Sandbox', keyHint: '1' },
+  { id: 'gex', label: 'Options GEX', keyHint: '2' },
+  { id: 'risk', label: 'AI Firewall', keyHint: '3' },
+  { id: 'audit', label: 'Tradebook Audit', keyHint: '4' },
 ];
 
 export function TopBar({
@@ -218,8 +218,12 @@ export function TopBar({
               {feedLabel}
             </span>
             <span style={{ color: 'var(--border-strong)' }}>·</span>
-            <span className="font-mono-num" style={{ color: 'var(--text-muted)' }}>
-              WAL #{groupIndianInteger(health?.wal_seq ?? 0)}
+            <span
+              className="font-mono-num"
+              style={{ color: 'var(--text-muted)' }}
+              title="Append-only crash-safe audit journal frames"
+            >
+              Log #{groupIndianInteger(health?.wal_seq ?? 0)}
             </span>
           </div>
 

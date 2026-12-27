@@ -468,6 +468,50 @@ fn inspect_command_recursive(command: &str, depth: u8) -> GuardDecision {
     }
 }
 
+/// Evaluates SEBI 2026 retail algo pre-flight rules on automated/agent orders (`PROXY` / `OPENALGO`).
+///
+/// - Rejects naked `MARKET` orders when `market_protection` is missing or `0`. Note that
+///   `market_protection == Some(-1)` (exchange auto protection) and `Some(1..=100)` pass.
+/// - Rejects `IOC` validity on commodity exchanges (`MCX`, `NCDEX`, `BCO`).
+#[must_use]
+pub fn check_sebi_algo_preflight(
+    enabled: bool,
+    exchange: &str,
+    order_type: &str,
+    validity: Option<&str>,
+    market_protection: Option<i64>,
+) -> Option<GuardDecision> {
+    if !enabled {
+        return None;
+    }
+    let exch = exchange.trim().to_ascii_uppercase();
+    let otype = order_type.trim().to_ascii_uppercase();
+    let val_upper = validity.map(|v| v.trim().to_ascii_uppercase());
+
+    if otype == "MARKET" {
+        let protected = matches!(market_protection, Some(-1) | Some(1..=100));
+        if !protected {
+            return Some(GuardDecision::Block {
+                rule: "SEBI_NAKED_MARKET_BLOCKED",
+                reason: "SEBI 2026 pre-flight guard blocked naked MARKET order without --market-protection. Use LIMIT or pass --market-protection -1 (auto) or 0.5-5% buffer.".to_owned(),
+            });
+        }
+    }
+
+    if matches!(val_upper.as_deref(), Some("IOC"))
+        && matches!(exch.as_str(), "MCX" | "NCDEX" | "BCO")
+    {
+        return Some(GuardDecision::Block {
+            rule: "SEBI_IOC_BLOCKED",
+            reason: format!(
+                "SEBI 2026 pre-flight guard blocked automated IOC order on commodity exchange {exch}. Use DAY validity instead."
+            ),
+        });
+    }
+
+    None
+}
+
 /// Inspects a shell command string for direct live `kite` mutations, `--confirm`,
 /// or Zerodha credential exfiltration attempts (pure Rust, zero shell execution).
 #[must_use]
@@ -531,5 +575,63 @@ mod tests {
             let dec = inspect_shell_command(cmd);
             assert!(!dec.is_blocked(), "expected ALLOW for: {cmd} (got {dec:?})");
         }
+    }
+
+    #[test]
+    fn sebi_algo_preflight_blocks_naked_market_and_commodity_ioc() {
+        // Naked MARKET blocked when missing or 0
+        let naked = check_sebi_algo_preflight(true, "NSE", "MARKET", Some("DAY"), None);
+        assert!(matches!(
+            naked,
+            Some(GuardDecision::Block {
+                rule: "SEBI_NAKED_MARKET_BLOCKED",
+                ..
+            })
+        ));
+        let zero_mp = check_sebi_algo_preflight(true, "NSE", "MARKET", None, Some(0));
+        assert!(matches!(
+            zero_mp,
+            Some(GuardDecision::Block {
+                rule: "SEBI_NAKED_MARKET_BLOCKED",
+                ..
+            })
+        ));
+
+        // Auto protection (-1) and positive buffer (1..=100) pass
+        assert_eq!(
+            check_sebi_algo_preflight(true, "NSE", "MARKET", Some("DAY"), Some(-1)),
+            None
+        );
+        assert_eq!(
+            check_sebi_algo_preflight(true, "NSE", "MARKET", Some("DAY"), Some(2)),
+            None
+        );
+        // LIMIT passes without --market-protection
+        assert_eq!(
+            check_sebi_algo_preflight(true, "NSE", "LIMIT", Some("DAY"), None),
+            None
+        );
+
+        // IOC on commodity exchanges blocked; IOC on NSE allowed
+        for exch in ["MCX", "NCDEX", "BCO"] {
+            let ioc = check_sebi_algo_preflight(true, exch, "LIMIT", Some("IOC"), None);
+            assert!(matches!(
+                ioc,
+                Some(GuardDecision::Block {
+                    rule: "SEBI_IOC_BLOCKED",
+                    ..
+                })
+            ));
+        }
+        assert_eq!(
+            check_sebi_algo_preflight(true, "NSE", "LIMIT", Some("IOC"), None),
+            None
+        );
+
+        // Disabled flag bypasses both checks
+        assert_eq!(
+            check_sebi_algo_preflight(false, "MCX", "MARKET", Some("IOC"), None),
+            None
+        );
     }
 }

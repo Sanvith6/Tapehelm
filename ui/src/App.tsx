@@ -12,6 +12,7 @@ import type {
   AuditReport,
   GexResponse,
   HealthResponse,
+  KiteAccountResponse,
   PaperResponse,
   RiskFeedResponse,
   UiOrderType,
@@ -32,6 +33,8 @@ export default function App() {
   const [wsConnected, setWsConnected] = useState(false);
 
   const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [kiteAccount, setKiteAccount] = useState<KiteAccountResponse | null>(null);
+  const [kiteAccountLoading, setKiteAccountLoading] = useState(false);
   const [paper, setPaper] = useState<PaperResponse | null>(null);
   const [risk, setRisk] = useState<RiskFeedResponse | null>(null);
   const [gex, setGex] = useState<GexResponse | null>(null);
@@ -209,6 +212,18 @@ export default function App() {
     }
   }, []);
 
+  const refreshKiteAccount = useCallback(async (forceRefresh = false) => {
+    setKiteAccountLoading(true);
+    try {
+      const qs = forceRefresh ? '?refresh=1' : '';
+      setKiteAccount(await apiFetch<KiteAccountResponse>(`/api/kite/account${qs}`));
+    } catch {
+      // Keep existing snapshot quietly if transient refresh fails.
+    } finally {
+      setKiteAccountLoading(false);
+    }
+  }, []);
+
   const refreshAudit = useCallback(async () => {
     try {
       setAudit(await apiFetch<AuditReport>('/api/audit'));
@@ -224,6 +239,7 @@ export default function App() {
     });
     void refreshGex();
     void refreshAudit();
+    void refreshKiteAccount(false);
 
     let unmounted = false;
     let ws: WebSocket | null = null;
@@ -266,7 +282,7 @@ export default function App() {
       ws?.close();
       window.clearInterval(pollTimer);
     };
-  }, [token, refreshCore, refreshGex, refreshAudit, pushToast]);
+  }, [token, refreshCore, refreshGex, refreshAudit, refreshKiteAccount, pushToast]);
 
   // Resolve active L2 book instrument and auto-sync Order Ticket Symbol + Exchange
   // whenever the active book loads or switches (unless user manually edited the ticket).
@@ -655,6 +671,9 @@ export default function App() {
         {tab === 'l2' && (
           <L2Workspace
             paper={paper}
+            kiteAccount={kiteAccount}
+            kiteAccountLoading={kiteAccountLoading}
+            onRefreshKiteAccount={() => refreshKiteAccount(true)}
             selectedBookToken={selectedBookToken}
             onSelectBookToken={handleSelectBookToken}
             priceHistory={priceHistory}

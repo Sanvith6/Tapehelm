@@ -156,6 +156,8 @@ fn kite_proxy_intercepts_confirm_and_writes_without_spawning_mock_kite() {
             "INFY",
             "--qty",
             "10",
+            "--market-protection",
+            "-1",
             "--confirm",
         ])
         .output()
@@ -495,6 +497,8 @@ async fn console_discovery_auto_streams_hook_and_proxy_without_token_env_or_leak
             "INFY",
             "--qty",
             "10",
+            "--market-protection",
+            "-1",
             "--confirm",
         ])
         .output()
@@ -630,6 +634,8 @@ async fn kite_proxy_routes_through_live_console_kill_switch_and_ledger() {
             "10",
             "--order-type",
             "MARKET",
+            "--market-protection",
+            "-1",
             "--confirm",
             "--json",
         ])
@@ -672,6 +678,8 @@ async fn kite_proxy_routes_through_live_console_kill_switch_and_ledger() {
             "10",
             "--order-type",
             "MARKET",
+            "--market-protection",
+            "-1",
             "--confirm",
             "--json",
         ])
@@ -904,4 +912,56 @@ async fn kite_proxy_empty_depth_limit_order_parks_and_cancels_by_positional_id()
     assert_eq!(paper_after["open_orders"].as_array().unwrap().len(), 0);
 
     server_task.abort();
+}
+
+#[test]
+fn sebi_2026_preflight_blocks_naked_market_and_commodity_ioc() {
+    let bin = find_bin("tapehelm", "th-cli");
+    let mk = find_bin("mock-kite", "th-mock-kite");
+    let tmp = TempDir::new().unwrap();
+    let missing_console = tmp.path().join("nonexistent_console.json");
+
+    let run = |args: &[&str]| -> Value {
+        let out = Command::new(&bin)
+            .env("TAPEHELM_KITE_BIN", &mk)
+            .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+            .env("TAPEHELM_CONSOLE_FILE", &missing_console)
+            .env_remove("TAPEHELM_TOKEN")
+            .env_remove("TAPEHELM_CONSOLE_URL")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    // 1. Naked MARKET without --market-protection -> BLOCKED (SEBI_NAKED_MARKET_BLOCKED)
+    let naked = run(&[
+        "kite", "orders", "place", "--symbol", "INFY", "--exchange", "NSE", "--side", "BUY",
+        "--qty", "10", "--order-type", "MARKET", "--confirm", "--json",
+    ]);
+    assert_eq!(naked["verdict"], "BLOCKED", "got {naked}");
+    assert_eq!(naked["rule"], "SEBI_NAKED_MARKET_BLOCKED", "got {naked}");
+    assert_eq!(naked["fees_paise"], 0);
+
+    // 2. MARKET with --market-protection -1 -> ALLOWED into PAPER_SANDBOX_INTERCEPT
+    let protected = run(&[
+        "kite", "orders", "place", "--symbol", "INFY", "--exchange", "NSE", "--side", "BUY",
+        "--qty", "10", "--order-type", "MARKET", "--market-protection", "-1", "--confirm", "--json",
+    ]);
+    assert_eq!(protected["verdict"], "ALLOWED", "got {protected}");
+    assert_eq!(protected["rule"], "PAPER_SANDBOX_INTERCEPT", "got {protected}");
+    assert!(protected["fees_paise"].as_i64().unwrap() > 0);
+
+    // 3. IOC on commodity exchanges (MCX, NCDEX) -> BLOCKED (SEBI_IOC_BLOCKED)
+    for exch in ["MCX", "NCDEX"] {
+        let ioc = run(&[
+            "kite", "orders", "place", "--symbol", "GOLD", "--exchange", exch, "--side", "BUY",
+            "--qty", "1", "--order-type", "LIMIT", "--price", "75000", "--validity", "IOC",
+            "--json",
+        ]);
+        assert_eq!(ioc["verdict"], "BLOCKED", "exch={exch} got {ioc}");
+        assert_eq!(ioc["rule"], "SEBI_IOC_BLOCKED", "exch={exch} got {ioc}");
+        assert_eq!(ioc["fees_paise"], 0);
+    }
 }

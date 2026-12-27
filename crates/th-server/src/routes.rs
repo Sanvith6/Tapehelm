@@ -29,6 +29,7 @@ struct UiAssets;
 pub fn build_router_with_compat(state: AppState, compat_v1: Option<Router>) -> Router {
     let api = Router::new()
         .route("/health", get(api_health))
+        .route("/kite/account", get(api_kite_account))
         .route("/paper", get(api_paper))
         .route("/paper/order", post(api_paper_order))
         .route("/paper/proxy-order", post(api_paper_proxy_order))
@@ -188,6 +189,86 @@ async fn api_health(State(state): State<AppState>) -> Response {
         }
     }))
     .into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KiteAccountQuery {
+    refresh: Option<String>,
+}
+
+const KITE_ACCOUNT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+const KITE_ACCOUNT_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
+async fn api_kite_account(
+    State(state): State<AppState>,
+    Query(query): Query<KiteAccountQuery>,
+) -> Response {
+    let force_refresh = matches!(
+        query.refresh.as_deref().map(str::trim),
+        Some("1" | "true" | "yes")
+    );
+    let (kite, demo_replay, cached) = {
+        let Ok(guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        (
+            guard.kite.clone(),
+            guard.demo_replay,
+            guard.kite_account_cache.clone(),
+        )
+    };
+
+    if demo_replay {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0_i64, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        return Json(th_kite::KiteAccountSnapshot::disconnected(
+            true,
+            None,
+            now_ms,
+        ))
+        .into_response();
+    }
+
+    if !force_refresh {
+        if let Some((fetched_at, ref snap)) = cached {
+            if fetched_at.elapsed() < KITE_ACCOUNT_CACHE_TTL {
+                return Json(snap).into_response();
+            }
+        }
+    }
+
+    let fetched = tokio::task::spawn_blocking(move || {
+        kite.account_snapshot(KITE_ACCOUNT_CMD_TIMEOUT)
+    })
+    .await;
+
+    let mut snap = match fetched {
+        Ok(s) => s,
+        Err(e) => {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0_i64, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+            th_kite::KiteAccountSnapshot::disconnected(false, Some(e.to_string()), now_ms)
+        }
+    };
+
+    // Preserve last authenticated snapshot marked `stale: true` if a refresh transiently fails.
+    if !snap.authenticated {
+        if let Some((_, prev)) = cached {
+            if prev.authenticated {
+                let mut stale = prev;
+                stale.stale = true;
+                stale.error = snap.error.take();
+                return Json(stale).into_response();
+            }
+        }
+    }
+
+    if let Ok(mut guard) = state.engine.lock() {
+        guard.kite_account_cache = Some((std::time::Instant::now(), snap.clone()));
+    }
+    Json(snap).into_response()
 }
 
 async fn api_paper(State(state): State<AppState>) -> Response {

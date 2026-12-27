@@ -14,8 +14,9 @@ use th_core::{
 };
 use th_kite::{parse_exchange, parse_product, parse_side, validate_param, KiteAdapter};
 use th_risk::{
-    inspect_file_path, inspect_shell_command, should_intercept_kite_args,
-    validate_readonly_kite_passthrough, GuardDecision, PortfolioSnapshot, RiskConfig, RiskKernel,
+    check_sebi_algo_preflight, inspect_file_path, inspect_shell_command,
+    should_intercept_kite_args, validate_readonly_kite_passthrough, GuardDecision,
+    PortfolioSnapshot, RiskConfig, RiskKernel,
 };
 use th_store::Warehouse;
 use th_wal::{SyncPolicy, WalWriter};
@@ -859,6 +860,48 @@ fn simulate_intercepted_kite_write_with_wal(
             "rule": "INVALID_PARAM",
             "reason": "invalid symbol or exchange parameter",
             "fees_paise": 0
+        });
+    }
+
+    // SEBI 2026 Retail Algo Pre-Flight Guard (enabled by default in RiskConfig).
+    // Runs before `parse_exchange` so commodity exchanges (`MCX`, `NCDEX`, `BCO`) with `IOC`
+    // return the exact `SEBI_IOC_BLOCKED` verdict instead of `INVALID_PARAM`.
+    let validity_raw = flags.get("validity").and_then(Value::as_str);
+    let default_risk_cfg = RiskConfig::default();
+    if let Some(GuardDecision::Block { rule, reason }) = check_sebi_algo_preflight(
+        default_risk_cfg.sebi_algo_guard,
+        exchange_raw,
+        &order_type_raw,
+        validity_raw,
+        market_protection,
+    ) {
+        let latency_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(0);
+        if send_telemetry {
+            send_console_agent_event(
+                explicit_console_url.as_deref(),
+                "KITE_PROXY",
+                "BLOCKED",
+                &symbol_clean,
+                Some(rule),
+                Some(&reason),
+                latency_ns,
+            );
+        }
+        return json!({
+            "paper": true,
+            "intercepted_by": "tapehelm",
+            "live_confirm_blocked": has_confirm,
+            "verdict": "BLOCKED",
+            "order_id": Value::Null,
+            "rule": rule,
+            "reason": reason,
+            "symbol": symbol_clean,
+            "exchange": exchange_raw.to_ascii_uppercase(),
+            "side": side_raw.to_ascii_uppercase(),
+            "order_type": order_type_raw,
+            "validity": validity_raw,
+            "fees_paise": 0,
+            "note": note_raw
         });
     }
 

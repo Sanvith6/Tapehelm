@@ -241,6 +241,26 @@ export function GexWorkspace({
         </div>
       </div>
 
+      {/* Compact Plain-English GEX Glossary */}
+      <div
+        className="px-3 py-1.5 rounded-md border flex items-center gap-x-4 gap-y-1 flex-wrap text-[12px]"
+        style={{
+          background: 'var(--bg-elevated)',
+          borderColor: 'var(--border-hairline)',
+          color: 'var(--text-secondary)',
+        }}
+      >
+        <span>
+          <strong style={{ color: 'var(--bid-fg)' }}>Call Wall</strong> (resistance ceiling)
+        </span>
+        <span>
+          <strong style={{ color: 'var(--ask-fg)' }}>Put Wall</strong> (support floor)
+        </span>
+        <span>
+          <strong style={{ color: 'var(--vwap-fg)' }}>Zero-Gamma Flip</strong> (calm vs. choppy boundary)
+        </span>
+      </div>
+
       {/* Plain-English Market Regime Takeaway Bar */}
       {regimeSummary && (
         <div

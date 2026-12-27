@@ -23,6 +23,7 @@ type GuideTab = 'claude' | 'mcp' | 'proxy';
 const POLICIES = [
   'Live --confirm blocked',
   'Config/Token read blocked',
+  'SEBI 2026 Market/IOC Guard',
   'Cross-zero sign-flip guard',
   'Rate limit ≤ 9 ops/s',
   'WAL crash re-latch',
@@ -203,7 +204,7 @@ export function RiskWorkspace({
                       risk?.kill_switch_latched_at_ms,
                       'Risk-increasing orders are blocked.',
                     )
-                  : 'All 6 pre-trade gates actively guarding UI, OpenAlgo, MCP, and agent hooks.'}
+                  : 'Blocking real kite --confirm orders, credential reads & SEBI algo violations.'}
               </div>
             </div>
           </div>
@@ -275,7 +276,7 @@ export function RiskWorkspace({
 
           <div className="th-kpi-card">
             <div className="th-kpi-label">
-              <span>Evaluated Intents</span>
+              <span>Checked Orders</span>
             </div>
             <div className="th-kpi-value">{groupIndianInteger(counts.total)}</div>
             <div className="th-kpi-sub font-mono-num">

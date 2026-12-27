@@ -142,7 +142,7 @@ export function AuditWorkspace({
                 className="th-badge th-badge-info"
                 title="Showing the bundled sample tradebook fixture. Upload your own Zerodha, Dhan, Fyers, or Upstox CSV on the right."
               >
-                Sample Tradebook — upload your CSV
+                Sample Tradebook (9 Demo Trades) — Upload Your Zerodha Console CSV
               </span>
             )
           )}

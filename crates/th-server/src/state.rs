@@ -313,6 +313,8 @@ pub struct EngineState {
     pub cached_gex: Option<ChainGexReport>,
     /// Cached forensic audit report.
     pub cached_audit: Option<AuditReport>,
+    /// TTL-cached strictly read-only `My Kite` account snapshot.
+    pub kite_account_cache: Option<(Instant, th_kite::KiteAccountSnapshot)>,
     /// Human-readable reason the kill switch is currently latched, if any.
     pub kill_switch_reason: Option<String>,
     /// UTC epoch milliseconds when the kill switch was latched, if recorded.
@@ -412,6 +414,7 @@ impl EngineState {
             latencies_ns: VecDeque::new(),
             cached_gex: None,
             cached_audit: None,
+            kite_account_cache: None,
             kill_switch_reason,
             kill_switch_latched_at_ms,
             order_seq: recovered.max_order_seq,

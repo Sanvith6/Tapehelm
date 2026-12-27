@@ -34,10 +34,15 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
     const hash = await page.evaluate(() => window.location.hash);
     expect(hash).toBe('');
 
-    // Header shows Demo · Paper and WAL sequence advances over live stream
+    // Header shows Demo · Paper and audit journal sequence (`Log #`) advances over live stream
     await expect(page.getByText('Demo · Paper')).toBeVisible();
-    const walEl = page.locator('header').getByText(/WAL #/);
+    const walEl = page.locator('header').getByText(/Log #/);
     await expect(walEl).toBeVisible();
+    await expect(page.getByText('Practice Sandbox · Virtual Cash (Not Your Kite Balance)')).toBeVisible();
+    await expect(page.getByText('Simulated 5-level depth + NSE fees')).toBeVisible();
+    await expect(page.getByLabel('My Kite Read-Only account summary')).toContainText(
+      'Kite Read-Only: Not connected',
+    );
 
     const parseWal = async () => {
       const txt = (await walEl.textContent()) ?? '';
@@ -92,28 +97,28 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
     await expect(page.locator('#panel-l2')).toBeVisible();
 
     await page.keyboard.press('2');
-    await expect(page.getByRole('tab', { name: 'Greeks & GEX' })).toHaveAttribute(
+    await expect(page.getByRole('tab', { name: 'Options GEX' })).toHaveAttribute(
       'aria-selected',
       'true',
     );
     await expect(page.locator('#panel-gex')).toBeVisible();
 
     await page.keyboard.press('3');
-    await expect(page.getByRole('tab', { name: 'Risk Kernel' })).toHaveAttribute(
+    await expect(page.getByRole('tab', { name: 'AI Firewall' })).toHaveAttribute(
       'aria-selected',
       'true',
     );
     await expect(page.locator('#panel-risk')).toBeVisible();
 
     await page.keyboard.press('4');
-    await expect(page.getByRole('tab', { name: 'Autopsy' })).toHaveAttribute(
+    await expect(page.getByRole('tab', { name: 'Tradebook Audit' })).toHaveAttribute(
       'aria-selected',
       'true',
     );
     await expect(page.locator('#panel-audit')).toBeVisible();
 
     await page.keyboard.press('1');
-    await expect(page.getByRole('tab', { name: 'L2 Shadow' })).toHaveAttribute(
+    await expect(page.getByRole('tab', { name: 'Paper Sandbox' })).toHaveAttribute(
       'aria-selected',
       'true',
     );
@@ -124,7 +129,7 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
     await noteInput.click();
     await noteInput.type('1234');
     await expect(noteInput).toHaveValue('1234');
-    await expect(page.getByRole('tab', { name: 'L2 Shadow' })).toHaveAttribute(
+    await expect(page.getByRole('tab', { name: 'Paper Sandbox' })).toHaveAttribute(
       'aria-selected',
       'true',
     );
@@ -248,9 +253,13 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
     const guard = attachStrictErrorGuards(page);
     await page.goto(srv.authUrl, { waitUntil: 'domcontentloaded' });
 
-    await page.getByRole('tab', { name: 'Greeks & GEX' }).click();
+    await page.getByRole('tab', { name: 'Options GEX' }).click();
     const gexPanel = page.locator('#panel-gex');
     await expect(gexPanel).toBeVisible();
+
+    await expect(gexPanel).toContainText('Call Wall (resistance ceiling)');
+    await expect(gexPanel).toContainText('Put Wall (support floor)');
+    await expect(gexPanel).toContainText('Zero-Gamma Flip (calm vs. choppy boundary)');
 
     await expect(gexPanel).toContainText('Synthetic Chain');
     await expect(gexPanel).toContainText('Lot 65');
@@ -309,9 +318,14 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
       await expect(page.locator('#ticket-exchange')).toHaveValue('NFO');
 
       // On fresh session (0 orders): Firewall Armed + `—` / `No intents yet` + single Connect Bot / MCP button
-      await page.getByRole('tab', { name: 'Risk Kernel' }).click();
+      await page.getByRole('tab', { name: 'AI Firewall' }).click();
       const riskPanel = page.locator('#panel-risk');
       await expect(riskPanel).toContainText('Firewall Armed');
+      await expect(riskPanel).toContainText('Checked Orders');
+      await expect(riskPanel).toContainText('SEBI 2026 Market/IOC Guard');
+      await expect(riskPanel).toContainText(
+        'Blocking real kite --confirm orders, credential reads & SEBI algo violations.',
+      );
       await expect(riskPanel.getByText('No intents yet')).toHaveCount(3);
       await expect(riskPanel.getByRole('button', { name: 'Connect Bot / MCP' })).toHaveCount(1);
       await expect(riskPanel.getByRole('button', { name: 'Fire Test Order' })).toBeVisible();
@@ -339,11 +353,11 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
       await expect(riskPanel.getByRole('button', { name: 'Fire Test Order' })).toHaveCount(0);
 
       // Verify Tab 1's latched ticket notice displays reason and IST timestamp as well
-      await page.getByRole('tab', { name: 'L2 Shadow' }).click();
+      await page.getByRole('tab', { name: 'Paper Sandbox' }).click();
       await expect(page.locator('#panel-l2')).toContainText(
         /Latched \d+ [A-Z][a-z]{2} \d{2}:\d{2} IST · Manual panic button/,
       );
-      await page.getByRole('tab', { name: 'Risk Kernel' }).click();
+      await page.getByRole('tab', { name: 'AI Firewall' }).click();
 
       // Disarm from canonical TopBar button -> reverts to `Fire Test Order`
       await page.locator('header').getByRole('button', { name: 'Disarm (Paper)' }).click();
@@ -383,8 +397,8 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
       await expect(riskPanel.locator('table tbody')).toContainText('MCP');
       await riskPanel.getByRole('button', { name: /All \(/ }).click();
 
-      // Flatten the 1-lot test position on L2 Shadow so position returns to 0
-      await page.getByRole('tab', { name: 'L2 Shadow' }).click();
+      // Flatten the 1-lot test position on Paper Sandbox so position returns to 0
+      await page.getByRole('tab', { name: 'Paper Sandbox' }).click();
       await page.getByRole('tab', { name: /Positions/ }).click();
       await page.locator('#blotter-panel-positions').getByRole('button', { name: 'Flatten' }).click();
       await expect(page.getByRole('tab', { name: /Positions\s*0/ })).toBeVisible();
@@ -403,16 +417,16 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
         page.getByRole('alert').filter({ hasText: 'DAILY_LOSS_KILL_SWITCH' }),
       ).toBeVisible();
 
-      // Switch to Risk Kernel, filter by Blocked, verify DAILY_LOSS_KILL_SWITCH row
-      await page.getByRole('tab', { name: 'Risk Kernel' }).click();
+      // Switch to AI Firewall, filter by Blocked, verify DAILY_LOSS_KILL_SWITCH row
+      await page.getByRole('tab', { name: 'AI Firewall' }).click();
       await riskPanel.getByRole('button', { name: /Blocked \(/ }).click();
       await expect(riskPanel.locator('table tbody')).toContainText('DAILY_LOSS_KILL_SWITCH');
 
-      // Disarm via canonical TopBar `Disarm (Paper)` -> unlocks firewall and restores `Simulate Buy` on L2 Shadow
+      // Disarm via canonical TopBar `Disarm (Paper)` -> unlocks firewall and restores `Simulate Buy` on Paper Sandbox
       await page.locator('header').getByRole('button', { name: 'Disarm (Paper)' }).click();
       await expect(riskPanel).toContainText('Firewall Armed');
       await expect(page.locator('header').getByRole('button', { name: 'Kill Switch' })).toBeVisible();
-      await page.getByRole('tab', { name: 'L2 Shadow' }).click();
+      await page.getByRole('tab', { name: 'Paper Sandbox' }).click();
       await expect(page.getByRole('button', { name: /Simulate Buy/ })).toBeVisible();
 
       guard.assertZeroErrors();
@@ -427,13 +441,15 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
     const guard = attachStrictErrorGuards(page);
     await page.goto(srv.authUrl, { waitUntil: 'domcontentloaded' });
 
-    await page.getByRole('tab', { name: 'Autopsy' }).click();
+    await page.getByRole('tab', { name: 'Tradebook Audit' }).click();
     const auditPanel = page.locator('#panel-audit');
     await expect(auditPanel).toBeVisible();
 
-    // Initial Zerodha Console fixture shows Sample Tradebook hint pill
+    // Initial Zerodha Console fixture shows unambiguous Sample Tradebook badge
     await expect(auditPanel).toContainText('ZERODHA CONSOLE');
-    await expect(auditPanel).toContainText('Sample Tradebook — upload your CSV');
+    await expect(auditPanel).toContainText(
+      'Sample Tradebook (9 Demo Trades) — Upload Your Zerodha Console CSV',
+    );
     await expect(auditPanel).toContainText('-₹10,191.22');
     await expect(auditPanel).toContainText('₹481.22');
     await expect(auditPanel).toContainText('+₹8,493.25 Saved');
@@ -455,7 +471,7 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
     await fileInput.setInputFiles(FIXTURES.dhan);
     await expect(auditPanel).toContainText('DHAN');
     await expect(auditPanel).toContainText('Uploaded CSV');
-    await expect(auditPanel).not.toContainText('Sample Tradebook — upload your CSV');
+    await expect(auditPanel).not.toContainText('Sample Tradebook (9 Demo Trades)');
     await expect(auditPanel).toContainText('4 fills · 2 round-trips');
     await expect(auditPanel).toContainText('₹69.99');
 
@@ -497,7 +513,7 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
       { width: 1280, height: 800 },
       { width: 1440, height: 900 },
     ];
-    const tabs = ['L2 Shadow', 'Greeks & GEX', 'Risk Kernel', 'Autopsy'] as const;
+    const tabs = ['Paper Sandbox', 'Options GEX', 'AI Firewall', 'Tradebook Audit'] as const;
 
     for (const mode of ['dark', 'light'] as const) {
       const currentTheme = await page.evaluate(() => document.documentElement.dataset.theme);
@@ -533,7 +549,7 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
     const guard = attachStrictErrorGuards(page);
     await page.goto(srv.authUrl, { waitUntil: 'domcontentloaded' });
 
-    const tabs = ['L2 Shadow', 'Greeks & GEX', 'Risk Kernel', 'Autopsy'] as const;
+    const tabs = ['Paper Sandbox', 'Options GEX', 'AI Firewall', 'Tradebook Audit'] as const;
 
     for (const mode of ['dark', 'light'] as const) {
       const currentTheme = await page.evaluate(() => document.documentElement.dataset.theme);
@@ -542,6 +558,7 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
         await expect
           .poll(() => page.evaluate(() => document.documentElement.dataset.theme))
           .toBe(mode);
+        await page.waitForTimeout(200);
       }
 
       for (const tabName of tabs) {
@@ -570,7 +587,7 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
       }
 
       // Also scan the open Connect Bot / MCP modal in both Dark and Light modes
-      await page.getByRole('tab', { name: 'Risk Kernel' }).click();
+      await page.getByRole('tab', { name: 'AI Firewall' }).click();
       await page
         .locator('#panel-risk')
         .getByRole('button', { name: 'Connect Bot / MCP' })
@@ -634,7 +651,7 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
       };
 
       // 1. Latch Kill Switch on Tab 3 -> CLI MARKET order MUST block with KILL_SWITCH_LATCHED live
-      await page.getByRole('tab', { name: 'Risk Kernel' }).click();
+      await page.getByRole('tab', { name: 'AI Firewall' }).click();
       const riskPanel = page.locator('#panel-risk');
       await page.getByRole('button', { name: 'Kill Switch' }).click();
       await page.getByRole('button', { name: 'Confirm Latch?' }).click();
@@ -705,7 +722,7 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
       await expect(riskPanel.locator('table tbody')).toContainText('PAPER_SANDBOX_INTERCEPT');
 
       // 4. Switch to Tab 1 WITHOUT reload -> Open Orders (1) renders resting INFY order + note live
-      await page.getByRole('tab', { name: 'L2 Shadow' }).click();
+      await page.getByRole('tab', { name: 'Paper Sandbox' }).click();
       await expect(page.getByRole('tab', { name: /Open Orders\s*1/ })).toBeVisible();
       const ordersPanel = page.locator('#blotter-panel-orders');
       await expect(ordersPanel).toContainText(orderId);
@@ -721,12 +738,12 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
       await expect(page.getByRole('tab', { name: /Open Orders\s*1/ })).toBeVisible();
       await expect(page.locator('#blotter-panel-orders')).toContainText('post-close proxy check');
       await expect(page.locator('#blotter-panel-orders')).toContainText('1080.00');
-      await page.getByRole('tab', { name: 'Risk Kernel' }).click();
+      await page.getByRole('tab', { name: 'AI Firewall' }).click();
       await expect(page.locator('#panel-risk')).toContainText('1 ok');
       await expect(page.locator('#panel-risk')).toContainText('1 blocked');
 
       // WCAG 2.1 AA check on resting order view in both Dark & Light modes
-      await page.getByRole('tab', { name: 'L2 Shadow' }).click();
+      await page.getByRole('tab', { name: 'Paper Sandbox' }).click();
       for (const mode of ['dark', 'light'] as const) {
         const cur = await page.evaluate(() => document.documentElement.dataset.theme);
         if (cur !== mode) {
