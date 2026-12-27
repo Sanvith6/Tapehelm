@@ -705,6 +705,7 @@ fn simulate_intercepted_kite_write_with_wal(
     let mut has_confirm = false;
     let mut flags: Map<String, Value> = Map::new();
     let mut pos: Vec<String> = Vec::new();
+    let mut pos_raw: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let tok = args[i].as_str();
@@ -732,6 +733,7 @@ fn simulate_intercepted_kite_write_with_wal(
             continue;
         }
         pos.push(low);
+        pos_raw.push(tok.to_owned());
         i += 1;
     }
 
@@ -752,7 +754,7 @@ fn simulate_intercepted_kite_write_with_wal(
         if let Some(oid) = flags
             .get("order-id")
             .and_then(Value::as_str)
-            .or_else(|| pos.get(2).map(String::as_str))
+            .or_else(|| pos_raw.get(2).map(String::as_str))
         {
             if let Some(console_res) = route_order_action_to_console(
                 explicit_console_url.as_deref(),
@@ -925,17 +927,71 @@ fn simulate_intercepted_kite_write_with_wal(
         "MARKET" => OrderType::Market,
         "LIMIT" => OrderType::Limit,
         "SL" => OrderType::Sl,
-        "SL-M" => OrderType::Slm,
-        _ => OrderType::Market,
+        "SL-M" | "TRAILING_SL" => OrderType::Slm,
+        other => {
+            return json!({
+                "paper": true,
+                "intercepted_by": "tapehelm",
+                "live_confirm_blocked": has_confirm,
+                "verdict": "BLOCKED",
+                "order_id": Value::Null,
+                "rule": "INVALID_PARAM",
+                "reason": format!("unsupported order-type '{other}' (expected MARKET|LIMIT|SL|SL-M|TRAILING_SL)"),
+                "fees_paise": 0
+            });
+        }
     };
-    let limit_price = flags
-        .get("price")
-        .and_then(Value::as_str)
-        .and_then(|s| Price::from_decimal_str(s).ok());
-    let trigger_price = flags
-        .get("trigger-price")
-        .and_then(Value::as_str)
-        .and_then(|s| Price::from_decimal_str(s).ok());
+    let limit_price = match flags.get("price").and_then(Value::as_str) {
+        Some(s) if !s.trim().is_empty() => match Price::from_decimal_str(s) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                return json!({
+                    "paper": true,
+                    "intercepted_by": "tapehelm",
+                    "live_confirm_blocked": has_confirm,
+                    "verdict": "BLOCKED",
+                    "order_id": Value::Null,
+                    "rule": "INVALID_PARAM",
+                    "reason": format!("invalid --price '{s}': {e}"),
+                    "fees_paise": 0
+                });
+            }
+        },
+        _ => None,
+    };
+    let trigger_price = match flags.get("trigger-price").and_then(Value::as_str) {
+        Some(s) if !s.trim().is_empty() => match Price::from_decimal_str(s) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                return json!({
+                    "paper": true,
+                    "intercepted_by": "tapehelm",
+                    "live_confirm_blocked": has_confirm,
+                    "verdict": "BLOCKED",
+                    "order_id": Value::Null,
+                    "rule": "INVALID_PARAM",
+                    "reason": format!("invalid --trigger-price '{s}': {e}"),
+                    "fees_paise": 0
+                });
+            }
+        },
+        _ => None,
+    };
+    let trailing_offset_raw = flags.get("trailing-offset").and_then(Value::as_str);
+    if let Some(s) = trailing_offset_raw.filter(|v| !v.trim().is_empty()) {
+        if let Err(e) = Price::from_decimal_str(s) {
+            return json!({
+                "paper": true,
+                "intercepted_by": "tapehelm",
+                "live_confirm_blocked": has_confirm,
+                "verdict": "BLOCKED",
+                "order_id": Value::Null,
+                "rule": "INVALID_PARAM",
+                "reason": format!("invalid --trailing-offset '{s}': {e}"),
+                "fees_paise": 0
+            });
+        }
+    }
 
     let now_ms = now_epoch_millis();
     let now_ns = now_ms.saturating_mul(1_000_000);
@@ -954,6 +1010,7 @@ fn simulate_intercepted_kite_write_with_wal(
             qty.raw(),
             flags.get("price").and_then(Value::as_str),
             flags.get("trigger-price").and_then(Value::as_str),
+            trailing_offset_raw,
             note_raw,
             &cid,
             has_confirm,
@@ -1139,6 +1196,7 @@ fn route_place_order_to_console(
     qty: i64,
     limit_price: Option<&str>,
     trigger_price: Option<&str>,
+    trailing_offset: Option<&str>,
     note: &str,
     client_order_id: &str,
     has_confirm: bool,
@@ -1167,6 +1225,9 @@ fn route_place_order_to_console(
     }
     if let Some(tp) = trigger_price.filter(|s| !s.trim().is_empty()) {
         body["trigger_price"] = Value::String(tp.to_owned());
+    }
+    if let Some(to) = trailing_offset.filter(|s| !s.trim().is_empty()) {
+        body["trailing_offset"] = Value::String(to.to_owned());
     }
     let endpoint = format!("{clean_url}/api/paper/proxy-order");
     let resp = client
@@ -1363,6 +1424,7 @@ fn route_order_action_to_console(
         "routed_to_console": true,
         "live_confirm_blocked": has_confirm,
         "verdict": if is_blocked { "BLOCKED" } else { "ALLOWED" },
+        "status": val.get("status").cloned().unwrap_or_else(|| Value::String(if is_blocked { "blocked" } else { "ok" }.to_owned())),
         "order_id": order_id,
         "rule": rule,
         "reason": val.get("reason").and_then(Value::as_str).unwrap_or(if is_blocked { "rejected by running console" } else { "updated on running console" }),

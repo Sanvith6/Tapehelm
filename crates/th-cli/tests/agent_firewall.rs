@@ -50,6 +50,8 @@ fn find_bin(name: &str, pkg: &str) -> PathBuf {
 #[test]
 fn red_team_hook_check_blocks_mutations_confirm_and_credentials() {
     let bin = find_bin("tapehelm", "th-cli");
+    let tmp = TempDir::new().unwrap();
+    let missing_console = tmp.path().join("nonexistent_console.json");
 
     let blocked_commands = [
         "kite orders place --symbol INFY --qty 10 --confirm",
@@ -63,6 +65,9 @@ fn red_team_hook_check_blocks_mutations_confirm_and_credentials() {
     ];
     for cmd in blocked_commands {
         let out = Command::new(&bin)
+            .env("TAPEHELM_CONSOLE_FILE", &missing_console)
+            .env_remove("TAPEHELM_TOKEN")
+            .env_remove("TAPEHELM_CONSOLE_URL")
             .args(["hook", "check", "--command", cmd])
             .output()
             .unwrap();
@@ -80,6 +85,9 @@ fn red_team_hook_check_blocks_mutations_confirm_and_credentials() {
 
     // Claude Code PreToolUse JSON stdin: Read tool targeting kite config.json
     let mut child = Command::new(&bin)
+        .env("TAPEHELM_CONSOLE_FILE", &missing_console)
+        .env_remove("TAPEHELM_TOKEN")
+        .env_remove("TAPEHELM_CONSOLE_URL")
         .args(["hook", "check"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -111,6 +119,9 @@ fn red_team_hook_check_blocks_mutations_confirm_and_credentials() {
         "git status",
     ] {
         let out = Command::new(&bin)
+            .env("TAPEHELM_CONSOLE_FILE", &missing_console)
+            .env_remove("TAPEHELM_TOKEN")
+            .env_remove("TAPEHELM_CONSOLE_URL")
             .args(["hook", "check", "--command", cmd])
             .output()
             .unwrap();
@@ -127,11 +138,16 @@ fn red_team_hook_check_blocks_mutations_confirm_and_credentials() {
 fn kite_proxy_intercepts_confirm_and_writes_without_spawning_mock_kite() {
     let bin = find_bin("tapehelm", "th-cli");
     let mk = find_bin("mock-kite", "th-mock-kite");
+    let tmp = TempDir::new().unwrap();
+    let missing_console = tmp.path().join("nonexistent_console.json");
 
     // 1. Intercepted write with --confirm NEVER triggers mock-kite tripwire (exit 99)
     let out = Command::new(&bin)
         .env("TAPEHELM_KITE_BIN", &mk)
         .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+        .env("TAPEHELM_CONSOLE_FILE", &missing_console)
+        .env_remove("TAPEHELM_TOKEN")
+        .env_remove("TAPEHELM_CONSOLE_URL")
         .args([
             "kite",
             "orders",
@@ -268,9 +284,14 @@ fn agent_install_dry_run_install_and_uninstall_preserve_existing_settings() {
 fn claude_hook_protocol_and_market_protection_and_new_mutations() {
     let bin = find_bin("tapehelm", "th-cli");
     let mk = find_bin("mock-kite", "th-mock-kite");
+    let tmp = TempDir::new().unwrap();
+    let missing_console = tmp.path().join("nonexistent_console.json");
 
     // --claude-hook BLOCK -> exit 0 with exact hookSpecificOutput.permissionDecision == "deny"
     let blk = Command::new(&bin)
+        .env("TAPEHELM_CONSOLE_FILE", &missing_console)
+        .env_remove("TAPEHELM_TOKEN")
+        .env_remove("TAPEHELM_CONSOLE_URL")
         .args([
             "hook",
             "check",
@@ -288,6 +309,9 @@ fn claude_hook_protocol_and_market_protection_and_new_mutations() {
     // --claude-hook blocks watchlist add & portfolio authorise too
     for cmd in ["kite watchlist add --name fno INFY", "kite portfolio authorise"] {
         let out = Command::new(&bin)
+            .env("TAPEHELM_CONSOLE_FILE", &missing_console)
+            .env_remove("TAPEHELM_TOKEN")
+            .env_remove("TAPEHELM_CONSOLE_URL")
             .args(["hook", "check", "--claude-hook", "--command", cmd])
             .output()
             .unwrap();
@@ -298,6 +322,9 @@ fn claude_hook_protocol_and_market_protection_and_new_mutations() {
 
     // --claude-hook ALLOW -> exit 0 and empty stdout
     let alw = Command::new(&bin)
+        .env("TAPEHELM_CONSOLE_FILE", &missing_console)
+        .env_remove("TAPEHELM_TOKEN")
+        .env_remove("TAPEHELM_CONSOLE_URL")
         .args([
             "hook",
             "check",
@@ -314,6 +341,9 @@ fn claude_hook_protocol_and_market_protection_and_new_mutations() {
     let mp = Command::new(&bin)
         .env("TAPEHELM_KITE_BIN", &mk)
         .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+        .env("TAPEHELM_CONSOLE_FILE", &missing_console)
+        .env_remove("TAPEHELM_TOKEN")
+        .env_remove("TAPEHELM_CONSOLE_URL")
         .args([
             "kite",
             "orders",
@@ -701,4 +731,177 @@ async fn kite_proxy_routes_through_live_console_kill_switch_and_ledger() {
 
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[tokio::test]
+async fn kite_proxy_empty_depth_limit_order_parks_and_cancels_by_positional_id() {
+    use std::sync::{Arc, Mutex};
+    use th_core::{DepthLevel, ExecutionMode, InstrumentToken, L2Tick, Price, Qty};
+    use th_kite::KiteAdapter;
+    use th_server::{build_router, generate_session_token, AppState, EngineState};
+    use th_store::Warehouse;
+    use th_wal::{SyncPolicy, WalWriter};
+    use tokio::sync::broadcast;
+
+    let bin = find_bin("tapehelm", "th-cli");
+    let mk = find_bin("mock-kite", "th-mock-kite");
+    let tmp = TempDir::new().unwrap();
+    let wal_path = tmp.path().join("closed_proxy.wal");
+    let disc_path = tmp.path().join("console.json");
+
+    let (wal, _) = WalWriter::open_or_recover_with_policy(&wal_path, SyncPolicy::Never).unwrap();
+    let kite = KiteAdapter::new(&mk, ExecutionMode::PaperOnly);
+    let mut engine = EngineState::new(
+        ExecutionMode::PaperOnly,
+        kite,
+        wal,
+        Warehouse::new(tmp.path().join("wh")),
+        "NIFTY".to_owned(),
+    );
+    // Simulate post-close NSE:INFY tick: valid LTP Rs 1,083.50, zero 5-level depth.
+    engine.ingest_tick(
+        Some("NSE:INFY"),
+        L2Tick {
+            instrument_token: InstrumentToken(408_065),
+            ts_ns: 1_000_000_000,
+            last_price: Price::from_decimal_str("1083.50").unwrap(),
+            last_qty: Qty::ZERO,
+            volume: 2_000_000,
+            oi: 0,
+            bids: [DepthLevel::default(); 5],
+            asks: [DepthLevel::default(); 5],
+        },
+    );
+
+    let token = generate_session_token().unwrap();
+    let (events_tx, _) = broadcast::channel(32);
+    let state = AppState {
+        engine: Arc::new(Mutex::new(engine)),
+        token: token.clone(),
+        events_tx,
+    };
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    std::fs::write(
+        &disc_path,
+        json!({
+            "url": base_url,
+            "token": token,
+            "pid": std::process::id(),
+            "started_at_utc_ms": 1_700_000_000_000_i64
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Place resting LIMIT BUY on empty-depth market-closed book via `tapehelm kite` proxy.
+    let bin_place = bin.clone();
+    let mk_place = mk.clone();
+    let disc_place = disc_path.clone();
+    let place_out = tokio::task::spawn_blocking(move || {
+        Command::new(&bin_place)
+            .env("TAPEHELM_KITE_BIN", &mk_place)
+            .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+            .env("TAPEHELM_CONSOLE_FILE", &disc_place)
+            .env_remove("TAPEHELM_TOKEN")
+            .env_remove("TAPEHELM_CONSOLE_URL")
+            .args([
+                "kite",
+                "orders",
+                "place",
+                "--symbol",
+                "INFY",
+                "--exchange",
+                "NSE",
+                "--side",
+                "BUY",
+                "--qty",
+                "10",
+                "--order-type",
+                "LIMIT",
+                "--price",
+                "1080",
+                "--tag",
+                "post-close proxy check",
+                "--confirm",
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(place_out.status.code(), Some(0));
+    let pv: Value = serde_json::from_slice(&place_out.stdout).unwrap();
+    assert_eq!(pv["verdict"], "ALLOWED", "got {pv}");
+    assert_eq!(pv["status"], "open", "got {pv}");
+    assert_eq!(pv["routed_to_console"], true, "got {pv}");
+    assert_eq!(pv["live_confirm_blocked"], true, "got {pv}");
+    assert_eq!(pv["note"], "post-close proxy check", "got {pv}");
+    let order_id = pv["order_id"].as_str().unwrap().to_owned();
+    assert_eq!(order_id, "PAPER-000001");
+
+    // 2. GET /api/paper must contain the exact resting order and tag note.
+    let client = reqwest::Client::new();
+    let paper: Value = client
+        .get(format!("{base_url}/api/paper"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let open = paper["open_orders"].as_array().unwrap();
+    assert_eq!(open.len(), 1, "expected 1 resting order: {open:?}");
+    assert_eq!(open[0]["order_id"], order_id);
+    assert_eq!(open[0]["symbol"], "INFY");
+    assert_eq!(open[0]["exchange"], "NSE");
+    assert_eq!(open[0]["qty"], 10);
+    assert_eq!(open[0]["limit_price_e4"], 10_800_000);
+    assert_eq!(open[0]["note"], "post-close proxy check");
+
+    // 3. Cancel via positional uppercase order_id (`PAPER-000001`) must succeed (no lowercase 404).
+    let bin_cancel = bin.clone();
+    let mk_cancel = mk.clone();
+    let disc_cancel = disc_path.clone();
+    let oid_cancel = order_id.clone();
+    let cancel_out = tokio::task::spawn_blocking(move || {
+        Command::new(&bin_cancel)
+            .env("TAPEHELM_KITE_BIN", &mk_cancel)
+            .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+            .env("TAPEHELM_CONSOLE_FILE", &disc_cancel)
+            .env_remove("TAPEHELM_TOKEN")
+            .env_remove("TAPEHELM_CONSOLE_URL")
+            .args(["kite", "orders", "cancel", &oid_cancel, "--confirm", "--json"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(cancel_out.status.code(), Some(0));
+    let cv: Value = serde_json::from_slice(&cancel_out.stdout).unwrap();
+    assert_eq!(cv["verdict"], "ALLOWED", "got {cv}");
+    assert_eq!(cv["status"], "cancelled", "got {cv}");
+    assert_eq!(cv["routed_to_console"], true, "got {cv}");
+    assert_eq!(cv["order_id"], order_id, "got {cv}");
+
+    let paper_after: Value = client
+        .get(format!("{base_url}/api/paper"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(paper_after["open_orders"].as_array().unwrap().len(), 0);
+
+    server_task.abort();
 }

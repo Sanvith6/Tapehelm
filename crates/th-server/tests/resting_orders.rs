@@ -205,3 +205,138 @@ INFY,2026-12-25,NSE,EQ,sell,10,1490.00,2,2,2026-12-25 09:25:00\n";
         .iter()
         .any(|r| matches!(r.event, th_core::Event::OrderCancelled { .. })));
 }
+
+#[test]
+fn empty_depth_market_closed_limit_order_parks_survives_restart_and_cancels_cleanly() {
+    let tmp = TempDir::new().unwrap();
+    let wal_path = tmp.path().join("closed_book.wal");
+    let wh_dir = tmp.path().join("wh");
+
+    // Session 1: ingest market-closed NSE:INFY tick (valid LTP Rs 1,083.50, zero depth levels).
+    {
+        let (wal, _) = WalWriter::open_or_recover_with_policy(&wal_path, SyncPolicy::Never).unwrap();
+        let kite = KiteAdapter::new("nonexistent-kite", ExecutionMode::PaperOnly);
+        let mut engine = EngineState::new(
+            ExecutionMode::PaperOnly,
+            kite,
+            wal,
+            Warehouse::new(&wh_dir),
+            "NIFTY".to_owned(),
+        );
+        let closed_tick = L2Tick {
+            instrument_token: InstrumentToken(408_065),
+            ts_ns: 1_000_000_000,
+            last_price: Price::from_decimal_str("1083.50").unwrap(),
+            last_qty: Qty::ZERO,
+            volume: 2_500_000,
+            oi: 0,
+            bids: [DepthLevel::default(); 5],
+            asks: [DepthLevel::default(); 5],
+        };
+        engine.ingest_tick(Some("NSE:INFY"), closed_tick);
+
+        // MARKET order must fail with NoLiquidity AND must NOT push a misleading ALLOWED verdict.
+        let mkt_err = engine.submit_extended_paper_order(
+            PaperOrderParams {
+                symbol: "INFY".to_owned(),
+                exchange: "NSE".to_owned(),
+                side: Side::Buy,
+                order_type: OrderType::Market,
+                product: Product::Mis,
+                qty: Qty::from_raw(10),
+                limit_price: None,
+                client_order_id: Some("mkt-closed-1".to_owned()),
+            },
+            ExtendedOrderMeta {
+                order_type_label: Some("MARKET".to_owned()),
+                source: Some("KITE_PROXY".to_owned()),
+                live_confirm_blocked: true,
+                ..Default::default()
+            },
+        );
+        assert!(mkt_err.is_err());
+        assert_eq!(engine.risk_feed.len(), 1);
+        assert_eq!(engine.risk_feed[0].verdict, "BLOCKED");
+        assert_eq!(engine.risk_feed[0].rule.as_deref(), Some("NO_LIQUIDITY"));
+
+        // LIMIT order on empty-depth market-closed book MUST park in open_orders & persist to WAL.
+        let lim_res = engine
+            .submit_extended_paper_order(
+                PaperOrderParams {
+                    symbol: "INFY".to_owned(),
+                    exchange: "NSE".to_owned(),
+                    side: Side::Buy,
+                    order_type: OrderType::Limit,
+                    product: Product::Mis,
+                    qty: Qty::from_raw(10),
+                    limit_price: Some(Price::from_decimal_str("1080").unwrap()),
+                    client_order_id: Some("lim-closed-1".to_owned()),
+                },
+                ExtendedOrderMeta {
+                    order_type_label: Some("LIMIT".to_owned()),
+                    note: Some("post-close proxy check".to_owned()),
+                    source: Some("KITE_PROXY".to_owned()),
+                    live_confirm_blocked: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(lim_res["status"], "open");
+        assert_eq!(lim_res["order_id"], "PAPER-000002");
+        assert_eq!(lim_res["remaining_qty"], 10);
+        assert_eq!(lim_res["filled_qty"], 0);
+        assert_eq!(engine.open_orders.len(), 1);
+        assert_eq!(engine.open_orders[0].note.as_deref(), Some("post-close proxy check"));
+        assert_eq!(engine.risk_feed[0].verdict, "ALLOWED");
+        assert_eq!(
+            engine.risk_feed[0].rule.as_deref(),
+            Some("PAPER_SANDBOX_INTERCEPT")
+        );
+
+        // Second empty-depth tick must keep the resting order parked without error.
+        let closed_tick_2 = L2Tick {
+            ts_ns: 2_000_000_000,
+            ..closed_tick
+        };
+        engine.ingest_tick(Some("NSE:INFY"), closed_tick_2);
+        assert_eq!(engine.open_orders.len(), 1);
+    }
+
+    // Session 2: reopen WAL from disk -> resting order, note, and sequence continuity survive restart.
+    {
+        let (wal, _) = WalWriter::open_or_recover_with_policy(&wal_path, SyncPolicy::Never).unwrap();
+        let kite = KiteAdapter::new("nonexistent-kite", ExecutionMode::PaperOnly);
+        let mut engine = EngineState::new(
+            ExecutionMode::PaperOnly,
+            kite,
+            wal,
+            Warehouse::new(&wh_dir),
+            "NIFTY".to_owned(),
+        );
+        assert_eq!(engine.open_orders.len(), 1);
+        assert_eq!(engine.open_orders[0].order_id, "PAPER-000002");
+        assert_eq!(engine.open_orders[0].symbol, "INFY");
+        assert_eq!(engine.open_orders[0].exchange, "NSE");
+        assert_eq!(engine.open_orders[0].limit_price_e4, Some(10_800_000));
+        assert_eq!(engine.open_orders[0].note.as_deref(), Some("post-close proxy check"));
+
+        // Cancel cleanly & verify next session starts with 0 open orders.
+        let cancelled = engine.cancel_open_order("PAPER-000002").unwrap();
+        assert_eq!(cancelled.order_id, "PAPER-000002");
+        assert_eq!(engine.open_orders.len(), 0);
+    }
+
+    // Session 3: cancelled order must stay closed after restart.
+    {
+        let (wal, _) = WalWriter::open_or_recover_with_policy(&wal_path, SyncPolicy::Never).unwrap();
+        let kite = KiteAdapter::new("nonexistent-kite", ExecutionMode::PaperOnly);
+        let engine = EngineState::new(
+            ExecutionMode::PaperOnly,
+            kite,
+            wal,
+            Warehouse::new(&wh_dir),
+            "NIFTY".to_owned(),
+        );
+        assert!(engine.open_orders.is_empty());
+    }
+}

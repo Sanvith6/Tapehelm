@@ -35,6 +35,8 @@ function Invoke-Gate {
 
 $env:PYO3_USE_ABI3_FORWARD_COMPATIBILITY = '1'
 $env:MOCK_KITE_CONFIRM_TRIPWIRE = '1'
+$verifyConsoleTmp = Join-Path $env:TEMP ('tapehelm-verify-console-' + [Guid]::NewGuid().ToString('N'))
+$env:TAPEHELM_CONSOLE_FILE = Join-Path $verifyConsoleTmp 'console.json'
 
 Invoke-Gate '1. Invariants (zero-float/zero-unsafe)' {
     $global:LASTEXITCODE = 0

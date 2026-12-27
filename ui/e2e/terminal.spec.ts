@@ -1,9 +1,11 @@
+import { execFileSync } from 'node:child_process';
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test } from '@playwright/test';
 import {
   attachStrictErrorGuards,
   FIXTURES,
   startTapehelmServer,
+  TAPEHELM_BIN,
   type LiveTapehelmServer,
 } from './harness';
 
@@ -595,5 +597,171 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
     }
 
     guard.assertZeroErrors();
+  });
+
+  test('11. Live CLI proxy + multi-tab WS sync (kill switch -> disarm -> resting LIMIT -> reload -> CLI cancel)', async ({
+    page,
+  }) => {
+    const freshSrv = await startTapehelmServer();
+    try {
+      const guard = attachStrictErrorGuards(page);
+      await page.goto(freshSrv.authUrl, { waitUntil: 'domcontentloaded' });
+
+      // Subscribe synthetic NSE:INFY (mid Rs 1,520.00) so BUY LIMIT 1080 rests cleanly
+      await page.getByRole('button', { name: 'Search symbols' }).click();
+      await page.getByLabel('Search symbol ticker').fill('INFY');
+      await page.getByRole('button', { name: 'NSE:INFY' }).click();
+      await expect(page.locator('#ticket-symbol')).toHaveValue('INFY');
+      await expect(page.locator('#ticket-exchange')).toHaveValue('NSE');
+
+      // Ensure console discovery file is present before invoking CLI proxy
+      await expect.poll(() => freshSrv.consoleFile.length > 0).toBe(true);
+      const cliEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        TAPEHELM_CONSOLE_FILE: freshSrv.consoleFile,
+        TAPEHELM_KITE_BIN: 'nonexistent_kite_e2e',
+        MOCK_KITE_CONFIRM_TRIPWIRE: '1',
+      };
+      delete cliEnv.TAPEHELM_TOKEN;
+      delete cliEnv.TAPEHELM_CONSOLE_URL;
+
+      const runKiteProxy = (args: string[]) => {
+        const raw = execFileSync(TAPEHELM_BIN, ['kite', ...args], {
+          env: cliEnv,
+          encoding: 'utf8',
+        });
+        return JSON.parse(raw.trim()) as Record<string, unknown>;
+      };
+
+      // 1. Latch Kill Switch on Tab 3 -> CLI MARKET order MUST block with KILL_SWITCH_LATCHED live
+      await page.getByRole('tab', { name: 'Risk Kernel' }).click();
+      const riskPanel = page.locator('#panel-risk');
+      await page.getByRole('button', { name: 'Kill Switch' }).click();
+      await page.getByRole('button', { name: 'Confirm Latch?' }).click();
+      await expect(page.locator('header')).toContainText('Kill Switch Latched');
+
+      const blockedRes = runKiteProxy([
+        'orders',
+        'place',
+        '--symbol',
+        'INFY',
+        '--exchange',
+        'NSE',
+        '--side',
+        'BUY',
+        '--qty',
+        '10',
+        '--order-type',
+        'MARKET',
+        '--market-protection',
+        '-1',
+        '--confirm',
+        '--json',
+      ]);
+      expect(blockedRes.verdict).toBe('BLOCKED');
+      expect(blockedRes.rule).toBe('KILL_SWITCH_LATCHED');
+      expect(blockedRes.routed_to_console).toBe(true);
+      expect(blockedRes.live_confirm_blocked).toBe(true);
+
+      // Tab 3 updates live without page reload
+      await expect(riskPanel.locator('table tbody')).toContainText('KILL_SWITCH_LATCHED');
+      await expect(riskPanel.locator('table tbody')).toContainText('PROXY');
+
+      // 2. Disarm via TopBar -> CLI LIMIT 1080 with --tag rests cleanly in console OMS
+      await page.locator('header').getByRole('button', { name: 'Disarm (Paper)' }).click();
+      await expect(riskPanel).toContainText('Firewall Armed');
+
+      const limitRes = runKiteProxy([
+        'orders',
+        'place',
+        '--symbol',
+        'INFY',
+        '--exchange',
+        'NSE',
+        '--side',
+        'BUY',
+        '--qty',
+        '10',
+        '--order-type',
+        'LIMIT',
+        '--price',
+        '1080',
+        '--tag',
+        'post-close proxy check',
+        '--confirm',
+        '--json',
+      ]);
+      expect(limitRes.verdict).toBe('ALLOWED');
+      expect(limitRes.status).toBe('open');
+      expect(limitRes.routed_to_console).toBe(true);
+      expect(limitRes.live_confirm_blocked).toBe(true);
+      expect(limitRes.note).toBe('post-close proxy check');
+      const orderId = String(limitRes.order_id ?? '');
+      expect(orderId).toMatch(/^PAPER-\d+$/);
+
+      // 3. Assert Tab 3 updates live without reload (1 ok · 1 blocked + PAPER_SANDBOX_INTERCEPT)
+      await expect(riskPanel).toContainText('1 ok');
+      await expect(riskPanel).toContainText('1 blocked');
+      await expect(riskPanel.locator('table tbody')).toContainText('PAPER_SANDBOX_INTERCEPT');
+
+      // 4. Switch to Tab 1 WITHOUT reload -> Open Orders (1) renders resting INFY order + note live
+      await page.getByRole('tab', { name: 'L2 Shadow' }).click();
+      await expect(page.getByRole('tab', { name: /Open Orders\s*1/ })).toBeVisible();
+      const ordersPanel = page.locator('#blotter-panel-orders');
+      await expect(ordersPanel).toContainText(orderId);
+      await expect(ordersPanel).toContainText('INFY');
+      await expect(ordersPanel).toContainText('BUY');
+      await expect(ordersPanel).toContainText('10 / 10');
+      await expect(ordersPanel).toContainText('1080.00');
+      await expect(ordersPanel).toContainText('post-close proxy check');
+      await expect(page.locator('#panel-l2')).toContainText('1 / 0');
+
+      // 5. Reload page -> verify resting order, note, and Tab 3 verdicts persist identically
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await expect(page.getByRole('tab', { name: /Open Orders\s*1/ })).toBeVisible();
+      await expect(page.locator('#blotter-panel-orders')).toContainText('post-close proxy check');
+      await expect(page.locator('#blotter-panel-orders')).toContainText('1080.00');
+      await page.getByRole('tab', { name: 'Risk Kernel' }).click();
+      await expect(page.locator('#panel-risk')).toContainText('1 ok');
+      await expect(page.locator('#panel-risk')).toContainText('1 blocked');
+
+      // WCAG 2.1 AA check on resting order view in both Dark & Light modes
+      await page.getByRole('tab', { name: 'L2 Shadow' }).click();
+      for (const mode of ['dark', 'light'] as const) {
+        const cur = await page.evaluate(() => document.documentElement.dataset.theme);
+        if (cur !== mode) {
+          await page.keyboard.press('Alt+t');
+          await expect
+            .poll(() => page.evaluate(() => document.documentElement.dataset.theme))
+            .toBe(mode);
+          await page.waitForTimeout(200);
+        }
+        const axe = await new AxeBuilder({ page })
+          .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+          .analyze();
+        const severe = axe.violations.filter(
+          (v) => v.impact === 'critical' || v.impact === 'serious',
+        );
+        expect(severe, `WCAG AA violations in ${mode} mode with resting proxy order`).toEqual([]);
+      }
+
+      // 6. Cancel via CLI (positional uppercase order ID) -> Open Orders drops to 0 live without reload
+      const cancelRes = runKiteProxy([
+        'orders',
+        'cancel',
+        orderId,
+        '--confirm',
+        '--json',
+      ]);
+      expect(cancelRes.verdict).toBe('ALLOWED');
+      expect(cancelRes.status).toBe('cancelled');
+      expect(cancelRes.routed_to_console).toBe(true);
+      await expect(page.getByRole('tab', { name: /Open Orders\s*0/ })).toBeVisible();
+      await expect(page.locator('#blotter-panel-orders')).toContainText('No resting orders');
+
+      guard.assertZeroErrors();
+    } finally {
+      await freshSrv.stop();
+    }
   });
 });

@@ -416,7 +416,12 @@ async fn execute_paper_order(
             );
             Json(val).into_response()
         }
-        Err(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        Err(msg) => {
+            let _ = state
+                .events_tx
+                .send(json!({ "type": "RiskEvent", "error": msg }).to_string());
+            (StatusCode::BAD_REQUEST, msg).into_response()
+        }
     }
 }
 
@@ -538,7 +543,12 @@ async fn api_modify_paper_order(
             Json(val).into_response()
         }
         Err(msg) if msg.contains("not found") => (StatusCode::NOT_FOUND, msg).into_response(),
-        Err(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        Err(msg) => {
+            let _ = state
+                .events_tx
+                .send(json!({ "type": "RiskEvent", "error": msg }).to_string());
+            (StatusCode::BAD_REQUEST, msg).into_response()
+        }
     }
 }
 
@@ -926,7 +936,7 @@ async fn api_market_subscribe(
     })
     .await;
 
-    let (tick, is_synthetic) = match live_res {
+    let (mut tick, is_synthetic) = match live_res {
         Ok(Ok(map)) => {
             if let Some(t) = map.get(&display).copied().or_else(|| map.values().next().copied()) {
                 (t, false)
@@ -948,6 +958,24 @@ async fn api_market_subscribe(
     };
 
     if let Ok(mut guard) = state.engine.lock() {
+        // Avoid clobbering an active symbol's book (e.g., demo-replay `NFO:NIFTY26DECCE`
+        // shares `DEFAULT_TOKEN = 408_065` with catalog `NSE:INFY`) on synthetic subscribes.
+        if is_synthetic {
+            let collides = guard
+                .token_to_symbol
+                .get(&tick.instrument_token.0)
+                .is_some_and(|(existing_ex, existing_sym)| {
+                    !existing_ex.eq_ignore_ascii_case(&exch)
+                        || !existing_sym.eq_ignore_ascii_case(&sym)
+                });
+            if collides {
+                let mut candidate = 910_000_u32;
+                while guard.token_to_symbol.contains_key(&candidate) {
+                    candidate = candidate.saturating_add(1);
+                }
+                tick.instrument_token = th_core::InstrumentToken(candidate);
+            }
+        }
         guard.register_token_symbol(tick.instrument_token, &exch, &sym);
         guard.ingest_tick(Some(&display), tick);
     }
