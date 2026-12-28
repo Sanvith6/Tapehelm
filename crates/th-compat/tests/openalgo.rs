@@ -386,3 +386,45 @@ async fn openalgo_v1_resting_oms_modify_cancel_cancelall_and_orderbook() {
         2
     );
 }
+
+#[tokio::test]
+async fn openalgo_v1_preserves_mis_product_in_positionbook() {
+    let (state, _wal) = setup(ExecutionMode::PaperOnly);
+    let key = "oa-mis-key";
+    let app = build_router_with_compat(
+        state.clone(),
+        Some(build_openalgo_router(state.clone(), key.to_owned())),
+    );
+
+    let (code, placed) = post_json(
+        app.clone(),
+        "/api/v1/placeorder",
+        json!({
+            "apikey": key,
+            "strategy": "intraday",
+            "symbol": "INFY",
+            "action": "BUY",
+            "exchange": "NSE",
+            "pricetype": "MARKET",
+            "product": "MIS",
+            "quantity": 4
+        }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(placed["status"], "success");
+    assert_eq!(placed["order_status"], "complete");
+
+    let (p_code, pos_body) = post_json(
+        app.clone(),
+        "/api/v1/positionbook",
+        json!({ "apikey": key }),
+    )
+    .await;
+    assert_eq!(p_code, StatusCode::OK);
+    let positions = pos_body["data"].as_array().unwrap();
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0]["symbol"], "INFY");
+    assert_eq!(positions[0]["product"], "MIS");
+    assert_eq!(positions[0]["quantity"], 4);
+}

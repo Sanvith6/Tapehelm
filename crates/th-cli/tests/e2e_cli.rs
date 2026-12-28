@@ -74,7 +74,7 @@ fn cli_version_completions_doctor_audit_replay_record_and_archive() {
     for flag in ["--version", "-V"] {
         let out = Command::new(&bin).arg(flag).output().unwrap();
         assert_eq!(out.status.code(), Some(0));
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tapehelm 0.3.1");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tapehelm 0.3.2");
     }
 
     // completions for all 4 shells
@@ -1117,4 +1117,204 @@ async fn live_market_subscribe_resubscribes_stream_supervisor_without_backoff() 
 
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+fn doctor_no_live_validates_offline_without_spawning_kite() {
+    let bin = tapehelm_bin();
+    let out = Command::new(&bin)
+        .env("TAPEHELM_KITE_BIN", "nonexistent_kite_binary_must_not_run")
+        .args(["doctor", "--no-live", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "doctor --no-live failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["ok"], true);
+    assert_eq!(val["offline"], true);
+    assert_eq!(val["live_broker_checked"], false);
+}
+
+#[tokio::test]
+async fn console_attached_mcp_shares_live_state_and_obeys_kill_switch() {
+    let bin = tapehelm_bin();
+    let mk = mock_kite_bin();
+    let tmp = TempDir::new().unwrap();
+    let wal_path = tmp.path().join("mcp_console.wal");
+    let disc_path = tmp.path().join("console.json");
+
+    // 1. Boot real `tapehelm up --mock` console on ephemeral port with isolated discovery file.
+    let mut console = Command::new(&bin)
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+        .env("TAPEHELM_CONSOLE_FILE", &disc_path)
+        .args([
+            "up",
+            "--port",
+            "0",
+            "--mock",
+            "--wal",
+            wal_path.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut stdout = BufReader::new(console.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+
+    let (base_url, token) = line
+        .split_whitespace()
+        .find(|s| s.starts_with("http://127.0.0.1:"))
+        .and_then(|u| u.split_once("/#token="))
+        .map(|(b, t)| (b.to_owned(), t.to_owned()))
+        .expect("missing console URL in banner");
+
+    // Wait briefly until demo ticks seed the L2 book.
+    let client = reqwest::Client::new();
+    for _ in 0..30 {
+        if let Ok(r) = client
+            .get(format!("{base_url}/api/paper"))
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+        {
+            if let Ok(v) = r.json::<Value>().await {
+                if v["ticks"].as_array().is_some_and(|a| !a.is_empty()) {
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // 2. Call MCP `paper_place_order` through `tapehelm mcp serve --mode paper-only`.
+    let bin_c = bin.clone();
+    let mk_c = mk.clone();
+    let disc_c = disc_path.clone();
+    let mcp_out1 = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(&bin_c)
+            .env("TAPEHELM_KITE_BIN", &mk_c)
+            .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+            .env("TAPEHELM_CONSOLE_FILE", &disc_c)
+            .args(["mcp", "serve", "--mode", "paper-only"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().unwrap();
+            writeln!(
+                stdin,
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"paper_place_order","arguments":{{"exchange":"NFO","symbol":"NIFTY26DECCE","side":"BUY","qty":5,"order_type":"MARKET","market_protection":-1,"client_order_id":"mcp-live-1"}}}}}}"#
+            )
+            .unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    })
+    .await
+    .unwrap();
+
+    let resp1: Value = serde_json::from_str(mcp_out1.lines().next().unwrap()).unwrap();
+    assert_eq!(resp1["result"]["isError"], false, "resp1={resp1}");
+    let body1: Value =
+        serde_json::from_str(resp1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body1["routed_to_console"], true, "body1={body1}");
+
+    // Verify order appeared live in console `/api/paper` and `/api/risk/feed` (`source: "MCP"`).
+    let paper_state: Value = client
+        .get(format!("{base_url}/api/paper"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        paper_state["recent_fills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["client_order_id"] == "mcp-live-1"),
+        "expected mcp-live-1 in console recent_fills: {paper_state}"
+    );
+    let risk_feed: Value = client
+        .get(format!("{base_url}/api/risk/feed"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        risk_feed["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["client_order_id"] == "mcp-live-1" && e["source"] == "MCP"),
+        "expected MCP event in console risk feed: {risk_feed}"
+    );
+
+    // 3. Latch console Kill Switch via HTTP API.
+    let ks_resp = client
+        .post(format!("{base_url}/api/risk/kill-switch"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({ "reason": "E2E MCP kill-switch test" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(ks_resp.status().is_success());
+
+    // 4. Second MCP `paper_place_order` must be hard-blocked by the console Kill Switch.
+    let bin_c2 = bin.clone();
+    let mk_c2 = mk.clone();
+    let disc_c2 = disc_path.clone();
+    let mcp_out2 = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(&bin_c2)
+            .env("TAPEHELM_KITE_BIN", &mk_c2)
+            .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+            .env("TAPEHELM_CONSOLE_FILE", &disc_c2)
+            .args(["mcp", "serve", "--mode", "paper-only"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().unwrap();
+            writeln!(
+                stdin,
+                r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"paper_place_order","arguments":{{"exchange":"NFO","symbol":"NIFTY26DECCE","side":"BUY","qty":5,"order_type":"MARKET","market_protection":-1,"client_order_id":"mcp-live-2"}}}}}}"#
+            )
+            .unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    })
+    .await
+    .unwrap();
+
+    let resp2: Value = serde_json::from_str(mcp_out2.lines().next().unwrap()).unwrap();
+    assert_eq!(resp2["result"]["isError"], false, "resp2={resp2}");
+    let body2: Value =
+        serde_json::from_str(resp2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body2["routed_to_console"], true, "body2={body2}");
+    assert_eq!(body2["status"], "blocked", "body2={body2}");
+    assert_eq!(body2["rule"], "DAILY_LOSS_KILL_SWITCH", "body2={body2}");
+
+    let _ = console.kill();
+    let _ = console.wait();
 }

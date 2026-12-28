@@ -647,10 +647,15 @@ async fn handle_positionbook(
         .positions()
         .map(|(tok, pos)| {
             let sym = guard.token_symbols.get(tok).cloned().unwrap_or_default();
+            let prod = guard
+                .position_products
+                .get(tok)
+                .copied()
+                .map_or("NRML", Product::as_str);
             json!({
                 "symbol": sym,
                 "exchange": if sym.ends_with("CE") || sym.ends_with("PE") { "NFO" } else { "NSE" },
-                "product": "NRML",
+                "product": prod,
                 "quantity": pos.qty,
                 "average_price": pos.avg_entry_price.to_string(),
                 "ltp": guard.marks.get(tok).copied().unwrap_or(pos.avg_entry_price).to_string()

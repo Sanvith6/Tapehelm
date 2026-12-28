@@ -321,6 +321,10 @@ pub fn is_mutating_kite_positionals(positionals: &[String]) -> bool {
             | (Some("auth"), Some("logout"))
             | (Some("alerts"), Some("create" | "modify" | "delete"))
             | (
+                Some("baskets"),
+                Some("create" | "place" | "modify" | "delete" | "execute")
+            )
+            | (
                 Some("watchlist"),
                 Some("create" | "rename" | "delete" | "add" | "remove")
             )
@@ -450,6 +454,18 @@ fn inspect_command_recursive(command: &str, depth: u8) -> GuardDecision {
                     reason: "Blocked direct kite --confirm invocation. Route through tapehelm kite ... (L2 paper sandbox) or tapehelm mcp paper tools instead.".to_owned(),
                 };
             }
+            if matches!(
+                (
+                    pos.first().map(String::as_str),
+                    pos.get(1).map(String::as_str),
+                ),
+                (Some("auth"), Some("logout"))
+            ) {
+                return GuardDecision::Block {
+                    rule: "AUTH_LOGOUT_BLOCKED",
+                    reason: "Blocked `kite auth logout`: signing out revokes the user's live Zerodha session immediately without --confirm. The user must sign out manually in their own terminal.".to_owned(),
+                };
+            }
             if is_mutating_kite_positionals(&pos) {
                 return GuardDecision::Block {
                     rule: "LIVE_MUTATION_BLOCKED",
@@ -557,6 +573,42 @@ mod tests {
         assert!(inspect_file_path("/home/dev/.config/kite/config.json").is_blocked());
         assert!(inspect_file_path("/home/dev/.kite//config.json").is_blocked());
         assert!(!inspect_file_path("tests/fixtures/sample_console_tradebook.csv").is_blocked());
+    }
+
+    #[test]
+    fn blocks_auth_logout_with_dedicated_rule_and_gtt_confirm() {
+        let logout = inspect_shell_command("kite auth logout");
+        assert!(matches!(
+            logout,
+            GuardDecision::Block {
+                rule: "AUTH_LOGOUT_BLOCKED",
+                ..
+            }
+        ));
+        let wrapped_logout = inspect_shell_command("bash -c 'kite auth logout --json'");
+        assert!(matches!(
+            wrapped_logout,
+            GuardDecision::Block {
+                rule: "AUTH_LOGOUT_BLOCKED",
+                ..
+            }
+        ));
+        let gtt_confirm = inspect_shell_command("kite gtt place --symbol INFY --confirm");
+        assert!(matches!(
+            gtt_confirm,
+            GuardDecision::Block {
+                rule: "LIVE_CONFIRM_BLOCKED",
+                ..
+            }
+        ));
+        let basket_confirm = inspect_shell_command("kite baskets execute --id 7 --confirm");
+        assert!(matches!(
+            basket_confirm,
+            GuardDecision::Block {
+                rule: "LIVE_CONFIRM_BLOCKED",
+                ..
+            }
+        ));
     }
 
     #[test]

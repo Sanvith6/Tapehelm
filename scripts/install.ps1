@@ -82,7 +82,34 @@ try {
 
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     $DestExe = Join-Path $InstallDir 'tapehelm.exe'
-    Copy-Item -Path $SrcExe -Destination $DestExe -Force
+    $OldExe = Join-Path $InstallDir 'tapehelm.exe.old'
+    if (Test-Path $OldExe) {
+        try {
+            Remove-Item -Path $OldExe -Force -ErrorAction Stop
+        } catch {
+            # Ignore if an older background process still holds tapehelm.exe.old.
+        }
+    }
+
+    $RenamedRunning = $false
+    try {
+        Copy-Item -Path $SrcExe -Destination $DestExe -Force -ErrorAction Stop
+    } catch {
+        if (-not (Test-Path $DestExe)) {
+            throw
+        }
+        $BackupExe = if (Test-Path $OldExe) {
+            Join-Path $InstallDir ("tapehelm.exe.old." + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+        } else {
+            $OldExe
+        }
+        Move-Item -Path $DestExe -Destination $BackupExe -Force -ErrorAction Stop
+        Copy-Item -Path $SrcExe -Destination $DestExe -Force -ErrorAction Stop
+        $RenamedRunning = $true
+    }
+    if ($RenamedRunning) {
+        Write-Host "Note: Replaced a running tapehelm.exe via rename (tapehelm.exe.old). Reload MCP in your IDE to pick up the new version."
+    }
 
     # Add InstallDir to persistent User PATH and current session PATH (idempotent).
     $NormDir = $InstallDir.TrimEnd('\')

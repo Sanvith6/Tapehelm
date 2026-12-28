@@ -299,6 +299,8 @@ pub struct EngineState {
     pub symbol_tokens: BTreeMap<String, InstrumentToken>,
     /// Latest opening entry thesis note per open position token.
     pub position_theses: BTreeMap<InstrumentToken, String>,
+    /// Product type (`MIS` / `CNC` / `NRML` / `MTF`) tracked per open position token.
+    pub position_products: BTreeMap<InstrumentToken, Product>,
     /// Whether `cached_audit` was preloaded from the bundled sample tradebook fixture.
     pub audit_is_sample: bool,
     /// Active resting paper orders (`LIMIT`, `SL`, `SL-M`, `TRAILING_SL`).
@@ -411,6 +413,7 @@ impl EngineState {
             token_symbols,
             symbol_tokens,
             position_theses: BTreeMap::new(),
+            position_products: BTreeMap::new(),
             audit_is_sample: false,
             open_orders: recovered.open_orders,
             cancelled_orders: VecDeque::new(),
@@ -1061,6 +1064,7 @@ impl EngineState {
                     &cid,
                     &symbol,
                     side,
+                    product,
                     match_res.filled_qty,
                     fill_price,
                     match_res.remaining_qty,
@@ -1311,6 +1315,7 @@ impl EngineState {
                     &order.client_order_id,
                     &order.symbol,
                     side,
+                    prod,
                     match_res.filled_qty,
                     fill_price,
                     match_res.remaining_qty,
@@ -1343,6 +1348,7 @@ impl EngineState {
         cid: &str,
         symbol: &str,
         side: Side,
+        product: Product,
         filled_qty: Qty,
         fill_price: Price,
         remaining_qty: Qty,
@@ -1363,9 +1369,13 @@ impl EngineState {
         self.symbol_tokens.insert(symbol.to_owned(), token);
         if self.ledger.position(token).qty == 0 {
             self.position_theses.remove(&token);
-        } else if let Some(ref thesis) = note {
-            if !thesis.trim().is_empty() {
-                self.position_theses.insert(token, thesis.clone());
+            self.position_products.remove(&token);
+        } else {
+            self.position_products.insert(token, product);
+            if let Some(ref thesis) = note {
+                if !thesis.trim().is_empty() {
+                    self.position_theses.insert(token, thesis.clone());
+                }
             }
         }
 
