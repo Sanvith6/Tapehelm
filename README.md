@@ -53,7 +53,7 @@ irm https://raw.githubusercontent.com/Sanvith6/Tapehelm/main/scripts/install.ps1
 Verify GitHub build provenance on any release archive:
 
 ```sh
-gh attestation verify tapehelm-v0.3.2-<platform>.tar.gz --repo Sanvith6/Tapehelm --signer-workflow Sanvith6/Tapehelm/.github/workflows/release.yml
+gh attestation verify tapehelm-v0.3.3-<platform>.tar.gz --repo Sanvith6/Tapehelm --signer-workflow Sanvith6/Tapehelm/.github/workflows/release.yml
 ```
 
 ## Quickstart
@@ -71,11 +71,12 @@ tapehelm agent install --client antigravity   # or claude | cursor | codex | all
 tapehelm guard test                           # 4/4 checks (<100 ms, 0 live kite spawns)
 ```
 
-### 2. `kite-cli` & Desk Traders (Zero-Setup Audit & Sandbox)
+### 2. `kite-cli` & Desk Traders (Terminal-First Controls + Browser Console)
 
 1. Verify local setup offline (zero network calls): `tapehelm doctor --no-live` (or `tapehelm doctor` with `kite` logged in).
-2. Start the local console: `tapehelm up` (or `tapehelm up --mock` after market hours).
-3. Open the printed `http://127.0.0.1:7700/#token=...` URL to view 5-level depth (`Paper Sandbox`), read-only `My Kite` margins/holdings/open orders, and `Options GEX`, or switch to **Tradebook Audit** and drag-and-drop your Zerodha Console CSV (zero data leaves your machine).
+2. Start the local console: `tapehelm up` (or `tapehelm up --mock` after market hours; opens your browser automatically unless `--no-open` is passed, and falls back to a free loopback port if `7700` is busy).
+3. Inspect or halt from any terminal without opening a browser: `tapehelm status`, `tapehelm kill --reason "daily cap"`, `tapehelm unkill`, or generate shell tab completions with `tapehelm completions <powershell|bash|zsh|fish>`.
+4. In the browser (`http://127.0.0.1:7700/#token=...`), view 5-level depth (`Paper Sandbox`), read-only `My Kite` margins/holdings/open orders, and `Options GEX`, or switch to **Tradebook Audit** and drag-and-drop your Zerodha Console CSV (zero data leaves your machine).
 
 ### 3. Retail Algo Builders (OpenAlgo v1 / Python)
 
@@ -105,18 +106,18 @@ cargo build --release -p th-cli
 
 ## Verified Benchmarks
 
-Measured on Windows x86_64 (`rustc`, `--release`, single-machine snapshot for `v0.3.2`; see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for reproduction commands and `EveryNFrames(256)` disk `fsync` disclosure):
+Measured on Windows x86_64 (`rustc`, `--release`, single-machine snapshot for `v0.3.3`; see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for reproduction commands and `EveryNFrames(256)` disk `fsync` disclosure):
 
 | Metric | Measured Result |
 | --- | --- |
-| Release binary size (`tapehelm.exe`, embedded UI) | **`18.83 MB`** (`19,747,328` bytes) |
+| Release binary size (`tapehelm.exe`, embedded UI) | **`18.93 MB`** (`19,844,608` bytes) |
 | Rust `unsafe` lines (`scripts/check_invariants.py`) | **`0`** |
 | Disallowed floats (`f32`/`f64` outside `th-store/src/greeks.rs`) | **`0`** |
-| Isolated order-only `p99` (`SyncPolicy::Never`, 10k orders) | **`5.7 µs`** (`p50 = 1.1 µs`) |
-| Cold WAL replay (100k frames / `27.4 MB`, CRC32 + SHA-256) | **`535 MiB/s`** (`48.8 ms`) |
+| Isolated order-only `p99` (`SyncPolicy::Never`, 10k orders) | **`2.7–5.7 µs`** (`p50 = 1.0 µs`) |
+| Cold WAL replay (100k frames / `27.4 MB`, CRC32 + SHA-256) | **`535–667 MiB/s`** (`39.1–48.8 ms`) |
 | Differential fuzz (`1,000,000 × 2` ops, `seed=2026`, resting OMS) | **`0 paise` drift**, deterministic SHA-256 match |
-| Concurrent soak (8 HTTP clients + OpenAlgo + 4 WS + hostile probes) | `59,352` HTTP reqs, `0` `5xx`, `148,468` WS frames, `relatch=true` |
-| Automated tests (`scripts/verify_all.ps1 -Full`) | **`176` total (`15/15` gates)** (`143` Rust + `2` soak + `15` UI + `1` live console + `4` Python + `11` Playwright E2E/WCAG AA) |
+| Concurrent soak (8 HTTP clients + OpenAlgo + 4 WS + hostile probes) | `52,123` HTTP reqs, `0` `5xx`, `131,120` WS frames, `relatch=true` |
+| Automated tests (`scripts/verify_all.ps1 -Full`) | **`179` total (`15/15` gates)** (`146` Rust + `2` soak + `15` UI + `1` live console + `4` Python + `11` Playwright E2E/WCAG AA) |
 
 > **Fuzzer catch:** An earlier 100k-op differential fuzz run caught a real **2-paisa accounting drift** from rounding `mark * qty` and `avg_entry_price * qty` independently after multi-level sub-paisa VWAP fills. Tracking exact signed integer `cost_basis_paise` in `PaperLedger` eliminated the drift (`max_conservation_drift_paise = 0` across `1M × 2` ops).
 
@@ -130,7 +131,7 @@ Tapehelm is intentionally narrow. Do not treat paper fills or audit output as a 
 - **No hidden or iceberg liquidity:** The matcher sees only the 5 visible depth levels emitted by broker feeds.
 - **No broker RMS or margin rejections:** Pre-trade checks enforce local configured caps (`MAX_ORDER_VALUE`, `MAX_SYMBOL_EXPOSURE`, `DAILY_LOSS_KILL_SWITCH`, SEBI 2026 `MARKET`/commodity-`IOC` pre-flight rules, and default rate limits `9/s`, `380/m`, `4,800/d`, `24 mods` that intentionally leave a safety margin inside `kite-cli`'s published limits of `10/s`, `400/m`, `5,000/d`, `25 mods`), not Zerodha/Dhan SPAN, peak margin, or surveillance blocks.
 - **No live network or exchange latency spikes:** Local microsecond timings (`5.7 µs` order `p99`) measure the in-process Rust risk/matching/WAL path, not real internet RTT, Cloudflare challenges, or NSE matching-engine jitter.
-- **Editor-layer hook boundary (not OS/container isolation):** `PreToolUse` hooks are cooperative editor/agent-harness guardrails — strictly stronger than prompt-only `SKILL.md` rules, but not OS kernel or container isolation against an arbitrary host subprocess invoking `kite --confirm` directly.
+- **Editor-layer hook boundary (not OS/container isolation):** `PreToolUse` hooks are cooperative editor/agent-harness guardrails — strictly stronger than prompt-only `SKILL.md` rules, but not OS kernel or container isolation against an arbitrary host subprocess invoking `kite --confirm` directly. To wrap arbitrary child scripts and shells, run them inside `tapehelm agent shell -- <cmd...>`.
 - **No live fill or profitability guarantees:** Paper execution exists strictly to test bot plumbing, risk guards, and approximate 5-level slippage plus post-April 2026 statutory fees.
 - **Single-user, local, read-only toward Kite, non-advisory:** Zero signals, zero stock or IPO tips, zero telemetry, zero credential/TOTP storage, and zero autonomous live `--confirm` execution.
 
@@ -138,7 +139,7 @@ Tapehelm is intentionally narrow. Do not treat paper fills or audit output as a 
 
 ## Comparison Against Common Alternatives
 
-| Capability | Typical Python Monoliths | Raw CLI / MCP Wrappers | Tapehelm (`v0.3.2`) |
+| Capability | Typical Python Monoliths | Raw CLI / MCP Wrappers | Tapehelm (`v0.3.3`) |
 | --- | --- | --- | --- |
 | Order hot-path `p99` | ~5–50 ms (GIL + ORM) | Network-bound | **`5.7 µs`** (`SyncPolicy::Never`, local) |
 | Price & P&L math | IEEE-754 `float` | Pass-through | Fixed-point `Price(i64)` (`0 paise` drift) |
@@ -146,7 +147,7 @@ Tapehelm is intentionally narrow. Do not treat paper fills or audit output as a 
 | AI / MCP safety | Prompt instructions | Direct CLI forwarding | Fail-closed `READ_ONLY`/`PAPER_ONLY`, hard `--confirm` & SEBI pre-flight blocks |
 | Crash & replay log | SQLite WAL | None | 26-byte CRC32 binary WAL + SHA-256 parity (`535 MiB/s`) |
 | Historical archive | SQLite / CSV | None | Zstd Parquet + deterministic `replay --parquet` |
-| Packaging | Python venv + deps | Runtime scripts | Single `18.83 MB` binary with embedded UI & `rustls` TLS |
+| Packaging | Python venv + deps | Runtime scripts | Single `18.93 MB` binary with embedded UI & `rustls` TLS |
 | License | Often GPL / AGPL | Varies | **Apache-2.0** |
 
 ---
@@ -166,6 +167,7 @@ Auto-detects Zerodha Console, Dhan, Fyers, and Upstox CSVs; computes FIFO round-
 ```sh
 tapehelm agent install --client antigravity         # Google Antigravity (.agents/hooks.json + global ~/.gemini/config/mcp_config.json; add --global or --workspace-mcp)
 tapehelm agent install --client claude --dry-run   # Claude Code / Cursor / Codex PreToolUse hook preview
+tapehelm agent shell -- python my_bot.py           # Prepends a temporary `kite` PATH shim routing every child `kite` call through `tapehelm kite`
 tapehelm hook check --claude-hook --command "kite orders place --symbol INFY --qty 10 --confirm"
 tapehelm kite orders place --symbol INFY --exchange NSE --side BUY --qty 10 --order-type MARKET --market-protection -1 --confirm --json
 ```
@@ -206,6 +208,11 @@ tapehelm mcp serve --mode paper-only
 # Split VPS / desktop mode (pure-Rust rustls TLS + ChaCha20-Poly1305 AEAD RPC)
 tapehelm daemon --bind 0.0.0.0:7700 --broker kite --tls-cert cert.pem --tls-key key.pem --demo-replay
 tapehelm connect --remote https://vps.example:7700 --token <hex-token>
+
+# Terminal-native console controls (works both online via console API and offline via local WAL)
+tapehelm status --json
+tapehelm kill --reason "manual halt"
+tapehelm unkill
 
 # Safe TOML config (rejects credential keys) & read-only P&L watcher
 tapehelm init

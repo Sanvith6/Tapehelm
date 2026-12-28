@@ -615,13 +615,175 @@ fn send_console_agent_event(
         .send();
 }
 
+/// ExitCode-returning dispatcher for `tapehelm agent install|shell`.
+pub fn cmd_agent_exit(args: &[String]) -> ExitCode {
+    if args.first().map(String::as_str) == Some("shell") {
+        return cmd_agent_shell(&args[1..]);
+    }
+    match cmd_agent(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Resolves an existing real `kite` executable on `PATH` (skipping `exclude_dir`) so
+/// `tapehelm agent shell` never recurses into its own shim on read-only pass-through.
+fn find_real_kite_on_path(exclude_dir: &Path) -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("TAPEHELM_KITE_BIN") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let path_var = std::env::var_os("PATH")?;
+    let candidates: &[&str] = if cfg!(windows) {
+        &["kite.exe", "kite.cmd", "kite.bat"]
+    } else {
+        &["kite"]
+    };
+    for dir in std::env::split_paths(&path_var) {
+        if dir == exclude_dir {
+            continue;
+        }
+        for name in candidates {
+            let full = dir.join(name);
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+
+/// Entrypoint for `tapehelm agent shell [-- <CMD...>]`: prepends a temporary `kite` PATH shim
+/// that routes every child `kite` invocation through `tapehelm kite ...`.
+fn cmd_agent_shell(args: &[String]) -> ExitCode {
+    let cmd_tokens: &[String] = match args.first().map(String::as_str) {
+        Some("--") => &args[1..],
+        _ => args,
+    };
+
+    let exe_path = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: failed to locate current tapehelm binary: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let shim_dir = std::env::temp_dir().join(format!(
+        "tapehelm-agent-shell-{}-{}",
+        std::process::id(),
+        now_epoch_millis()
+    ));
+    let _cleanup = TempDirGuard(shim_dir.clone());
+    if let Err(e) = std::fs::create_dir_all(&shim_dir) {
+        eprintln!("error: failed to create agent shell shim dir: {e}");
+        return ExitCode::from(1);
+    }
+
+    let real_kite = find_real_kite_on_path(&shim_dir);
+
+    #[cfg(windows)]
+    {
+        let shim_path = shim_dir.join("kite.cmd");
+        let content = format!("@echo off\r\n\"{}\" kite %*\r\n", exe_path.display());
+        if let Err(e) = std::fs::write(&shim_path, content) {
+            eprintln!("error: failed to write kite.cmd shim: {e}");
+            return ExitCode::from(1);
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shim_path = shim_dir.join("kite");
+        let escaped = exe_path.to_string_lossy().replace('\'', "'\"'\"'");
+        let content = format!("#!/bin/sh\nexec '{escaped}' kite \"$@\"\n");
+        if let Err(e) = std::fs::write(&shim_path, content) {
+            eprintln!("error: failed to write kite shim: {e}");
+            return ExitCode::from(1);
+        }
+        if let Err(e) = std::fs::set_permissions(&shim_path, std::fs::Permissions::from_mode(0o755))
+        {
+            eprintln!("error: failed to chmod kite shim: {e}");
+            return ExitCode::from(1);
+        }
+    }
+
+    let mut path_entries = vec![shim_dir.clone()];
+    if let Some(existing_path) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing_path));
+    }
+    let joined_path = match std::env::join_paths(path_entries) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: failed to construct shimmed PATH: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut child_cmd = if let Some((prog, rest)) = cmd_tokens.split_first() {
+        let prog_low = prog
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(prog)
+            .to_ascii_lowercase();
+        if prog_low == "kite" || prog_low == "kite.exe" || prog_low == "kite.cmd" {
+            let mut c = Command::new(&exe_path);
+            c.arg("kite").args(rest);
+            c
+        } else {
+            let mut c = Command::new(prog);
+            c.args(rest);
+            c
+        }
+    } else {
+        println!("Tapehelm agent shell active: all `kite` invocations route through `tapehelm kite` (type `exit` to leave).");
+        #[cfg(windows)]
+        {
+            let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_owned());
+            Command::new(shell)
+        }
+        #[cfg(not(windows))]
+        {
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
+            Command::new(shell)
+        }
+    };
+
+    child_cmd
+        .env("PATH", joined_path)
+        .env("TAPEHELM_AGENT_SHELL", "1")
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    if let Some(rk) = real_kite {
+        child_cmd.env("TAPEHELM_KITE_BIN", rk);
+    }
+
+    match child_cmd.status() {
+        Ok(status) => status
+            .code()
+            .and_then(|c| u8::try_from(c).ok())
+            .map_or_else(|| ExitCode::from(1), ExitCode::from),
+        Err(e) => {
+            eprintln!("error: failed to launch command in agent shell: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 /// Entrypoint for `tapehelm agent install [--client|--target claude|cursor|codex|antigravity|all] [--global] [--workspace-mcp] [--workspace <DIR>] [--dry-run] [--uninstall] [--home <DIR>]`.
 pub fn cmd_agent(args: &[String]) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
-        return Err("expected `tapehelm agent install [--client claude|cursor|codex|antigravity|all] [--global] [--workspace-mcp] [--dry-run] [--uninstall]`".to_owned());
+        return Err("expected `tapehelm agent install [--client claude|cursor|codex|antigravity|all] [--global] [--workspace-mcp] [--dry-run] [--uninstall]` or `tapehelm agent shell [-- <CMD...>]`".to_owned());
     };
     if sub != "install" {
-        return Err(format!("unknown agent subcommand '{sub}' (expected `install`)"));
+        return Err(format!("unknown agent subcommand '{sub}' (expected `install` or `shell`)"));
     }
 
     let mut target = String::from("claude");
@@ -861,6 +1023,27 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
                     );
                 }
             }
+        }
+    }
+
+    if !dry_run && !uninstall {
+        match target.as_str() {
+            "antigravity" => println!(
+                "Next step (Antigravity): Reload MCP servers in Antigravity (Plugins / MCP -> Refresh, or restart the app) so all 15 Tapehelm tools appear immediately."
+            ),
+            "claude" => println!(
+                "Next step (Claude Code): Start a new Claude Code session (or run /mcp) so the PreToolUse hook and 15 Tapehelm MCP tools load."
+            ),
+            "cursor" => println!(
+                "Next step (Cursor): Reload Cursor (Ctrl+Shift+P -> Developer: Reload Window) or toggle the tapehelm MCP server in Settings -> MCP."
+            ),
+            "codex" => println!(
+                "Next step (Codex): Restart your Codex CLI session so the updated MCP config and 15 Tapehelm tools load."
+            ),
+            "all" => println!(
+                "Next step: Reload MCP in your AI IDE (Antigravity: Plugins/MCP -> Refresh; Claude Code: /mcp or new session; Cursor: Reload Window; Codex: restart session) so all 15 Tapehelm tools appear."
+            ),
+            _ => {}
         }
     }
 
