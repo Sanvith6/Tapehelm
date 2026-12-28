@@ -27,6 +27,7 @@ rustls-pemfile.workspace = true
 rust-embed.workspace = true
 mime_guess.workspace = true
 getrandom.workspace = true
+sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

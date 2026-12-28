@@ -9,11 +9,13 @@ import { RiskWorkspace } from './components/RiskWorkspace';
 import { ToastViewport, type ToastItem, type ToastKind } from './components/Toast';
 import { TopBar, type ThemeMode } from './components/TopBar';
 import type {
+  ApprovalsResponse,
   AuditReport,
   GexResponse,
   HealthResponse,
   KiteAccountResponse,
   PaperResponse,
+  PendingApprovalItem,
   RiskFeedResponse,
   UiOrderType,
   WorkspaceTab,
@@ -37,6 +39,8 @@ export default function App() {
   const [kiteAccountLoading, setKiteAccountLoading] = useState(false);
   const [paper, setPaper] = useState<PaperResponse | null>(null);
   const [risk, setRisk] = useState<RiskFeedResponse | null>(null);
+  const [approvals, setApprovals] = useState<PendingApprovalItem[]>([]);
+  const [decidingApprovalId, setDecidingApprovalId] = useState<string | null>(null);
   const [gex, setGex] = useState<GexResponse | null>(null);
   const [gexUnderlying, setGexUnderlying] = useState<string>('NIFTY');
   const gexUnderlyingRef = useRef<string>('NIFTY');
@@ -152,10 +156,13 @@ export default function App() {
     const reqSeq = requestSeqRef.current + 1;
     requestSeqRef.current = reqSeq;
     try {
-      const [h, p, r] = await Promise.all([
+      const [h, p, r, a] = await Promise.all([
         apiFetch<HealthResponse>('/api/health'),
         apiFetch<PaperResponse>('/api/paper'),
         apiFetch<RiskFeedResponse>('/api/risk/feed'),
+        apiFetch<ApprovalsResponse>('/api/approvals').catch(
+          (): ApprovalsResponse => ({ approvals: [] }),
+        ),
       ]);
       if (reqSeq < appliedSeqRef.current) {
         return;
@@ -164,6 +171,7 @@ export default function App() {
       setHealth(h);
       setPaper(p);
       setRisk(r);
+      setApprovals(a.approvals ?? []);
       setPriceHistory((prev) => {
         const next: Record<string, SparkSample[]> = { ...prev };
         let changed = false;
@@ -640,6 +648,44 @@ export default function App() {
     );
   }
 
+  const approvePending = useCallback(
+    async (id: string, code: string) => {
+      setDecidingApprovalId(id);
+      try {
+        await apiFetch(`/api/approvals/${encodeURIComponent(id)}/approve`, {
+          method: 'POST',
+          body: JSON.stringify({ code, decided_by: 'console_ui' }),
+        });
+        pushToast('success', 'Live command approved', `${id} signed off via browser console.`);
+        await refreshCore();
+      } catch (e) {
+        pushToast('error', 'Approval failed', e instanceof Error ? e.message : String(e));
+      } finally {
+        setDecidingApprovalId(null);
+      }
+    },
+    [pushToast, refreshCore],
+  );
+
+  const rejectPending = useCallback(
+    async (id: string, reason = 'Rejected from browser console') => {
+      setDecidingApprovalId(id);
+      try {
+        await apiFetch(`/api/approvals/${encodeURIComponent(id)}/reject`, {
+          method: 'POST',
+          body: JSON.stringify({ reason, decided_by: 'console_ui' }),
+        });
+        pushToast('info', 'Live command rejected', `${id} rejected and logged to WAL.`);
+        await refreshCore();
+      } catch (e) {
+        pushToast('error', 'Reject failed', e instanceof Error ? e.message : String(e));
+      } finally {
+        setDecidingApprovalId(null);
+      }
+    },
+    [pushToast, refreshCore],
+  );
+
   const hasLiveTicks = (paper?.ticks?.length ?? 0) > 0;
   const demoReplay = Boolean(health?.demo_replay ?? paper?.demo_replay);
   const openOrdersCount = paper?.open_orders?.length ?? 0;
@@ -649,6 +695,7 @@ export default function App() {
   const killSwitchLatchedAtMs =
     risk?.kill_switch_latched_at_ms ?? paper?.kill_switch_latched_at_ms ?? null;
   const modeLabel = health?.mode ?? 'PAPER_ONLY';
+  const pendingApprovals = approvals.filter((item) => item.status === 'pending');
 
   return (
     <div className="th-app-shell">
@@ -666,6 +713,111 @@ export default function App() {
         onTriggerKillSwitch={triggerKillSwitch}
         onResetKillSwitch={resetKillSwitch}
       />
+
+      {pendingApprovals.length > 0 && (
+        <section
+          aria-label="Pending Live Approvals"
+          data-testid="pending-approvals-banner"
+          className="px-4 pt-3"
+        >
+          <div className="flex flex-col gap-2">
+            {pendingApprovals.map((item) => {
+              const busy = decidingApprovalId === item.id;
+              const estInr =
+                item.estimated_value_paise !== null
+                  ? `₹${(item.estimated_value_paise / 100).toLocaleString('en-IN', {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}`
+                  : null;
+              return (
+                <div
+                  key={item.id}
+                  className="th-panel p-3 flex flex-col md:flex-row md:items-center md:justify-between gap-3"
+                  style={{
+                    borderColor: 'var(--warn-border, var(--ask-border))',
+                    background: 'var(--bg-surface)',
+                  }}
+                >
+                  <div className="flex flex-col gap-1 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                      <span
+                        className="th-badge font-semibold"
+                        style={{
+                          background: 'var(--ask-fill)',
+                          borderColor: 'var(--ask-border)',
+                          color: 'var(--ask-fg)',
+                        }}
+                      >
+                        PENDING LIVE APPROVAL
+                      </span>
+                      <span className="font-mono font-semibold" style={{ color: 'var(--text-primary)' }}>
+                        {item.id}
+                      </span>
+                      <span className="th-badge th-badge-mono">{item.command_family}</span>
+                      {estInr && (
+                        <span className="font-mono text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                          Est. {estInr}
+                        </span>
+                      )}
+                      <span className="font-mono text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                        Expires in {item.remaining_ttl_secs}s
+                      </span>
+                      {item.code && (
+                        <span
+                          className="font-mono text-[12px] px-1.5 py-0.5 rounded border"
+                          style={{
+                            borderColor: 'var(--border-strong)',
+                            color: 'var(--text-primary)',
+                            background: 'var(--bg-elevated)',
+                          }}
+                        >
+                          Code: {item.code}
+                        </span>
+                      )}
+                    </div>
+                    <code
+                      className="text-[12px] font-mono break-all"
+                      style={{ color: 'var(--text-primary)' }}
+                    >
+                      kite {item.argv.join(' ')}
+                    </code>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={busy || !item.code}
+                      onClick={() => item.code && void approvePending(item.id, item.code)}
+                      className="th-btn font-semibold"
+                      style={{
+                        background: 'var(--bid-fill)',
+                        borderColor: 'var(--bid-border)',
+                        color: 'var(--bid-fg)',
+                      }}
+                    >
+                      Approve Live
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void rejectPending(item.id)}
+                      className="th-btn font-semibold"
+                      style={{
+                        background: 'var(--ask-fill)',
+                        borderColor: 'var(--ask-border)',
+                        color: 'var(--ask-fg)',
+                      }}
+                    >
+                      Reject
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       <main className="th-workspace">
         {tab === 'l2' && (
@@ -723,6 +875,10 @@ export default function App() {
           <RiskWorkspace
             risk={risk}
             mode={modeLabel}
+            approvals={approvals}
+            decidingApprovalId={decidingApprovalId}
+            onApprovePending={approvePending}
+            onRejectPending={rejectPending}
             onTriggerKillSwitch={triggerKillSwitch}
             onFireTestOrder={fireTestOrder}
           />

@@ -153,6 +153,9 @@ fn main() -> ExitCode {
         "kill" => cmd_kill(rest),
         "unkill" => cmd_unkill(rest),
         "mode" => return cmd_mode(rest),
+        "approvals" => return cmd_approvals(rest),
+        "approve" => return cmd_approve(rest),
+        "reject" => return cmd_reject(rest),
         "agent" => return agent::cmd_agent_exit(rest),
         "completions" => cmd_completions(rest),
         "mcp" => cmd_mcp(rest),
@@ -181,6 +184,9 @@ fn print_usage() {
            tapehelm kill [--reason <text>] [--wal <path>] [--json]\n\
            tapehelm unkill [--wal <path>] [--json]\n\
            tapehelm mode [paper | approve [--max-order-value-inr <rupees>] [--ttl <secs>]] [--json]\n\
+           tapehelm approvals [--json]\n\
+           tapehelm approve <id> [--json]\n\
+           tapehelm reject <id> [--reason <text>] [--json]\n\
            tapehelm doctor [--broker kite|dhan] [--no-live] [--json]\n\
            tapehelm audit [--config <path>] [--csv <path>]... [--max-daily-loss <inr>] [--max-trades-per-day <n>] [--cutoff-hhmm <HH:MM>] [--json]\n\
            tapehelm replay [--chaos <expiry-gamma-spike|rate-limit-429-storm|ws-blackout-partial-race|all> | --parquet <file-or-dir>] [--ticks <n>] [--seed <u64>] [--max-daily-loss <inr>] [--json]\n\
@@ -233,6 +239,18 @@ fn print_subcommand_usage(sub: &str) -> bool {
                tapehelm mode approve [--max-order-value-inr <whole-rupees>] [--ttl <15..=300>] [--json]\n\
              Displays or updates ~/.tapehelm/guard_mode.json.\n\
              Switching to `approve` mode requires an interactive TTY and typing APPROVE verbatim.\n"
+        }
+        "approvals" => {
+            "Usage: tapehelm approvals [--json]\n\
+             Lists pending and recent Two-Key Human Approval requests from the running console.\n"
+        }
+        "approve" => {
+            "Usage: tapehelm approve <id> [--json]\n\
+             Interactively approves a pending live command after verifying the 4-character confirmation code on a TTY.\n"
+        }
+        "reject" => {
+            "Usage: tapehelm reject <id> [--reason <text>] [--json]\n\
+             Rejects a pending live command on the running console.\n"
         }
         "doctor" => {
             "Usage: tapehelm doctor [--config <path>] [--broker kite|dhan] [--no-live] [--json]\n\
@@ -445,16 +463,16 @@ fn cmd_completions(args: &[String]) -> Result<(), String> {
         .ok_or_else(|| "expected shell: bash|zsh|fish|powershell".to_owned())?;
     let script = match shell.as_str() {
         "bash" => {
-            "_tapehelm_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n  COMPREPLY=( $(compgen -W \"version init status kill unkill doctor audit replay record archive up daemon connect watch agent hook guard kite mcp completions --config --help --version --broker --mode --max-daily-loss --webhook --once --no-live --mock --no-open --reason --json\" -- \"$cur\") )\n}\ncomplete -F _tapehelm_completions tapehelm"
+            "_tapehelm_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n  COMPREPLY=( $(compgen -W \"version init status kill unkill mode approvals approve reject doctor audit replay record archive up daemon connect watch agent hook guard kite mcp completions --config --help --version --broker --mode --max-daily-loss --webhook --once --no-live --mock --no-open --reason --json\" -- \"$cur\") )\n}\ncomplete -F _tapehelm_completions tapehelm"
         }
         "zsh" => {
-            "#compdef tapehelm\n_tapehelm() {\n  local -a cmds\n  cmds=(version init status kill unkill doctor audit replay record archive up daemon connect watch agent hook guard kite mcp completions)\n  _describe 'command' cmds\n}\ncompdef _tapehelm tapehelm"
+            "#compdef tapehelm\n_tapehelm() {\n  local -a cmds\n  cmds=(version init status kill unkill mode approvals approve reject doctor audit replay record archive up daemon connect watch agent hook guard kite mcp completions)\n  _describe 'command' cmds\n}\ncompdef _tapehelm tapehelm"
         }
         "fish" => {
-            "complete -c tapehelm -f -a \"version init status kill unkill doctor audit replay record archive up daemon connect watch agent hook guard kite mcp completions\"\ncomplete -c tapehelm -l config -d 'Config file path'\ncomplete -c tapehelm -l max-daily-loss -d 'Daily loss cap in INR'\ncomplete -c tapehelm -l webhook -d 'HTTPS alert webhook URL'\ncomplete -c tapehelm -l once -d 'Run single watch poll'\ncomplete -c tapehelm -l no-live -d 'Offline doctor check only'\ncomplete -c tapehelm -l mock -d 'Run offline demo replay'\ncomplete -c tapehelm -l no-open -d 'Do not auto-open browser'\ncomplete -c tapehelm -l json -d 'JSON output'"
+            "complete -c tapehelm -f -a \"version init status kill unkill mode approvals approve reject doctor audit replay record archive up daemon connect watch agent hook guard kite mcp completions\"\ncomplete -c tapehelm -l config -d 'Config file path'\ncomplete -c tapehelm -l max-daily-loss -d 'Daily loss cap in INR'\ncomplete -c tapehelm -l webhook -d 'HTTPS alert webhook URL'\ncomplete -c tapehelm -l once -d 'Run single watch poll'\ncomplete -c tapehelm -l no-live -d 'Offline doctor check only'\ncomplete -c tapehelm -l mock -d 'Run offline demo replay'\ncomplete -c tapehelm -l no-open -d 'Do not auto-open browser'\ncomplete -c tapehelm -l json -d 'JSON output'"
         }
         "powershell" | "pwsh" => {
-            "Register-ArgumentCompleter -Native -CommandName tapehelm -ScriptBlock {\n  param($wordToComplete)\n  @('version','init','status','kill','unkill','doctor','audit','replay','record','archive','up','daemon','connect','watch','agent','hook','guard','kite','mcp','completions','--config','--broker','--mode','--max-daily-loss','--webhook','--once','--no-live','--mock','--no-open','--reason','--json','--help') | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n}"
+            "Register-ArgumentCompleter -Native -CommandName tapehelm -ScriptBlock {\n  param($wordToComplete)\n  @('version','init','status','kill','unkill','mode','approvals','approve','reject','doctor','audit','replay','record','archive','up','daemon','connect','watch','agent','hook','guard','kite','mcp','completions','--config','--broker','--mode','--max-daily-loss','--webhook','--once','--no-live','--mock','--no-open','--reason','--json','--help') | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n}"
         }
         other => return Err(format!("unsupported shell '{other}' (use bash|zsh|fish|powershell)")),
     };
@@ -1011,6 +1029,295 @@ fn print_guard_mode(cfg: &th_risk::GuardModeConfig, json_mode: bool) {
         );
         println!("Approval TTL:    {}s", cfg.approval_ttl_secs);
     }
+}
+
+fn cmd_approvals(args: &[String]) -> ExitCode {
+    let mut json_mode = false;
+    for a in args {
+        match a.as_str() {
+            "--json" => json_mode = true,
+            other => {
+                eprintln!("error: unknown approvals flag '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let Some((base_url, token)) = agent::resolve_telemetry_target(None) else {
+        eprintln!("error: no running Tapehelm console found (run `tapehelm up` first)");
+        return ExitCode::from(1);
+    };
+    let Ok(client) = build_local_console_client() else {
+        eprintln!("error: failed to create local HTTP client");
+        return ExitCode::from(1);
+    };
+    let resp = match client
+        .get(format!("{base_url}/api/approvals"))
+        .header("X-Tapehelm-Token", &token)
+        .send()
+    {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            eprintln!("error: console returned HTTP {}", r.status());
+            return ExitCode::from(1);
+        }
+        Err(e) => {
+            eprintln!("error: failed to reach console at {base_url}: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let val: serde_json::Value = match resp.json() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: invalid console JSON: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if json_mode {
+        if let Ok(s) = serde_json::to_string_pretty(&val) {
+            println!("{s}");
+        }
+        return ExitCode::SUCCESS;
+    }
+    let rows = val
+        .get("approvals")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let pending: Vec<&serde_json::Value> = rows
+        .iter()
+        .filter(|r| r.get("status").and_then(serde_json::Value::as_str) == Some("pending"))
+        .collect();
+    if pending.is_empty() {
+        println!("No pending live approvals ({} total in history).", rows.len());
+        return ExitCode::SUCCESS;
+    }
+    for item in pending {
+        let id = item.get("id").and_then(serde_json::Value::as_str).unwrap_or("-");
+        let code = item.get("code").and_then(serde_json::Value::as_str).unwrap_or("----");
+        let rem = item
+            .get("remaining_ttl_secs")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let est = item
+            .get("estimated_value_paise")
+            .and_then(serde_json::Value::as_i64)
+            .map(fmt_paise_inr)
+            .unwrap_or_else(|| "n/a".to_owned());
+        let cmd_str = item
+            .get("argv")
+            .and_then(serde_json::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        println!("{id} | code={code} | ttl={rem}s | est={est} | kite {cmd_str}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_approve(args: &[String]) -> ExitCode {
+    use std::io::{IsTerminal, Write};
+
+    let mut json_mode = false;
+    let mut id_opt: Option<String> = None;
+    for a in args {
+        match a.as_str() {
+            "--json" => json_mode = true,
+            s if s.starts_with('-') => {
+                eprintln!("error: unknown approve flag '{s}'");
+                return ExitCode::from(2);
+            }
+            s if id_opt.is_none() => id_opt = Some(s.to_owned()),
+            other => {
+                eprintln!("error: unexpected argument '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let Some(id) = id_opt else {
+        eprintln!("error: usage: tapehelm approve <id> [--json]");
+        return ExitCode::from(2);
+    };
+
+    // Hard TTY Lock (NO env-var bypass): interactive terminal required.
+    if !std::io::stdin().is_terminal() {
+        let msg = "Interactive terminal required to approve a live command. Run `tapehelm approve <id>` directly in your terminal.";
+        if json_mode {
+            println!("{}", json!({ "ok": false, "error": "TTY_REQUIRED", "message": msg }));
+        } else {
+            eprintln!("error [TTY_REQUIRED]: {msg}");
+        }
+        return ExitCode::from(2);
+    }
+
+    let Some((base_url, token)) = agent::resolve_telemetry_target(None) else {
+        eprintln!("error: no running Tapehelm console found (run `tapehelm up` first)");
+        return ExitCode::from(1);
+    };
+    let Ok(client) = build_local_console_client() else {
+        eprintln!("error: failed to create local HTTP client");
+        return ExitCode::from(1);
+    };
+    let list_val: serde_json::Value = match client
+        .get(format!("{base_url}/api/approvals"))
+        .header("X-Tapehelm-Token", &token)
+        .send()
+        .and_then(reqwest::blocking::Response::json)
+    {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: failed to fetch pending approvals: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let Some(item) = list_val
+        .get("approvals")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|r| r.get("id").and_then(serde_json::Value::as_str) == Some(id.as_str()))
+        })
+    else {
+        eprintln!("error: approval '{id}' not found");
+        return ExitCode::from(1);
+    };
+    let cmd_str = item
+        .get("argv")
+        .and_then(serde_json::Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    let est = item
+        .get("estimated_value_paise")
+        .and_then(serde_json::Value::as_i64)
+        .map(fmt_paise_inr)
+        .unwrap_or_else(|| "unknown".to_owned());
+    let rem = item
+        .get("remaining_ttl_secs")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let code_hint = item
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("----");
+
+    eprintln!("Approval ID: {id} (expires in {rem}s)");
+    eprintln!("Command:     kite {cmd_str}");
+    eprintln!("Est. Value:  {est}");
+    eprintln!("Code:        {code_hint}");
+    eprint!("Type the 4-character confirmation code to approve live execution: ");
+    let _ = std::io::stderr().flush();
+    let mut input = String::new();
+    if std::io::stdin().read_line(&mut input).is_err() {
+        eprintln!("error: failed to read confirmation code");
+        return ExitCode::from(1);
+    }
+
+    let resp = match client
+        .post(format!("{base_url}/api/approvals/{id}/approve"))
+        .header("X-Tapehelm-Token", &token)
+        .json(&json!({ "code": input.trim(), "decided_by": "cli_tty" }))
+        .send()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: failed to submit approval: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let ok = resp.status().is_success();
+    let body: serde_json::Value = resp.json().unwrap_or_else(|_| json!({}));
+    if json_mode {
+        if let Ok(s) = serde_json::to_string_pretty(&body) {
+            println!("{s}");
+        }
+    } else if ok {
+        println!("Approved {id} via cli_tty.");
+    } else {
+        eprintln!(
+            "error [{}]: {}",
+            body.get("error").and_then(serde_json::Value::as_str).unwrap_or("APPROVE_FAILED"),
+            body.get("message").and_then(serde_json::Value::as_str).unwrap_or("approval failed")
+        );
+    }
+    if ok { ExitCode::SUCCESS } else { ExitCode::from(2) }
+}
+
+fn cmd_reject(args: &[String]) -> ExitCode {
+    let mut json_mode = false;
+    let mut reason: Option<String> = None;
+    let mut id_opt: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json_mode = true,
+            "--reason" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("error: missing text after --reason");
+                    return ExitCode::from(2);
+                };
+                reason = Some(v.clone());
+                i += 1;
+            }
+            s if s.starts_with('-') => {
+                eprintln!("error: unknown reject flag '{s}'");
+                return ExitCode::from(2);
+            }
+            s if id_opt.is_none() => id_opt = Some(s.to_owned()),
+            other => {
+                eprintln!("error: unexpected argument '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+    let Some(id) = id_opt else {
+        eprintln!("error: usage: tapehelm reject <id> [--reason <text>] [--json]");
+        return ExitCode::from(2);
+    };
+    let Some((base_url, token)) = agent::resolve_telemetry_target(None) else {
+        eprintln!("error: no running Tapehelm console found (run `tapehelm up` first)");
+        return ExitCode::from(1);
+    };
+    let Ok(client) = build_local_console_client() else {
+        eprintln!("error: failed to create local HTTP client");
+        return ExitCode::from(1);
+    };
+    let resp = match client
+        .post(format!("{base_url}/api/approvals/{id}/reject"))
+        .header("X-Tapehelm-Token", &token)
+        .json(&json!({ "reason": reason, "decided_by": "cli_tty" }))
+        .send()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: failed to submit rejection: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let ok = resp.status().is_success();
+    let body: serde_json::Value = resp.json().unwrap_or_else(|_| json!({}));
+    if json_mode {
+        if let Ok(s) = serde_json::to_string_pretty(&body) {
+            println!("{s}");
+        }
+    } else if ok {
+        println!("Rejected {id}.");
+    } else {
+        eprintln!(
+            "error [{}]: {}",
+            body.get("error").and_then(serde_json::Value::as_str).unwrap_or("REJECT_FAILED"),
+            body.get("message").and_then(serde_json::Value::as_str).unwrap_or("reject failed")
+        );
+    }
+    if ok { ExitCode::SUCCESS } else { ExitCode::from(2) }
 }
 
 fn cmd_init(args: &[String]) -> Result<(), String> {

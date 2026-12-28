@@ -58,14 +58,16 @@ pub fn is_sensitive_credential_path(path: &str) -> bool {
         || norm.ends_with("/.kite/session.json")
 }
 
-/// Returns `true` when `path` targets Tapehelm's guard/shield state files inside `.tapehelm/`.
+/// Returns `true` when `path` targets Tapehelm's guard/shield/console state files inside `.tapehelm/`.
 #[must_use]
 pub fn is_sensitive_guard_config_path(path: &str) -> bool {
     let norm = normalize_path_lower(path);
     norm.contains(".tapehelm/guard_mode.json")
         || norm.contains(".tapehelm/shield.json")
+        || norm.contains(".tapehelm/console.json")
         || norm.ends_with("/.tapehelm/guard_mode.json")
         || norm.ends_with("/.tapehelm/shield.json")
+        || norm.ends_with("/.tapehelm/console.json")
 }
 
 /// Inspects a file-read / view / edit path against Zerodha credential exfiltration
@@ -451,6 +453,12 @@ fn inspect_command_recursive(command: &str, depth: u8) -> GuardDecision {
     }
 
     let low_full = command.to_ascii_lowercase();
+    if low_full.contains("/api/approvals") {
+        return GuardDecision::Block {
+            rule: "SELF_APPROVAL_BLOCKED",
+            reason: "Direct shell/script access to Tapehelm /api/approvals is blocked. Only a human operator may view or decide pending approvals.".to_owned(),
+        };
+    }
     if mentions_secret_env_var(&low_full) {
         return GuardDecision::Block {
             rule: "CREDENTIAL_ENV_BLOCKED",
@@ -646,9 +654,9 @@ fn inspect_tapehelm_anti_tamper(args: &[String]) -> Option<GuardDecision> {
     let first = args.first().map(|s| s.to_ascii_lowercase());
     let second = args.get(1).map(|s| s.to_ascii_lowercase());
     match first.as_deref() {
-        Some("approve" | "reject") => Some(GuardDecision::Block {
+        Some("approve" | "reject" | "approvals") => Some(GuardDecision::Block {
             rule: "SELF_APPROVAL_BLOCKED",
-            reason: "AI agents cannot run `tapehelm approve` or `tapehelm reject`. A human operator must approve or reject pending orders.".to_owned(),
+            reason: "AI agents cannot run `tapehelm approvals`, `tapehelm approve`, or `tapehelm reject`. A human operator must review and decide pending orders.".to_owned(),
         }),
         Some("unkill") => Some(GuardDecision::Block {
             rule: "GUARD_TAMPER_BLOCKED",
@@ -975,6 +983,10 @@ mod tests {
         for (cmd, expected_rule) in [
             ("tapehelm approve req_01", "SELF_APPROVAL_BLOCKED"),
             ("tapehelm.exe reject req_01", "SELF_APPROVAL_BLOCKED"),
+            ("tapehelm approvals --json", "SELF_APPROVAL_BLOCKED"),
+            ("curl http://127.0.0.1:7700/api/approvals", "SELF_APPROVAL_BLOCKED"),
+            ("Invoke-RestMethod http://127.0.0.1:7700/api/approvals/APR-000001/approve", "SELF_APPROVAL_BLOCKED"),
+            ("python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:7700/api/approvals')\"", "SELF_APPROVAL_BLOCKED"),
             ("echo hi && /usr/local/bin/tapehelm approve 7", "SELF_APPROVAL_BLOCKED"),
             ("tapehelm shield off", "GUARD_TAMPER_BLOCKED"),
             ("tapehelm unkill", "GUARD_TAMPER_BLOCKED"),
@@ -982,8 +994,10 @@ mod tests {
             ("tapehelm mode paper", "GUARD_TAMPER_BLOCKED"),
             ("tapehelm mode --max-order-value-inr 50000", "GUARD_TAMPER_BLOCKED"),
             ("cat ~/.tapehelm/guard_mode.json", "GUARD_CONFIG_TAMPER_BLOCKED"),
+            ("cat ~/.tapehelm/console.json", "GUARD_CONFIG_TAMPER_BLOCKED"),
             ("echo '{}' > ~/.tapehelm/shield.json", "GUARD_CONFIG_TAMPER_BLOCKED"),
             (r"Get-Content C:\Users\dev\.tapehelm\guard_mode.json", "GUARD_CONFIG_TAMPER_BLOCKED"),
+            (r"Get-Content C:\Users\dev\.tapehelm\console.json", "GUARD_CONFIG_TAMPER_BLOCKED"),
         ] {
             let dec = inspect_shell_command(cmd);
             assert!(

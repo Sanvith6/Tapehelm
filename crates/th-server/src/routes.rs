@@ -40,6 +40,12 @@ pub fn build_router_with_compat(state: AppState, compat_v1: Option<Router>) -> R
         .route("/risk/kill-switch/reset", post(api_reset_kill_switch))
         .route("/risk/agent-event", post(api_risk_agent_event))
         .route("/risk/feed", get(api_risk_feed))
+        .route("/approvals", get(api_approvals_list).post(api_approvals_create))
+        .route("/approvals/:id/status", get(api_approval_status))
+        .route("/approvals/:id/approve", post(api_approval_approve))
+        .route("/approvals/:id/reject", post(api_approval_reject))
+        .route("/approvals/:id/claim", post(api_approval_claim))
+        .route("/approvals/:id/complete", post(api_approval_complete))
         .route("/market/search", get(api_market_search))
         .route("/market/subscribe", post(api_market_subscribe))
         .route("/gex", get(api_gex))
@@ -1329,6 +1335,382 @@ fn audit_json_response(
             Json(val).into_response()
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+fn now_utc_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0_i64, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn approval_error_response(err: crate::approvals::ApprovalError) -> Response {
+    let status = match err.code {
+        "APPROVAL_NOT_FOUND" => StatusCode::NOT_FOUND,
+        "KILL_SWITCH_LATCHED" => StatusCode::CONFLICT,
+        "INVALID_CONFIRMATION_CODE" | "PAYLOAD_HASH_MISMATCH" => StatusCode::FORBIDDEN,
+        "APPROVAL_EXPIRED"
+        | "APPROVAL_ALREADY_CONSUMED"
+        | "APPROVAL_NOT_PENDING"
+        | "APPROVAL_NOT_APPROVED"
+        | "APPROVAL_NOT_REJECTABLE"
+        | "APPROVAL_NOT_CONSUMED" => StatusCode::CONFLICT,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    (
+        status,
+        Json(json!({
+            "ok": false,
+            "error": err.code,
+            "message": err.message
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateApprovalRequest {
+    argv: Vec<String>,
+    command_family: String,
+    #[serde(default)]
+    symbol: Option<String>,
+    #[serde(default)]
+    side: Option<String>,
+    #[serde(default)]
+    quantity: Option<i64>,
+    #[serde(default)]
+    estimated_value_paise: Option<i64>,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+}
+
+async fn api_approvals_create(
+    State(state): State<AppState>,
+    Json(req): Json<CreateApprovalRequest>,
+) -> Response {
+    let now_ms = now_utc_ms();
+    let cfg_ttl = th_risk::load_guard_mode().approval_ttl_secs;
+    let ttl_secs = req.ttl_secs.unwrap_or(cfg_ttl);
+    let created = {
+        let Ok(mut guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        let ks = guard.risk.is_kill_switch_tripped();
+        let params = crate::approvals::QueueApprovalParams {
+            argv: req.argv,
+            command_family: req.command_family,
+            symbol: req.symbol,
+            side: req.side,
+            quantity: req.quantity,
+            estimated_value_paise: req.estimated_value_paise,
+            ttl_secs,
+        };
+        match guard.approvals.queue(params, ks, now_ms) {
+            Ok(rec) => {
+                let sha_short: String = rec.payload_sha256.chars().take(16).collect();
+                guard.record_approval_wal_marker(
+                    "queued",
+                    &rec.id,
+                    &format!("family={}/sha={sha_short}", rec.command_family),
+                );
+                Ok(rec)
+            }
+            Err(e) => Err(e),
+        }
+    };
+
+    match created {
+        Ok(rec) => {
+            let _ = state.events_tx.send(
+                json!({ "type": "ApprovalUpdate", "id": rec.id, "status": rec.status.as_str() })
+                    .to_string(),
+            );
+            // CRITICAL SECURITY INVARIANT: NEVER return `code` to the requesting agent!
+            Json(json!({
+                "id": rec.id,
+                "payload_sha256": rec.payload_sha256,
+                "status": rec.status.as_str(),
+                "created_at_epoch_ms": rec.created_at_epoch_ms,
+                "expires_at_epoch_ms": rec.expires_at_epoch_ms,
+                "command_family": rec.command_family,
+                "estimated_value_paise": rec.estimated_value_paise
+            }))
+            .into_response()
+        }
+        Err(e) => approval_error_response(e),
+    }
+}
+
+async fn api_approvals_list(State(state): State<AppState>) -> Response {
+    let now_ms = now_utc_ms();
+    let items = {
+        let Ok(mut guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        let (list, expired_ids) = guard.approvals.list(now_ms);
+        for eid in expired_ids {
+            guard.record_approval_wal_marker("expired", &eid, "ttl elapsed");
+        }
+        list
+    };
+    let rows: Vec<Value> = items
+        .into_iter()
+        .map(|rec| {
+            let rem_ms = rec.expires_at_epoch_ms.saturating_sub(now_ms).max(0);
+            let rem_secs = rem_ms / 1_000;
+            json!({
+                "id": rec.id,
+                "code": if rec.status == crate::approvals::ApprovalStatus::Pending { Some(rec.code) } else { None },
+                "argv": rec.argv,
+                "command_family": rec.command_family,
+                "payload_sha256": rec.payload_sha256,
+                "symbol": rec.symbol,
+                "side": rec.side,
+                "quantity": rec.quantity,
+                "estimated_value_paise": rec.estimated_value_paise,
+                "status": rec.status.as_str(),
+                "created_at_epoch_ms": rec.created_at_epoch_ms,
+                "expires_at_epoch_ms": rec.expires_at_epoch_ms,
+                "remaining_ttl_secs": rem_secs,
+                "decided_at_epoch_ms": rec.decided_at_epoch_ms,
+                "decided_by": rec.decided_by,
+                "reject_reason": rec.reject_reason,
+                "consumed": rec.consumed,
+                "exit_code": rec.exit_code
+            })
+        })
+        .collect();
+    Json(json!({ "approvals": rows })).into_response()
+}
+
+async fn api_approval_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let now_ms = now_utc_ms();
+    let found = {
+        let Ok(mut guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        let (item, expired_ids) = guard.approvals.get(&id, now_ms);
+        for eid in expired_ids {
+            guard.record_approval_wal_marker("expired", &eid, "ttl elapsed");
+        }
+        item
+    };
+    // CRITICAL SECURITY INVARIANT: NEVER return `code` on `/status` polling!
+    match found {
+        Some(rec) => Json(json!({
+            "id": rec.id,
+            "status": rec.status.as_str(),
+            "expires_at_epoch_ms": rec.expires_at_epoch_ms,
+            "reject_reason": rec.reject_reason
+        }))
+        .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "APPROVAL_NOT_FOUND", "message": format!("Approval '{id}' not found.") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ApproveDecisionRequest {
+    code: String,
+    #[serde(default = "default_decided_by_ui")]
+    decided_by: String,
+}
+
+fn default_decided_by_ui() -> String {
+    "console_ui".to_owned()
+}
+
+async fn api_approval_approve(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ApproveDecisionRequest>,
+) -> Response {
+    let now_ms = now_utc_ms();
+    let decided_by = if req.decided_by == "cli_tty" {
+        "cli_tty"
+    } else {
+        "console_ui"
+    };
+    let res = {
+        let Ok(mut guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        let ks = guard.risk.is_kill_switch_tripped();
+        match guard.approvals.approve(&id, &req.code, decided_by, ks, now_ms) {
+            Ok((rec, expired_ids)) => {
+                for eid in expired_ids {
+                    guard.record_approval_wal_marker("expired", &eid, "ttl elapsed");
+                }
+                guard.record_approval_wal_marker("approved", &rec.id, &format!("by={decided_by}"));
+                Ok(rec)
+            }
+            Err(e) => Err(e),
+        }
+    };
+    match res {
+        Ok(rec) => {
+            let _ = state.events_tx.send(
+                json!({ "type": "ApprovalUpdate", "id": rec.id, "status": rec.status.as_str() })
+                    .to_string(),
+            );
+            Json(json!({
+                "ok": true,
+                "id": rec.id,
+                "status": rec.status.as_str(),
+                "decided_by": rec.decided_by
+            }))
+            .into_response()
+        }
+        Err(e) => approval_error_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RejectDecisionRequest {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default = "default_decided_by_ui")]
+    decided_by: String,
+}
+
+async fn api_approval_reject(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<RejectDecisionRequest>,
+) -> Response {
+    let now_ms = now_utc_ms();
+    let decided_by = if req.decided_by == "cli_tty" {
+        "cli_tty"
+    } else {
+        "console_ui"
+    };
+    let res = {
+        let Ok(mut guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        match guard.approvals.reject(&id, req.reason, decided_by, now_ms) {
+            Ok((rec, expired_ids)) => {
+                for eid in expired_ids {
+                    guard.record_approval_wal_marker("expired", &eid, "ttl elapsed");
+                }
+                guard.record_approval_wal_marker(
+                    "rejected",
+                    &rec.id,
+                    rec.reject_reason.as_deref().unwrap_or("human rejected"),
+                );
+                Ok(rec)
+            }
+            Err(e) => Err(e),
+        }
+    };
+    match res {
+        Ok(rec) => {
+            let _ = state.events_tx.send(
+                json!({ "type": "ApprovalUpdate", "id": rec.id, "status": rec.status.as_str() })
+                    .to_string(),
+            );
+            Json(json!({
+                "ok": true,
+                "id": rec.id,
+                "status": rec.status.as_str(),
+                "reject_reason": rec.reject_reason
+            }))
+            .into_response()
+        }
+        Err(e) => approval_error_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ClaimApprovalRequest {
+    payload_sha256: String,
+}
+
+async fn api_approval_claim(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ClaimApprovalRequest>,
+) -> Response {
+    let now_ms = now_utc_ms();
+    let res = {
+        let Ok(mut guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        let ks = guard.risk.is_kill_switch_tripped();
+        match guard.approvals.claim(&id, &req.payload_sha256, ks, now_ms) {
+            Ok((rec, expired_ids)) => {
+                for eid in expired_ids {
+                    guard.record_approval_wal_marker("expired", &eid, "ttl elapsed");
+                }
+                guard.record_approval_wal_marker("claimed", &rec.id, "single-use lock acquired");
+                Ok(rec)
+            }
+            Err(e) => Err(e),
+        }
+    };
+    match res {
+        Ok(rec) => {
+            let _ = state.events_tx.send(
+                json!({ "type": "ApprovalUpdate", "id": rec.id, "status": rec.status.as_str() })
+                    .to_string(),
+            );
+            Json(json!({
+                "ok": true,
+                "id": rec.id,
+                "status": rec.status.as_str(),
+                "consumed": rec.consumed
+            }))
+            .into_response()
+        }
+        Err(e) => approval_error_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CompleteApprovalRequest {
+    success: bool,
+    exit_code: i32,
+}
+
+async fn api_approval_complete(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<CompleteApprovalRequest>,
+) -> Response {
+    let res = {
+        let Ok(mut guard) = state.engine.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned").into_response();
+        };
+        match guard.approvals.complete(&id, req.success, req.exit_code) {
+            Ok(rec) => {
+                let tr = if req.success { "executed" } else { "failed" };
+                guard.record_approval_wal_marker(tr, &rec.id, &format!("exit={}", req.exit_code));
+                Ok(rec)
+            }
+            Err(e) => Err(e),
+        }
+    };
+    match res {
+        Ok(rec) => {
+            let _ = state.events_tx.send(
+                json!({ "type": "ApprovalUpdate", "id": rec.id, "status": rec.status.as_str() })
+                    .to_string(),
+            );
+            Json(json!({
+                "ok": true,
+                "id": rec.id,
+                "status": rec.status.as_str(),
+                "exit_code": rec.exit_code
+            }))
+            .into_response()
+        }
+        Err(e) => approval_error_response(e),
     }
 }
 

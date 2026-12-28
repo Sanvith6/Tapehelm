@@ -240,5 +240,37 @@ export interface AuditReport {
   round_trips: AuditRoundTrip[];
 }
 
+export interface PendingApprovalItem {
+  id: string;
+  code: string | null;
+  argv: string[];
+  command_family: string;
+  payload_sha256: string;
+  symbol: string | null;
+  side: string | null;
+  quantity: number | null;
+  estimated_value_paise: number | null;
+  status:
+    | 'pending'
+    | 'approved'
+    | 'rejected'
+    | 'expired'
+    | 'consumed'
+    | 'executed'
+    | 'execution_failed';
+  created_at_epoch_ms: number;
+  expires_at_epoch_ms: number;
+  remaining_ttl_secs: number;
+  decided_at_epoch_ms: number | null;
+  decided_by: string | null;
+  reject_reason: string | null;
+  consumed: boolean;
+  exit_code: number | null;
+}
+
+export interface ApprovalsResponse {
+  approvals: PendingApprovalItem[];
+}
+
 export type WorkspaceTab = 'l2' | 'gex' | 'risk' | 'audit';
 export type UiOrderType = 'MARKET' | 'LIMIT' | 'SL' | 'SL-M' | 'TRAILING_SL';
