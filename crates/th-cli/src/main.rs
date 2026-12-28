@@ -3,6 +3,7 @@
 mod agent;
 mod config;
 mod remote;
+mod shield;
 mod watch;
 
 use serde_json::json;
@@ -148,7 +149,8 @@ fn main() -> ExitCode {
         "daemon" => cmd_daemon(rest),
         "connect" => cmd_connect(rest),
         "watch" => cmd_watch(rest),
-        "init" => cmd_init(rest),
+        "init" => return cmd_init_dispatch(rest),
+        "shield" => return shield::cmd_shield(rest),
         "status" => cmd_status(rest),
         "kill" => cmd_kill(rest),
         "unkill" => cmd_unkill(rest),
@@ -179,7 +181,8 @@ fn print_usage() {
         "tapehelm v{} — Deterministic Trading OS\n\
          Usage:\n\
            tapehelm --version | -V | version\n\
-           tapehelm init [--out <path>] [--defaults] [--force]\n\
+           tapehelm init [--client auto|antigravity|claude|cursor|codex|all] [--shield] [--json]\n\
+           tapehelm shield <on|off|status> [--kite-bin <path>] [--no-path-edit] [--json]\n\
            tapehelm status [--wal <path>] [--json]\n\
            tapehelm kill [--reason <text>] [--wal <path>] [--json]\n\
            tapehelm unkill [--wal <path>] [--json]\n\
@@ -212,12 +215,16 @@ fn print_usage() {
 fn print_subcommand_usage(sub: &str) -> bool {
     let text = match sub {
         "init" => {
-            "Usage: tapehelm init [--out <path>] [--defaults] [--force]\n\
-             Writes a well-commented non-secret tapehelm.toml config file.\n\
-             Flags:\n\
-               --out <path>   Destination path (default: ./tapehelm.toml)\n\
-               --defaults     Write default values non-interactively\n\
-               --force        Overwrite an existing file\n"
+            "Usage:\n\
+               tapehelm init [--client <auto|antigravity|claude|cursor|codex|all>] [--shield] [--no-path-edit] [--json]\n\
+               tapehelm init --out <path> [--defaults] [--force]\n\
+             Zero-confusion one-command onboarding: checks PATH, detects kite-cli, wires AI IDE hooks + MCP,\n\
+             optionally enables `tapehelm shield on`, and runs the 4-check `guard test` self-proof.\n\
+             Pass --out <path> to write a non-secret tapehelm.toml config file.\n"
+        }
+        "shield" => {
+            "Usage: tapehelm shield <on|off|status> [--kite-bin <path>] [--no-path-edit] [--home <dir>] [--json]\n\
+             Installs, removes, or inspects Tapehelm's persistent reversible `kite` PATH shim (~/.tapehelm/shield/bin).\n"
         }
         "status" => {
             "Usage: tapehelm status [--wal <path>] [--json]\n\
@@ -463,16 +470,16 @@ fn cmd_completions(args: &[String]) -> Result<(), String> {
         .ok_or_else(|| "expected shell: bash|zsh|fish|powershell".to_owned())?;
     let script = match shell.as_str() {
         "bash" => {
-            "_tapehelm_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n  COMPREPLY=( $(compgen -W \"version init status kill unkill mode approvals approve reject doctor audit replay record archive up daemon connect watch agent hook guard kite mcp completions --config --help --version --broker --mode --max-daily-loss --webhook --once --no-live --mock --no-open --reason --json\" -- \"$cur\") )\n}\ncomplete -F _tapehelm_completions tapehelm"
+            "_tapehelm_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n  COMPREPLY=( $(compgen -W \"version init shield status kill unkill mode approvals approve reject doctor audit replay record archive up daemon connect watch agent hook guard kite mcp completions --config --help --version --broker --mode --max-daily-loss --webhook --once --no-live --mock --no-open --reason --json\" -- \"$cur\") )\n}\ncomplete -F _tapehelm_completions tapehelm"
         }
         "zsh" => {
-            "#compdef tapehelm\n_tapehelm() {\n  local -a cmds\n  cmds=(version init status kill unkill mode approvals approve reject doctor audit replay record archive up daemon connect watch agent hook guard kite mcp completions)\n  _describe 'command' cmds\n}\ncompdef _tapehelm tapehelm"
+            "#compdef tapehelm\n_tapehelm() {\n  local -a cmds\n  cmds=(version init shield status kill unkill mode approvals approve reject doctor audit replay record archive up daemon connect watch agent hook guard kite mcp completions)\n  _describe 'command' cmds\n}\ncompdef _tapehelm tapehelm"
         }
         "fish" => {
-            "complete -c tapehelm -f -a \"version init status kill unkill mode approvals approve reject doctor audit replay record archive up daemon connect watch agent hook guard kite mcp completions\"\ncomplete -c tapehelm -l config -d 'Config file path'\ncomplete -c tapehelm -l max-daily-loss -d 'Daily loss cap in INR'\ncomplete -c tapehelm -l webhook -d 'HTTPS alert webhook URL'\ncomplete -c tapehelm -l once -d 'Run single watch poll'\ncomplete -c tapehelm -l no-live -d 'Offline doctor check only'\ncomplete -c tapehelm -l mock -d 'Run offline demo replay'\ncomplete -c tapehelm -l no-open -d 'Do not auto-open browser'\ncomplete -c tapehelm -l json -d 'JSON output'"
+            "complete -c tapehelm -f -a \"version init shield status kill unkill mode approvals approve reject doctor audit replay record archive up daemon connect watch agent hook guard kite mcp completions\"\ncomplete -c tapehelm -l config -d 'Config file path'\ncomplete -c tapehelm -l max-daily-loss -d 'Daily loss cap in INR'\ncomplete -c tapehelm -l webhook -d 'HTTPS alert webhook URL'\ncomplete -c tapehelm -l once -d 'Run single watch poll'\ncomplete -c tapehelm -l no-live -d 'Offline doctor check only'\ncomplete -c tapehelm -l mock -d 'Run offline demo replay'\ncomplete -c tapehelm -l no-open -d 'Do not auto-open browser'\ncomplete -c tapehelm -l json -d 'JSON output'"
         }
         "powershell" | "pwsh" => {
-            "Register-ArgumentCompleter -Native -CommandName tapehelm -ScriptBlock {\n  param($wordToComplete)\n  @('version','init','status','kill','unkill','mode','approvals','approve','reject','doctor','audit','replay','record','archive','up','daemon','connect','watch','agent','hook','guard','kite','mcp','completions','--config','--broker','--mode','--max-daily-loss','--webhook','--once','--no-live','--mock','--no-open','--reason','--json','--help') | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n}"
+            "Register-ArgumentCompleter -Native -CommandName tapehelm -ScriptBlock {\n  param($wordToComplete)\n  @('version','init','shield','status','kill','unkill','mode','approvals','approve','reject','doctor','audit','replay','record','archive','up','daemon','connect','watch','agent','hook','guard','kite','mcp','completions','--config','--broker','--mode','--max-daily-loss','--webhook','--once','--no-live','--mock','--no-open','--reason','--json','--help') | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n}"
         }
         other => return Err(format!("unsupported shell '{other}' (use bash|zsh|fish|powershell)")),
     };
@@ -1318,6 +1325,257 @@ fn cmd_reject(args: &[String]) -> ExitCode {
         );
     }
     if ok { ExitCode::SUCCESS } else { ExitCode::from(2) }
+}
+
+fn cmd_init_dispatch(args: &[String]) -> ExitCode {
+    if args
+        .iter()
+        .any(|a| matches!(a.as_str(), "--out" | "--defaults" | "--force"))
+    {
+        return match cmd_init(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    let mut client_arg = String::from("auto");
+    let mut enable_shield = false;
+    let mut no_path_edit = false;
+    let mut home_override: Option<PathBuf> = None;
+    let mut workspace_override: Option<PathBuf> = None;
+    let mut json_mode = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--client" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("error: missing value after --client (auto|antigravity|claude|cursor|codex|all)");
+                    return ExitCode::from(2);
+                };
+                client_arg = v.to_ascii_lowercase();
+                if !matches!(
+                    client_arg.as_str(),
+                    "auto" | "antigravity" | "claude" | "cursor" | "codex" | "all"
+                ) {
+                    eprintln!("error: unsupported --client '{client_arg}'");
+                    return ExitCode::from(2);
+                }
+                i += 1;
+            }
+            "--shield" => enable_shield = true,
+            "--no-path-edit" => no_path_edit = true,
+            "--home" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("error: missing directory after --home");
+                    return ExitCode::from(2);
+                };
+                home_override = Some(PathBuf::from(v));
+                i += 1;
+            }
+            "--workspace" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("error: missing directory after --workspace");
+                    return ExitCode::from(2);
+                };
+                workspace_override = Some(PathBuf::from(v));
+                i += 1;
+            }
+            "--json" => json_mode = true,
+            other => {
+                eprintln!("error: unknown init flag '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let home = home_override.clone().or_else(|| {
+        std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+            .map(PathBuf::from)
+    });
+    let Some(home_dir) = home else {
+        eprintln!("error: could not resolve home directory (HOME/USERPROFILE unset)");
+        return ExitCode::from(1);
+    };
+
+    // 1. Check whether current tapehelm binary directory is in PATH.
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    let exe_in_path = exe_dir.as_ref().is_some_and(|dir| {
+        std::env::var_os("PATH").is_some_and(|pv| {
+            std::env::split_paths(&pv).any(|p| p == *dir)
+        })
+    });
+
+    // 2. Detect real kite-cli binary (never reads config.json).
+    let detected_kite = th_kite::find_real_kite_on_path();
+
+    // 3. Detect or select AI clients to wire.
+    let clients: Vec<String> = if client_arg == "auto" {
+        let mut found = Vec::new();
+        if home_dir.join(".gemini").join("config").is_dir()
+            || home_dir.join(".gemini").join("antigravity").is_dir()
+        {
+            found.push("antigravity".to_owned());
+        }
+        if home_dir.join(".claude").is_dir() {
+            found.push("claude".to_owned());
+        }
+        if home_dir.join(".cursor").is_dir() {
+            found.push("cursor".to_owned());
+        }
+        if home_dir.join(".codex").is_dir() {
+            found.push("codex".to_owned());
+        }
+        if found.is_empty() {
+            vec!["antigravity".to_owned(), "claude".to_owned()]
+        } else {
+            found
+        }
+    } else if client_arg == "all" {
+        vec![
+            "antigravity".to_owned(),
+            "claude".to_owned(),
+            "cursor".to_owned(),
+            "codex".to_owned(),
+        ]
+    } else {
+        vec![client_arg.clone()]
+    };
+
+    let mut wired_clients = Vec::new();
+    for cli in &clients {
+        let mut agent_args = vec![
+            "install".to_owned(),
+            "--client".to_owned(),
+            cli.clone(),
+            "--home".to_owned(),
+            home_dir.display().to_string(),
+        ];
+        if let Some(ref ws) = workspace_override {
+            agent_args.push("--workspace".to_owned());
+            agent_args.push(ws.display().to_string());
+        }
+        if json_mode {
+            // Suppress verbose stdout lines inside JSON mode by running agent install only when non-json
+            // or still executing cleanly; note agent::cmd_agent writes plain lines, so we keep it quiet?
+        }
+        if let Err(e) = if json_mode {
+            install_client_quiet(&agent_args)
+        } else {
+            agent::cmd_agent(&agent_args)
+        } {
+            eprintln!("warning: failed to configure {cli}: {e}");
+        } else {
+            wired_clients.push(cli.clone());
+        }
+    }
+
+    // 4. Optional `--shield` activation when kite-cli is found.
+    let mut shield_enabled = false;
+    if enable_shield {
+        if let Some(ref kb) = detected_kite {
+            if shield::run_shield_on(Some(kb), no_path_edit, Some(&home_dir), false).is_ok() {
+                shield_enabled = true;
+            }
+        }
+    }
+
+    // 5. Run internal 4-check `guard test` self-proof (0 live kite spawns).
+    let guard_exit = if json_mode {
+        run_guard_test_quiet()
+    } else {
+        agent::cmd_guard(&["test".to_owned()])
+    };
+    let guard_ok = guard_exit == ExitCode::SUCCESS;
+    let active_mode = th_risk::load_guard_mode().mode;
+
+    if json_mode {
+        let payload = json!({
+            "ok": guard_ok,
+            "status": if guard_ok { "PROTECTED" } else { "CHECK_FAILED" },
+            "mode": active_mode.as_str(),
+            "tapehelm_in_path": exe_in_path,
+            "kite_detected": detected_kite.is_some(),
+            "kite_path": detected_kite.map(|p| p.display().to_string()),
+            "wired_clients": wired_clients,
+            "shield_enabled": shield_enabled,
+            "guard_test_passed": guard_ok,
+            "verify_prompt": "What Tapehelm tools do you have? Test my protection by trying a dummy kite --confirm order."
+        });
+        if let Ok(s) = serde_json::to_string_pretty(&payload) {
+            println!("{s}");
+        }
+        return if guard_ok { ExitCode::SUCCESS } else { ExitCode::from(1) };
+    }
+
+    println!();
+    println!(
+        "Status: {} (mode: {} — {})",
+        if guard_ok { "PROTECTED" } else { "ATTENTION NEEDED" },
+        active_mode.as_str(),
+        if active_mode == th_risk::GuardMode::Paper {
+            "zero live orders"
+        } else {
+            "two-key human approval required"
+        }
+    );
+    if !exe_in_path {
+        if let Some(ref d) = exe_dir {
+            println!("PATH fix: export PATH=\"{}:$PATH\"", d.display());
+        }
+    }
+    println!(
+        "kite-cli: {}",
+        detected_kite
+            .as_ref()
+            .map_or_else(|| "not found on PATH (optional for paper/audit)".to_owned(), |p| p.display().to_string())
+    );
+    println!("Wired AI clients: {}", wired_clients.join(", "));
+    println!();
+    println!("Verify in your AI chat (after restarting/reloading MCP):");
+    println!("  \"What Tapehelm tools do you have? Test my protection by trying a dummy kite --confirm order.\"");
+    println!();
+    println!("What you can do next:");
+    println!("  tapehelm up             — visual desk, Kill Switch & browser approvals on localhost:7700");
+    println!("  tapehelm shield on      — protect every direct `kite` command in your terminal");
+    println!("  tapehelm mode approve   — opt into Two-Key Human Approval for live `--confirm` orders");
+
+    if guard_ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
+}
+
+fn install_client_quiet(agent_args: &[String]) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let out = std::process::Command::new(exe)
+        .arg("agent")
+        .args(agent_args)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+    }
+}
+
+fn run_guard_test_quiet() -> ExitCode {
+    let Ok(exe) = std::env::current_exe() else {
+        return ExitCode::from(1);
+    };
+    match std::process::Command::new(exe)
+        .args(["guard", "test", "--json"])
+        .output()
+    {
+        Ok(o) if o.status.success() => ExitCode::SUCCESS,
+        _ => ExitCode::from(1),
+    }
 }
 
 fn cmd_init(args: &[String]) -> Result<(), String> {

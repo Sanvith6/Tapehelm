@@ -3,6 +3,26 @@
 All notable changes to **Tapehelm** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-28
+
+Two-Key Human-in-the-Loop Approval Gate, transparent reversible `tapehelm shield`, one-command `tapehelm init`, full 6-family `kite-cli` write parity, anti-tamper hooks, and strict POSIX `install.sh` (`19.36 MB` single binary, `15/15` gates PASS, `192` automated tests).
+
+### Added
+- **Two-Key Human Approval Engine (`th-risk::guard_mode`, `th-server::approvals`, `th-cli`, `ui/`):**
+  - Added TTY-locked `~/.tapehelm/guard_mode.json` (`GuardMode::Paper` default, `GuardMode::Approve` opt-in via interactive TTY `tapehelm mode approve --max-order-value-inr <rupees> --ttl <15..=300>` requiring verbatim `APPROVE`).
+  - Added 7 authenticated `/api/approvals/*` endpoints (`X-Tapehelm-Token` & `Authorization: Bearer`) with length-prefixed canonical `argv` SHA-256, CSPRNG 4-char confirmation codes (omitted from `POST /api/approvals` and `/status`), strict single-use atomic `claim` (`APPROVAL_ALREADY_CONSUMED`), and WAL `SessionMarker` audit trail.
+  - Added interactive TTY CLI (`tapehelm approvals`, `tapehelm approve <id>`, `tapehelm reject <id>`) and browser **Pending Live Approval** banner + Tab 3 approval history panel (WCAG 2.1 AA verified).
+- **Transparent Reversible `tapehelm shield` (`th-kite`, `th-cli`):**
+  - Added `tapehelm shield on | off | status` managing `~/.tapehelm/shield/bin` (`kite.cmd` / POSIX `kite`) and `~/.tapehelm/shield.json`, plus central anti-recursion real-`kite` resolution in `KiteAdapter::from_env` and a hard `TAPEHELM_SHIELD_DEPTH` recursion guard.
+- **One-Command Onboarding (`tapehelm init`):**
+  - Upgraded `tapehelm init [--client auto|antigravity|claude|cursor|codex|all] [--shield] [--json]` to check `PATH`, detect `kite-cli`, sync dual Antigravity directories (`~/.gemini/config/` & `~/.gemini/antigravity/`), run `4/4 guard test`, and print plain-English next steps (preserving `--out`/`--defaults`/`--force` for `tapehelm.toml`).
+- **Full 6-Family Write Parity & Anti-Tamper Hooks (`th-risk`):**
+  - Covered all 6 official `kite-cli` write families (`orders`, `gtt`, `portfolio convert`, `alerts create|modify|enable|disable|delete`, `watchlist`, `request post|put|delete`), `AUTH_LOGIN_BLOCKED` & `AUTH_LOGOUT_BLOCKED`, `--dry-run` precedence in `tapehelm kite`, `$(...)`/backtick/Windows-path subshells, and anti-self-approval rules (`SELF_APPROVAL_BLOCKED`, `GUARD_TAMPER_BLOCKED`, `GUARD_CONFIG_TAMPER_BLOCKED`).
+
+### Fixed
+- **Strict POSIX `scripts/install.sh` (`dash` on Ubuntu/Debian):**
+  - Removed all bashisms (`#!/bin/sh`, `set -eu`, `[ ... ]`, `=`, no `pipefail`/`[[`), added fail-closed `latest` tag validation, and added a permanent POSIX linter in `scripts/test_installers.py`.
+
 ## [0.3.3] - 2026-12-28
 
 Terminal-native `status`/`kill`/`unkill` controls, zero-friction `tapehelm up` (auto-open + smart port fallback), `tapehelm agent shell` subprocess `PATH` shim, and client-specific MCP reload hints (`18.93 MB` single binary, `15/15` gates PASS, `179` automated tests).

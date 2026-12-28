@@ -74,7 +74,7 @@ fn cli_version_completions_doctor_audit_replay_record_and_archive() {
     for flag in ["--version", "-V"] {
         let out = Command::new(&bin).arg(flag).output().unwrap();
         assert_eq!(out.status.code(), Some(0));
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tapehelm 0.3.3");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tapehelm 0.4.0");
     }
 
     // completions for all 4 shells
@@ -1319,6 +1319,7 @@ async fn console_attached_mcp_shares_live_state_and_obeys_kill_switch() {
     let _ = console.wait();
 }
 
+
 #[tokio::test]
 async fn status_kill_unkill_and_completions_e2e() {
     let bin = tapehelm_bin();
@@ -1451,6 +1452,7 @@ async fn status_kill_unkill_and_completions_e2e() {
     let _ = console.wait();
 }
 
+
 #[tokio::test]
 async fn up_auto_falls_back_when_default_port_7700_is_busy() {
     let bin = tapehelm_bin();
@@ -1503,6 +1505,7 @@ async fn up_auto_falls_back_when_default_port_7700_is_busy() {
     let _ = console.kill();
     let _ = console.wait();
 }
+
 
 #[test]
 fn agent_shell_path_shim_intercepts_child_script_confirm() {
@@ -2086,4 +2089,160 @@ async fn phase2_two_key_approval_full_lifecycle_and_security() {
 
     let _ = console.kill();
     let _ = console.wait();
+}
+#[test]
+fn phase3_init_wires_dual_antigravity_dirs_and_passes_guard_test() {
+    let bin = tapehelm_bin();
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(fake_home.join(".gemini").join("config")).unwrap();
+    std::fs::create_dir_all(fake_home.join(".gemini").join("antigravity")).unwrap();
+
+    let out = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .args([
+            "init",
+            "--client",
+            "auto",
+            "--no-path-edit",
+            "--home",
+            fake_home.to_str().unwrap(),
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "init failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["status"], "PROTECTED");
+    assert_eq!(v["mode"], "paper");
+    assert_eq!(v["guard_test_passed"], true);
+    assert!(fake_home.join(".gemini").join("config").join("mcp_config.json").is_file());
+    assert!(fake_home.join(".gemini").join("antigravity").join("mcp_config.json").is_file());
+}
+
+#[test]
+fn phase3_shield_on_shim_no_recursion_and_shield_off() {
+    let bin = tapehelm_bin();
+    let mk = mock_kite_bin();
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path();
+    let no_console = tmp.path().join("no_console_shield.json");
+
+    // 1. Enable shield with --no-path-edit (isolated temp home, zero registry/profile edits).
+    let on = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .args([
+            "shield",
+            "on",
+            "--kite-bin",
+            mk.to_str().unwrap(),
+            "--no-path-edit",
+            "--home",
+            fake_home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        on.status.success(),
+        "shield on failed: stderr={}",
+        String::from_utf8_lossy(&on.stderr)
+    );
+    let on_val: Value = serde_json::from_slice(&on.stdout).unwrap();
+    assert_eq!(on_val["enabled"], true);
+    let shim_path = PathBuf::from(on_val["shim_path"].as_str().unwrap());
+    assert!(shim_path.is_file());
+
+    // 2. `shield status --json` reports enabled + real_kite_exists.
+    let st = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .args(["shield", "status", "--home", fake_home.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    let st_val: Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(st_val["enabled"], true);
+    assert_eq!(st_val["real_kite_exists"], true);
+    assert_eq!(st_val["active_mode"], "paper");
+
+    // 3. Invoke generated shim with `--confirm` -> intercepted in paper mode (zero recursion, exit 0).
+    let mut shim_cmd = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", shim_path.to_str().unwrap()]);
+        c
+    } else {
+        Command::new(&shim_path)
+    };
+    let shim_out = shim_cmd
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .env("TAPEHELM_CONSOLE_FILE", &no_console)
+        .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+        .args([
+            "orders",
+            "place",
+            "--symbol",
+            "INFY",
+            "--exchange",
+            "NSE",
+            "--side",
+            "BUY",
+            "--qty",
+            "10",
+            "--order-type",
+            "MARKET",
+            "--market-protection",
+            "-1",
+            "--confirm",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        shim_out.status.code(),
+        Some(0),
+        "shim failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&shim_out.stdout),
+        String::from_utf8_lossy(&shim_out.stderr)
+    );
+    let sv: Value = serde_json::from_slice(&shim_out.stdout).unwrap();
+    assert_eq!(sv["paper"], true);
+    assert_eq!(sv["intercepted_by"], "tapehelm");
+    assert_eq!(sv["live_confirm_blocked"], true);
+
+    // 4. Recursion guard: TAPEHELM_SHIELD_DEPTH=1 fails closed immediately with SHIELD_RECURSION_BLOCKED.
+    let rec = Command::new(&bin)
+        .env("TAPEHELM_SHIELD_DEPTH", "1")
+        .args(["kite", "doctor"])
+        .output()
+        .unwrap();
+    assert_eq!(rec.status.code(), Some(2));
+    let rv: Value = serde_json::from_slice(&rec.stdout).unwrap();
+    assert_eq!(rv["rule"], "SHIELD_RECURSION_BLOCKED");
+
+    // 5. `shield off --no-path-edit` removes shim & shield.json cleanly.
+    let off = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .args(["shield", "off", "--no-path-edit", "--home", fake_home.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(off.status.success());
+    let off_val: Value = serde_json::from_slice(&off.stdout).unwrap();
+    assert_eq!(off_val["enabled"], false);
+    assert_eq!(off_val["shim_removed"], true);
+    assert!(!shim_path.exists());
 }

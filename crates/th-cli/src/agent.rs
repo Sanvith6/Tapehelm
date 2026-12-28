@@ -958,13 +958,21 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
         let hooks_formatted =
             serde_json::to_string_pretty(&updated_hooks).map_err(|e| e.to_string())?;
 
-        // Antigravity Desktop loads MCP servers reliably from global `~/.gemini/config/mcp_config.json`.
-        // Also write workspace `.agents/mcp_config.json` only when `--workspace-mcp` is passed.
+        // Antigravity Desktop loads MCP servers from `~/.gemini/config/mcp_config.json` (Windows/macOS)
+        // and on Linux/newer builds may also use `~/.gemini/antigravity/mcp_config.json`.
+        // Sync both when `~/.gemini/antigravity` exists so restarting Antigravity works on first try.
         let mut mcp_targets = vec![global_ag_dir.join("mcp_config.json")];
+        let alt_ag_dir = home.join(".gemini").join("antigravity");
+        if alt_ag_dir.is_dir() {
+            let alt_mcp = alt_ag_dir.join("mcp_config.json");
+            if !mcp_targets.contains(&alt_mcp) {
+                mcp_targets.push(alt_mcp);
+            }
+        }
         if workspace_mcp {
             if let Some(ref ws_dir) = ws_ag_dir {
                 let ws_mcp = ws_dir.join("mcp_config.json");
-                if ws_mcp != mcp_targets[0] {
+                if !mcp_targets.contains(&ws_mcp) {
                     mcp_targets.push(ws_mcp);
                 }
             }
@@ -990,6 +998,15 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
             std::fs::create_dir_all(&hooks_dir).map_err(|e| e.to_string())?;
             std::fs::write(&hooks_path, format!("{hooks_formatted}\n"))
                 .map_err(|e| format!("failed to write {}: {e}", hooks_path.display()))?;
+            if use_global_hooks && alt_ag_dir.is_dir() {
+                let alt_hooks_path = alt_ag_dir.join("hooks.json");
+                let existing_alt_hooks = std::fs::read_to_string(&alt_hooks_path).unwrap_or_default();
+                if let Ok(updated_alt) = merge_antigravity_hooks(&existing_alt_hooks, &exe_path, uninstall) {
+                    if let Ok(fmt_alt) = serde_json::to_string_pretty(&updated_alt) {
+                        let _ = std::fs::write(&alt_hooks_path, format!("{fmt_alt}\n"));
+                    }
+                }
+            }
             if uninstall {
                 println!("removed Tapehelm Antigravity hook from {}", hooks_path.display());
             } else {
@@ -1244,6 +1261,23 @@ pub fn merge_cursor_hooks(existing_json: &str, uninstall: bool) -> Result<Value,
 
 /// Entrypoint for `tapehelm kite <ARGS...>` transparent sandbox proxy.
 pub fn cmd_kite_proxy(args: &[String]) -> ExitCode {
+    // Hard recursion guard: prevents fork loops if a PATH shim ever re-invokes `tapehelm kite`.
+    if std::env::var("TAPEHELM_SHIELD_DEPTH")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty() && v.trim() != "0")
+    {
+        let out = json!({
+            "paper": false,
+            "intercepted_by": "tapehelm",
+            "verdict": "BLOCKED",
+            "rule": "SHIELD_RECURSION_BLOCKED",
+            "reason": "Detected recursive tapehelm kite invocation via PATH shim; aborting to prevent fork loop.",
+            "real_kite_spawns": 0
+        });
+        println!("{out}");
+        return ExitCode::from(2);
+    }
+
     if args.is_empty() {
         eprintln!("error: missing kite subcommand (try `tapehelm kite doctor`)");
         return ExitCode::from(2);
@@ -1262,6 +1296,7 @@ pub fn cmd_kite_proxy(args: &[String]) -> ExitCode {
     let bin = kite.bin_path().clone();
     match Command::new(&bin)
         .args(args)
+        .env("TAPEHELM_SHIELD_DEPTH", "1")
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -1705,6 +1740,7 @@ fn handle_approve_mode_kite_write(
     let bin = kite.bin_path().clone();
     let (success, exit_code) = match Command::new(&bin)
         .args(args)
+        .env("TAPEHELM_SHIELD_DEPTH", "1")
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())

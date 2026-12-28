@@ -155,6 +155,79 @@ struct RawTrade {
     fill_timestamp: String,
 }
 
+/// Returns `true` when `path` points inside Tapehelm's persistent shield or ephemeral agent-shell shim directory.
+#[must_use]
+pub fn is_tapehelm_shim_path(path: &std::path::Path) -> bool {
+    let norm = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    norm.contains("/.tapehelm/shield/bin")
+        || norm.ends_with(".tapehelm/shield/bin")
+        || norm.contains("tapehelm-agent-shell-")
+}
+
+/// Central anti-recursion real-`kite` binary resolver:
+/// 1. Explicit `TAPEHELM_KITE_BIN` env var (if set and NOT inside `~/.tapehelm/shield/bin`).
+/// 2. `~/.tapehelm/shield.json`'s `real_kite_path` (if file exists and NOT a Tapehelm shim).
+/// 3. Scanning `PATH` for `kite` / `kite.exe` while skipping Tapehelm shim directories.
+/// 4. Fallback `PathBuf::from("kite")`.
+#[must_use]
+pub fn resolve_real_kite_bin() -> PathBuf {
+    if let Some(env_bin) = std::env::var_os(ENV_KITE_BIN).filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(env_bin);
+        if !is_tapehelm_shim_path(&candidate) {
+            return candidate;
+        }
+    }
+
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+    {
+        let shield_json = PathBuf::from(home).join(".tapehelm").join("shield.json");
+        if let Ok(raw) = std::fs::read_to_string(&shield_json) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(real_str) = val.get("real_kite_path").and_then(Value::as_str) {
+                    let trimmed = real_str.trim();
+                    if !trimmed.is_empty() {
+                        let candidate = PathBuf::from(trimmed);
+                        if candidate.is_file() && !is_tapehelm_shim_path(&candidate) {
+                            return candidate;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(found) = find_real_kite_on_path() {
+        return found;
+    }
+
+    PathBuf::from("kite")
+}
+
+/// Scans `PATH` for a real `kite` executable, explicitly skipping Tapehelm shim directories.
+#[must_use]
+pub fn find_real_kite_on_path() -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let candidates: &[&str] = if cfg!(windows) {
+        &["kite.exe", "kite.cmd", "kite.bat"]
+    } else {
+        &["kite"]
+    };
+    for dir in std::env::split_paths(&path_var) {
+        if is_tapehelm_shim_path(&dir) {
+            continue;
+        }
+        for name in candidates {
+            let full = dir.join(name);
+            if full.is_file() && !is_tapehelm_shim_path(&full) {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+
 /// Fail-closed subprocess adapter invoking Zerodha `kite-cli` directly (no shell).
 #[derive(Debug, Clone)]
 pub struct KiteAdapter {
@@ -163,13 +236,13 @@ pub struct KiteAdapter {
 }
 
 impl KiteAdapter {
-    /// Creates an adapter resolving the binary from `TAPEHELM_KITE_BIN` (fallback: `"kite"`).
+    /// Creates an adapter resolving the real `kite` binary via [`resolve_real_kite_bin`].
     #[must_use]
     pub fn from_env(mode: ExecutionMode) -> Self {
-        let bin = std::env::var_os(ENV_KITE_BIN)
-            .filter(|v| !v.is_empty())
-            .map_or_else(|| PathBuf::from("kite"), PathBuf::from);
-        Self { bin, mode }
+        Self {
+            bin: resolve_real_kite_bin(),
+            mode,
+        }
     }
 
     /// Creates an adapter targeting an explicit binary path and [`ExecutionMode`].
