@@ -1,6 +1,6 @@
 ---
 name: tapehelm
-description: Safe local-first trading OS, L2 paper sandbox, Black-76 GEX analyzer, counterfactual tradebook auditor, and fail-closed AI risk firewall for Zerodha kite-cli and DhanHQ.
+description: Zero-unsafe Rust AI-agent firewall, 5-level L2 paper sandbox, Black-76 GEX analyzer, and tradebook auditor for Zerodha kite-cli and DhanHQ.
 ---
 
 # Tapehelm Agent Skill
@@ -15,7 +15,9 @@ Use Tapehelm whenever working with Zerodha `kite-cli`, Indian F&O/equity market 
    - `tapehelm mcp` tool `paper_place_order`.
 4. Read-only `kite` commands (`kite doctor`, `kite market quote`, `kite options chain`, `kite portfolio holdings|positions`, `kite user margins`) are permitted without `--confirm`.
 
-## Available Zero-OAuth Local MCP Tools (`tapehelm mcp serve --mode paper-only`)
+## Available Local Stdio MCP Tools (`tapehelm mcp serve --mode paper-only`)
+
+Install hooks and MCP registration via `tapehelm agent install --client <claude|cursor|codex|antigravity>` (for Google Antigravity: workspace `.agents/hooks.json` + global `~/.gemini/config/mcp_config.json`), then verify 4/4 checks with `tapehelm guard test`.
 
 ### Read-Only Market & Risk Tools
 - `get_quote`: Fetch a 5-level L2 quote (`EXCHANGE:SYMBOL`, e.g., `NSE:INFY`).
@@ -37,5 +39,5 @@ Use Tapehelm whenever working with Zerodha `kite-cli`, Indian F&O/equity market 
   - `tapehelm kite doctor`
   - `tapehelm kite --json market quote NSE:INFY`
   - `tapehelm kite --json options chain NIFTY --strikes 6`
-- Any mutating command or `--confirm` is intercepted locally (real `kite` is NEVER spawned) and evaluated through the paper RiskKernel + L2 engine:
-  - `tapehelm kite orders place --exchange NSE --tradingsymbol INFY --transaction-type BUY --quantity 10 --json`
+- Any mutating command or `--confirm` is intercepted locally (real `kite` is NEVER spawned) and evaluated through the paper RiskKernel + L2 engine (pass `--market-protection -1` for MARKET orders under the SEBI 2026 pre-flight guard):
+  - `tapehelm kite orders place --exchange NSE --tradingsymbol INFY --transaction-type BUY --quantity 10 --market-protection -1 --json`

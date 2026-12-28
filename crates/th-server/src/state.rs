@@ -20,6 +20,8 @@ const MAX_RISK_FEED: usize = 200;
 const MAX_RECENT_FILLS: usize = 100;
 const MAX_LATENCY_SAMPLES: usize = 2_000;
 const MAX_ORDER_NOTE_CHARS: usize = 160;
+/// Maximum number of unique `EXCHANGE:SYMBOL` instruments tracked by the live tick supervisor.
+pub const MAX_LIVE_SUBSCRIPTIONS: usize = 25;
 
 /// Durable WAL `SessionMarker` note written when the manual kill switch is latched (legacy prefix).
 pub const KILL_SWITCH_LATCHED_MARKER: &str = "KILL_SWITCH:LATCHED";
@@ -313,6 +315,11 @@ pub struct EngineState {
     pub cached_gex: Option<ChainGexReport>,
     /// Cached forensic audit report.
     pub cached_audit: Option<AuditReport>,
+    /// TTL-cached strictly read-only `My Kite` account snapshot.
+    pub kite_account_cache: Option<(Instant, th_kite::KiteAccountSnapshot)>,
+    /// Optional watch sender notifying the live `kite stream ticks` supervisor of dynamic
+    /// `EXCHANGE:SYMBOL` additions from `POST /api/market/subscribe`.
+    pub live_subscriptions: Option<tokio::sync::watch::Sender<Vec<String>>>,
     /// Human-readable reason the kill switch is currently latched, if any.
     pub kill_switch_reason: Option<String>,
     /// UTC epoch milliseconds when the kill switch was latched, if recorded.
@@ -412,6 +419,8 @@ impl EngineState {
             latencies_ns: VecDeque::new(),
             cached_gex: None,
             cached_audit: None,
+            kite_account_cache: None,
+            live_subscriptions: None,
             kill_switch_reason,
             kill_switch_latched_at_ms,
             order_seq: recovered.max_order_seq,
@@ -466,6 +475,28 @@ impl EngineState {
             .map_err(|e| e.to_string())?;
         self.wal.flush_and_sync().map_err(|e| e.to_string())?;
         Ok(seq)
+    }
+
+    /// Appends `display` (`EXCHANGE:SYMBOL`) to the deduplicated live stream subscription list
+    /// (capped at [`MAX_LIVE_SUBSCRIPTIONS`], preserving exchange prefix) and notifies the
+    /// running stream supervisor via `live_subscriptions`. Returns `true` when the list changed.
+    pub fn add_live_subscription(&mut self, display: &str) -> bool {
+        let clean = display.trim().to_ascii_uppercase();
+        if clean.is_empty() || self.demo_replay {
+            return false;
+        }
+        let Some(ref tx) = self.live_subscriptions else {
+            return false;
+        };
+        let mut list = tx.borrow().clone();
+        if list.iter().any(|s| s.eq_ignore_ascii_case(&clean)) {
+            return false;
+        }
+        if list.len() >= MAX_LIVE_SUBSCRIPTIONS {
+            return false;
+        }
+        list.push(clean);
+        tx.send(list).is_ok()
     }
 
     /// Registers an explicit `instrument_token -> (exchange, tradingsymbol)` mapping.
@@ -1598,5 +1629,49 @@ mod tests {
             sanitize_note(Some(&long)).map(|s| s.chars().count()),
             Some(MAX_ORDER_NOTE_CHARS)
         );
+    }
+
+    #[test]
+    fn live_subscriptions_deduplicate_cap_at_25_and_skip_demo_replay() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wal_path = dir.path().join("subs.wal");
+        let (wal, _) =
+            th_wal::WalWriter::open_or_recover_with_policy(&wal_path, th_wal::SyncPolicy::Never)
+                .unwrap();
+        let kite = KiteAdapter::from_env(ExecutionMode::PaperOnly);
+        let mut engine = EngineState::new(
+            ExecutionMode::PaperOnly,
+            kite,
+            wal,
+            Warehouse::new(dir.path()),
+            "NIFTY".to_owned(),
+        );
+        let (tx, mut rx) = tokio::sync::watch::channel(vec!["NSE:INFY".to_owned()]);
+        engine.live_subscriptions = Some(tx);
+
+        // Case-insensitive duplicate is ignored.
+        assert!(!engine.add_live_subscription("nse:infy"));
+        assert!(!rx.has_changed().unwrap());
+
+        // Demo-replay mode ignores live resubscriptions.
+        engine.demo_replay = true;
+        assert!(!engine.add_live_subscription("BSE:ENCUBE"));
+        engine.demo_replay = false;
+
+        // Distinct EXCHANGE:SYMBOL appends and notifies watch receiver.
+        assert!(engine.add_live_subscription("bse:encube"));
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(
+            rx.borrow_and_update().clone(),
+            vec!["NSE:INFY".to_owned(), "BSE:ENCUBE".to_owned()]
+        );
+
+        // Capped strictly at MAX_LIVE_SUBSCRIPTIONS (25).
+        for idx in 2..MAX_LIVE_SUBSCRIPTIONS {
+            assert!(engine.add_live_subscription(&format!("NSE:SYM{idx}")));
+        }
+        assert_eq!(rx.borrow_and_update().len(), MAX_LIVE_SUBSCRIPTIONS);
+        assert!(!engine.add_live_subscription("NSE:OVERFLOW"));
+        assert_eq!(rx.borrow().len(), MAX_LIVE_SUBSCRIPTIONS);
     }
 }

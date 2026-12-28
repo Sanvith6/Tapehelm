@@ -675,6 +675,12 @@ label.th-dropzone:focus-within {
   vertical-align: middle;
 }
 
+.th-table tbody td.th-cell-wrap {
+  white-space: normal;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
 /* Compact Empty State (~72px) */
 .th-empty-state {
   min-height: 72px;

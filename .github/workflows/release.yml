@@ -115,6 +115,10 @@ jobs:
     name: Publish GitHub Release
     needs: build-binaries
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
 
@@ -143,6 +147,15 @@ jobs:
               -e "s/<REPLACE_WITH_SHA256_FROM_SHA256SUMS_TXT>/${WIN_SHA_UPPER}/g" \
               packaging/winget/tapehelm.yaml > "release-assets/tapehelm-${TAG}.yaml"
           cat "release-assets/tapehelm-${TAG}.yaml"
+
+      - name: Attest build provenance
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            release-assets/*.tar.gz
+            release-assets/*.zip
+            release-assets/SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

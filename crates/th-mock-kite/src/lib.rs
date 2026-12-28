@@ -888,6 +888,16 @@ fn handle_stream_ticks(
     if symbols.is_empty() && token_flags.is_empty() {
         return CliOutput::usage_error("error: stream ticks requires at least one symbol or --token");
     }
+    if let Some(log_path) = std::env::var_os("MOCK_KITE_STREAM_LOG").filter(|v| !v.is_empty()) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+        {
+            let _ = writeln!(f, "{}", symbols.join(" "));
+        }
+    }
     let mode = flags.get("mode").and_then(Value::as_str).unwrap_or("full");
     let limit: u64 = flags
         .get("limit")
@@ -904,6 +914,14 @@ fn handle_stream_ticks(
         .first()
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(408_065);
+    let sleep_ms: u64 = std::env::var("MOCK_KITE_STREAM_SLEEP_MS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(5_000);
+    if sleep_ms > 0 {
+        std::thread::sleep(Duration::from_millis(sleep_ms));
+    }
 
     let mut ticks = Vec::with_capacity(count as usize);
     for i in 0..count {

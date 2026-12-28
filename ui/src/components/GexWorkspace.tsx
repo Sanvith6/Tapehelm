@@ -191,10 +191,15 @@ export function GexWorkspace({
             </span>
           </div>
           <div className="th-kpi-value" style={{ color: 'var(--vwap-fg)' }}>
-            {gex?.gamma_flip_price ? formatPriceE4Inr(gex.gamma_flip_price) : 'Unbounded'}
+            {gex?.gamma_flip_price ? formatPriceE4Inr(gex.gamma_flip_price) : 'Beyond Range'}
           </div>
           <div className="th-kpi-sub font-mono-num">
-            <span>{flipDistancePct ?? 'Single-signed regime'}</span>
+            <span>
+              {flipDistancePct ??
+                (isPositiveRegime
+                  ? 'Net GEX stays positive across strike grid'
+                  : 'Net GEX stays negative across strike grid')}
+            </span>
           </div>
         </div>
 
@@ -239,6 +244,26 @@ export function GexWorkspace({
             </span>
           </div>
         </div>
+      </div>
+
+      {/* Compact Plain-English GEX Glossary */}
+      <div
+        className="px-3 py-1.5 rounded-md border flex items-center gap-x-4 gap-y-1 flex-wrap text-[12px]"
+        style={{
+          background: 'var(--bg-elevated)',
+          borderColor: 'var(--border-hairline)',
+          color: 'var(--text-secondary)',
+        }}
+      >
+        <span>
+          <strong style={{ color: 'var(--bid-fg)' }}>Call Wall</strong> (resistance ceiling)
+        </span>
+        <span>
+          <strong style={{ color: 'var(--ask-fg)' }}>Put Wall</strong> (support floor)
+        </span>
+        <span>
+          <strong style={{ color: 'var(--vwap-fg)' }}>Zero-Gamma Flip</strong> (calm vs. choppy boundary)
+        </span>
       </div>
 
       {/* Plain-English Market Regime Takeaway Bar */}

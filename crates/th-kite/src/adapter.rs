@@ -16,6 +16,81 @@ pub type TokenSymbolMap = std::collections::HashMap<u32, (String, String)>;
 /// Environment variable overriding the `kite` CLI binary path.
 pub const ENV_KITE_BIN: &str = "TAPEHELM_KITE_BIN";
 
+/// Summary row for a single Zerodha holding (combined CNC + MTF, exact paise, zero floats).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KiteHoldingSummary {
+    /// Exchange trading symbol.
+    pub symbol: String,
+    /// Exchange ticker (e.g., `NSE`, `BSE`).
+    pub exchange: String,
+    /// Total share quantity (`cnc_qty + mtf_qty`).
+    pub total_qty: i64,
+    /// Demat + T1 + collateral CNC quantity.
+    pub cnc_qty: i64,
+    /// Margin Trading Facility (MTF) quantity.
+    pub mtf_qty: i64,
+    /// Combined weighted average buy price in paise.
+    pub avg_paise: i64,
+    /// Last traded price in paise.
+    pub ltp_paise: i64,
+    /// Unrealized P&L in paise (`current - invested`).
+    pub pnl_paise: i64,
+}
+
+/// Strictly read-only account snapshot fetched from `user margins`, `portfolio holdings`,
+/// and `orders list` in exact fixed-point paise (never contains secrets/tokens).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KiteAccountSnapshot {
+    /// Whether an active authenticated Kite session responded.
+    pub authenticated: bool,
+    /// Whether the console is currently serving `--demo-replay`.
+    pub demo_replay: bool,
+    /// UTC epoch milliseconds when this snapshot was collected.
+    pub fetched_at_utc_ms: i64,
+    /// True when serving a cached snapshot after a failed refresh.
+    pub stale: bool,
+    /// Sanitized error or status message when disconnected/degraded.
+    pub error: Option<String>,
+    /// Available equity margin in paise.
+    pub available_margin_paise: i64,
+    /// Used equity margin in paise.
+    pub used_margin_paise: i64,
+    /// Total number of non-zero holdings rows.
+    pub holdings_count: usize,
+    /// Combined invested cost across CNC + MTF holdings in paise.
+    pub holdings_invested_paise: i64,
+    /// Combined current market value across CNC + MTF holdings in paise.
+    pub holdings_current_paise: i64,
+    /// Combined unrealized P&L across CNC + MTF holdings in paise.
+    pub holdings_pnl_paise: i64,
+    /// Number of currently open/pending live orders.
+    pub open_orders_count: usize,
+    /// Up to 5 largest holdings sorted by absolute current value descending.
+    pub top_holdings: Vec<KiteHoldingSummary>,
+}
+
+impl KiteAccountSnapshot {
+    /// Builds an unauthenticated/demo empty snapshot with zeroed balances.
+    #[must_use]
+    pub fn disconnected(demo_replay: bool, error: Option<String>, fetched_at_utc_ms: i64) -> Self {
+        Self {
+            authenticated: false,
+            demo_replay,
+            fetched_at_utc_ms,
+            stale: false,
+            error,
+            available_margin_paise: 0,
+            used_margin_paise: 0,
+            holdings_count: 0,
+            holdings_invested_paise: 0,
+            holdings_current_paise: 0,
+            holdings_pnl_paise: 0,
+            open_orders_count: 0,
+            top_holdings: Vec::new(),
+        }
+    }
+}
+
 /// Parsed `doctor` health check response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorReport {
@@ -146,6 +221,170 @@ impl KiteAdapter {
                 code,
                 stderr: stderr.trim().to_owned(),
             }),
+        }
+    }
+
+    /// Runs `args` directly via `Command::new(&self.bin)` after passing [`validate_args`],
+    /// enforcing a hard wall-clock `timeout` so slow/hung subprocesses cannot stall callers.
+    pub fn run_checked_with_timeout(
+        &self,
+        args: &[String],
+        timeout: std::time::Duration,
+    ) -> Result<Value, KiteError> {
+        use std::io::Read;
+        use std::process::Stdio;
+
+        let mut final_args = args.to_vec();
+        if !final_args.iter().any(|a| a == "--json") {
+            final_args.push("--json".to_owned());
+        }
+        validate_args(self.mode, &final_args)?;
+
+        let mut child = Command::new(&self.bin)
+            .args(&final_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| map_spawn_error(&self.bin, &e))?;
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let out_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = stdout_pipe {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = stderr_pipe {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let deadline = std::time::Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = out_handle.join();
+                        let _ = err_handle.join();
+                        return Err(KiteError::ProcessExit {
+                            code: None,
+                            stderr: format!(
+                                "kite subprocess timed out after {} ms",
+                                timeout.as_millis()
+                            ),
+                        });
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(KiteError::Spawn(e.to_string()));
+                }
+            }
+        };
+
+        let stdout_bytes = out_handle.join().unwrap_or_default();
+        let stderr_bytes = err_handle.join().unwrap_or_default();
+        let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+        let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+
+        match status.code() {
+            Some(0) => {
+                if stdout.trim().is_empty() {
+                    Ok(Value::Null)
+                } else {
+                    serde_json::from_str(&stdout).map_err(|e| {
+                        KiteError::Parse(format!("invalid JSON on stdout: {e}"))
+                    })
+                }
+            }
+            Some(1) => Err(map_api_error(&stdout, &stderr)),
+            Some(2) => Err(KiteError::Usage(stderr.trim().to_owned())),
+            Some(99) => Err(KiteError::ConfirmTripwire(stderr.trim().to_owned())),
+            code => Err(KiteError::ProcessExit {
+                code,
+                stderr: stderr.trim().to_owned(),
+            }),
+        }
+    }
+
+    /// Fetches orders JSON via `orders list`.
+    pub fn orders_list(&self) -> Result<Value, KiteError> {
+        self.run_checked(&["orders".to_owned(), "list".to_owned()])
+    }
+
+    /// Collects a strictly read-only [`KiteAccountSnapshot`] using `user margins`,
+    /// `portfolio holdings`, and `orders list` with a per-command `timeout`.
+    /// Never invokes `--confirm` and never returns raw secrets.
+    #[must_use]
+    pub fn account_snapshot(&self, timeout: std::time::Duration) -> KiteAccountSnapshot {
+        let now_ms = now_utc_millis_i64();
+        let margins_val = match self.run_checked_with_timeout(
+            &["user".to_owned(), "margins".to_owned()],
+            timeout,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                return KiteAccountSnapshot::disconnected(
+                    false,
+                    Some(sanitize_account_error(&err)),
+                    now_ms,
+                );
+            }
+        };
+        let (available_margin_paise, used_margin_paise) = parse_user_margins_paise(&margins_val);
+
+        let holdings_res = self.run_checked_with_timeout(
+            &["portfolio".to_owned(), "holdings".to_owned()],
+            timeout,
+        );
+        let orders_res = self.run_checked_with_timeout(
+            &["orders".to_owned(), "list".to_owned()],
+            timeout,
+        );
+
+        let (holdings_count, holdings_invested_paise, holdings_current_paise, holdings_pnl_paise, top_holdings) =
+            match holdings_res {
+                Ok(ref v) => parse_holdings_summary(v),
+                Err(_) => (0, 0, 0, 0, Vec::new()),
+            };
+        let open_orders_count = match orders_res {
+            Ok(ref v) => count_open_orders(v),
+            Err(_) => 0,
+        };
+
+        let partial_err = match (holdings_res.err(), orders_res.err()) {
+            (Some(e), _) => Some(sanitize_account_error(&e)),
+            (_, Some(e)) => Some(sanitize_account_error(&e)),
+            _ => None,
+        };
+
+        KiteAccountSnapshot {
+            authenticated: true,
+            demo_replay: false,
+            fetched_at_utc_ms: now_ms,
+            stale: partial_err.is_some(),
+            error: partial_err,
+            available_margin_paise,
+            used_margin_paise,
+            holdings_count,
+            holdings_invested_paise,
+            holdings_current_paise,
+            holdings_pnl_paise,
+            open_orders_count,
+            top_holdings,
         }
     }
 
@@ -937,6 +1176,185 @@ impl KiteAdapter {
     }
 }
 
+fn now_utc_millis_i64() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0_i64, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn sanitize_account_error(err: &KiteError) -> String {
+    match err {
+        KiteError::MissingSession(_) => "not connected — run \"kite auth login\"".to_owned(),
+        KiteError::CloudflareBlocked(_) => "blocked by Cloudflare challenge".to_owned(),
+        KiteError::TooManyRequests(_) => "rate limited by Kite API".to_owned(),
+        KiteError::Spawn(_) => "kite CLI binary not found on PATH".to_owned(),
+        KiteError::ProcessExit { stderr, .. } if stderr.to_ascii_lowercase().contains("timed out") => {
+            "kite CLI request timed out".to_owned()
+        }
+        other => {
+            let msg = other.to_string();
+            msg.chars().take(120).collect()
+        }
+    }
+}
+
+#[inline]
+fn round_div_100_i128(raw: i128) -> i128 {
+    if raw >= 0 {
+        raw.saturating_add(50) / 100
+    } else {
+        raw.saturating_sub(50) / 100
+    }
+}
+
+fn parse_json_paise(v: &Value) -> Option<i64> {
+    if v.is_null() {
+        return None;
+    }
+    let price = parse_json_price(v).ok()?;
+    let paise = round_div_100_i128(i128::from(price.raw()));
+    i64::try_from(paise).ok()
+}
+
+/// Parses Zerodha `user margins --json` output into `(available_margin_paise, used_margin_paise)`
+/// using strictly zero-float fixed-point math.
+#[must_use]
+pub fn parse_user_margins_paise(v: &Value) -> (i64, i64) {
+    let eq = &v["equity"];
+    let available = parse_json_paise(&eq["available"]["live_balance"])
+        .or_else(|| parse_json_paise(&eq["net"]))
+        .or_else(|| parse_json_paise(&eq["available"]["cash"]))
+        .unwrap_or(0);
+    let used = parse_json_paise(&eq["utilised"]["debits"]).unwrap_or(0);
+    (available, used)
+}
+
+/// Parses Zerodha `portfolio holdings --json` output combining CNC (`quantity + t1_quantity +
+/// collateral_quantity`) and MTF (`mtf.quantity`) in exact `i128` paise arithmetic (zero floats).
+/// Returns `(holdings_count, invested_paise, current_paise, pnl_paise, top_5_holdings)`.
+#[must_use]
+pub fn parse_holdings_summary(
+    v: &Value,
+) -> (usize, i64, i64, i64, Vec<KiteHoldingSummary>) {
+    let arr_opt = v
+        .as_array()
+        .or_else(|| v.get("holdings").and_then(Value::as_array))
+        .or_else(|| v.get("data").and_then(Value::as_array));
+    let Some(items) = arr_opt else {
+        return (0, 0, 0, 0, Vec::new());
+    };
+
+    let mut total_invested: i128 = 0;
+    let mut total_current: i128 = 0;
+    let mut rows: Vec<(i64, KiteHoldingSummary)> = Vec::new();
+
+    for item in items {
+        let cnc_qty = parse_json_i64(&item["quantity"])
+            .unwrap_or(0)
+            .saturating_add(parse_json_i64(&item["t1_quantity"]).unwrap_or(0))
+            .saturating_add(parse_json_i64(&item["collateral_quantity"]).unwrap_or(0));
+        let mtf_qty = parse_json_i64(&item["mtf"]["quantity"]).unwrap_or(0);
+        let total_qty = cnc_qty.saturating_add(mtf_qty);
+        if total_qty <= 0 {
+            continue;
+        }
+
+        let cnc_avg_e4 = parse_json_price(&item["average_price"])
+            .map_or(0_i128, |p| i128::from(p.raw()));
+        let mtf_avg_e4 = if item["mtf"]["average_price"].is_null() {
+            cnc_avg_e4
+        } else {
+            parse_json_price(&item["mtf"]["average_price"])
+                .map_or(cnc_avg_e4, |p| i128::from(p.raw()))
+        };
+        let ltp_e4 = parse_json_price(&item["last_price"])
+            .map_or(0_i128, |p| i128::from(p.raw()));
+
+        let invested_raw = i128::from(cnc_qty)
+            .saturating_mul(cnc_avg_e4)
+            .saturating_add(i128::from(mtf_qty).saturating_mul(mtf_avg_e4));
+        let current_raw = i128::from(total_qty).saturating_mul(ltp_e4);
+        let invested_paise = round_div_100_i128(invested_raw);
+        let current_paise = round_div_100_i128(current_raw);
+        let pnl_paise = current_paise.saturating_sub(invested_paise);
+        let avg_raw = invested_raw / i128::from(total_qty);
+        let avg_paise = round_div_100_i128(avg_raw);
+
+        total_invested = total_invested.saturating_add(invested_paise);
+        total_current = total_current.saturating_add(current_paise);
+
+        let symbol = item["tradingsymbol"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        let exchange = item["exchange"]
+            .as_str()
+            .unwrap_or("NSE")
+            .trim()
+            .to_ascii_uppercase();
+        let cur_i64 = i64::try_from(current_paise).unwrap_or(0);
+        rows.push((
+            cur_i64,
+            KiteHoldingSummary {
+                symbol,
+                exchange,
+                total_qty,
+                cnc_qty,
+                mtf_qty,
+                avg_paise: i64::try_from(avg_paise).unwrap_or(0),
+                ltp_paise: i64::try_from(round_div_100_i128(ltp_e4)).unwrap_or(0),
+                pnl_paise: i64::try_from(pnl_paise).unwrap_or(0),
+            },
+        ));
+    }
+
+    let holdings_count = rows.len();
+    rows.sort_by(|a, b| {
+        b.0.abs()
+            .cmp(&a.0.abs())
+            .then_with(|| a.1.symbol.cmp(&b.1.symbol))
+    });
+    let top_holdings: Vec<KiteHoldingSummary> = rows.into_iter().take(5).map(|(_, h)| h).collect();
+    let total_pnl = total_current.saturating_sub(total_invested);
+
+    (
+        holdings_count,
+        i64::try_from(total_invested).unwrap_or(0),
+        i64::try_from(total_current).unwrap_or(0),
+        i64::try_from(total_pnl).unwrap_or(0),
+        top_holdings,
+    )
+}
+
+/// Counts open/pending live orders in a Zerodha `orders list --json` payload.
+#[must_use]
+pub fn count_open_orders(v: &Value) -> usize {
+    let arr_opt = v
+        .as_array()
+        .or_else(|| v.get("orders").and_then(Value::as_array))
+        .or_else(|| v.get("data").and_then(Value::as_array));
+    let Some(items) = arr_opt else {
+        return 0;
+    };
+    items
+        .iter()
+        .filter(|o| {
+            let st = o["status"].as_str().unwrap_or("").trim().to_ascii_uppercase();
+            matches!(
+                st.as_str(),
+                "OPEN"
+                    | "TRIGGER PENDING"
+                    | "VALIDATION PENDING"
+                    | "PUT ORDER REQ RECEIVED"
+                    | "MODIFY VALIDATION PENDING"
+                    | "MODIFY PENDING"
+                    | "OPEN PENDING"
+            )
+        })
+        .count()
+}
+
 /// Parses a `kite --json market resolve` payload supporting both `kite 0.3.0` (`matches[0]`)
 /// and legacy flat instrument payloads.
 pub fn parse_resolved_instrument(
@@ -1303,5 +1721,124 @@ mod tests {
             Ok(Price::from_raw(245_002_500))
         );
         assert!(parse_json_price(&Value::Bool(true)).is_err());
+    }
+
+    #[test]
+    fn parse_holdings_summary_mixed_cnc_and_mtf_exact_paise_and_top_five_cap() {
+        let holdings: Value = serde_json::json!([
+            {
+                "tradingsymbol": "INFY",
+                "exchange": "NSE",
+                "quantity": 6,
+                "t1_quantity": 2,
+                "collateral_quantity": 2,
+                "average_price": "1480.00",
+                "last_price": "1520.00",
+                "mtf": {
+                    "quantity": 5,
+                    "average_price": "1510.00"
+                }
+            },
+            {
+                "tradingsymbol": "TCS",
+                "exchange": "NSE",
+                "quantity": 1,
+                "average_price": 4000,
+                "last_price": 4100.50
+            },
+            {
+                "tradingsymbol": "SBIN",
+                "exchange": "NSE",
+                "quantity": 2,
+                "average_price": 800,
+                "last_price": 820
+            },
+            {
+                "tradingsymbol": "RELIANCE",
+                "exchange": "NSE",
+                "quantity": 5,
+                "average_price": 1250,
+                "last_price": 1300
+            },
+            {
+                "tradingsymbol": "HDFCBANK",
+                "exchange": "NSE",
+                "quantity": 4,
+                "average_price": 1700,
+                "last_price": 1750
+            },
+            {
+                "tradingsymbol": "ICICIBANK",
+                "exchange": "NSE",
+                "quantity": 3,
+                "average_price": 1200,
+                "last_price": 1280
+            },
+            {
+                "tradingsymbol": "ZEROQTY",
+                "exchange": "NSE",
+                "quantity": 0,
+                "average_price": 100,
+                "last_price": 120
+            }
+        ]);
+
+        let (count, invested, current, pnl, top) = parse_holdings_summary(&holdings);
+        assert_eq!(count, 6);
+        assert_eq!(top.len(), 5);
+        // INFY: cnc = 6+2+2 = 10 @ 1480 = 14800; mtf = 5 @ 1510 = 7550 -> invested 22350.00
+        // current = 15 @ 1520 = 22800.00; pnl = +450.00; weighted avg = 1490.00
+        let infy = &top[0];
+        assert_eq!(infy.symbol, "INFY");
+        assert_eq!(infy.cnc_qty, 10);
+        assert_eq!(infy.mtf_qty, 5);
+        assert_eq!(infy.total_qty, 15);
+        assert_eq!(infy.avg_paise, 149_000);
+        assert_eq!(infy.ltp_paise, 152_000);
+        assert_eq!(infy.pnl_paise, 45_000);
+
+        // Totals across all 6 active holdings:
+        // invested: 22350 + 4000 + 1600 + 6250 + 6800 + 3600 = 44600.00 = 4_460_000 paise
+        // current:  22800 + 4100.50 + 1640 + 6500 + 7000 + 3840 = 45880.50 = 4_588_050 paise
+        // pnl:      1280.50 = 128_050 paise
+        assert_eq!(invested, 4_460_000);
+        assert_eq!(current, 4_588_050);
+        assert_eq!(pnl, 128_050);
+    }
+
+    #[test]
+    fn parse_user_margins_and_open_orders_count() {
+        let margins: Value = serde_json::json!({
+            "equity": {
+                "net": 250000.25,
+                "available": { "live_balance": 195400.75, "cash": 195000 },
+                "utilised": { "debits": 54599.50 }
+            }
+        });
+        assert_eq!(parse_user_margins_paise(&margins), (19_540_075, 5_459_950));
+
+        let orders: Value = serde_json::json!([
+            { "order_id": "1", "status": "COMPLETE" },
+            { "order_id": "2", "status": "OPEN" },
+            { "order_id": "3", "status": "TRIGGER PENDING" },
+            { "order_id": "4", "status": "CANCELLED" }
+        ]);
+        assert_eq!(count_open_orders(&orders), 2);
+    }
+
+    #[test]
+    fn account_snapshot_unauthenticated_fallback_hides_secrets() {
+        let adapter = KiteAdapter::new(
+            "/nonexistent/tapehelm_missing_kite_bin",
+            ExecutionMode::ReadOnly,
+        );
+        let snap = adapter.account_snapshot(std::time::Duration::from_millis(500));
+        assert!(!snap.authenticated);
+        assert_eq!(snap.available_margin_paise, 0);
+        assert_eq!(snap.used_margin_paise, 0);
+        assert_eq!(snap.holdings_count, 0);
+        assert_eq!(snap.open_orders_count, 0);
+        assert!(snap.top_holdings.is_empty());
+        assert!(snap.error.is_some());
     }
 }

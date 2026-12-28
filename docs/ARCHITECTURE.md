@@ -1,19 +1,19 @@
 # Tapehelm Architecture
 
-Tapehelm is structured as a single-writer deterministic core surrounded by strictly isolated I/O adapters and read-only projections.
+Tapehelm is structured as a single-writer deterministic core surrounded by isolated I/O adapters, a fail-closed command/path guard, and read-only projections.
 
 ```mermaid
 flowchart LR
     subgraph Inputs["Market & Broker Inputs"]
-        K["th-kite (kite-cli subprocess)"]
+        K["th-kite (kite-cli subprocess + read-only account)"]
         D["th-dhan (DhanHQ v2 rustls)"]
         OA["th-compat (OpenAlgo v1 /api/v1)"]
-        MCP["th-mcp (stdio JSON-RPC 2.0)"]
+        MCP["th-mcp (stdio JSON-RPC 2.0, 15 tools)"]
         PY["th-py (PyO3 abi3-py310 SDK)"]
     end
 
     subgraph Core["Single-Writer Deterministic Sequencer"]
-        R["th-risk (Fail-Closed RiskKernel)"]
+        R["th-risk (RiskKernel + Agent/SEBI Guard)"]
         B["th-book (5-Level L2Matcher + PaperLedger + Fees)"]
         W["th-wal (26B LE Header + CRC32 + SHA-256)"]
         R --> B --> W
@@ -38,22 +38,22 @@ flowchart LR
 ## Crate Map (16 Crates: 15 Workspace + Excluded `th-py`)
 
 | Crate | Responsibility | Floats Permitted |
-|---|---|---|
+| --- | --- | --- |
 | `th-core` | Fixed-point `Price(i64)`, `Qty(i64)`, `Copy` 5-level `L2Tick`, `Event`, `Clock`, `BrokerAdapter` | No |
 | `th-wal` | Append-only binary WAL, CRC32 framing, `SIGKILL` tail recovery, `SyncPolicy`, SHA-256 hash, raw frame extractor | No |
 | `th-mock-kite` | Wire-compatible offline `kite-cli` v0.2.9 / v0.2.10 fake binary (`mock-kite`: `portfolio summary`, `--mtf`, `session_expired`, `SENSEX`/`BANKEX`), fault injection, exit `99` `--confirm` tripwire | No |
-| `th-book` | 5-level `L2Matcher`, resting Limit/SL/SL-M/Trailing-SL book, post-April 2026 Zerodha/NSE fees (`i128`, incl. `FnoOptionsExercise` `0.15%` STT), `PaperLedger` | No |
-| `th-risk` | Synchronous fail-closed `RiskKernel` (mode lock, kill switch, idempotency, caps, anti-revenge, rate shaper) | No |
+| `th-book` | 5-level `L2Matcher` (empty-depth `Market` rejection, resting `Limit`/`SL`/`SL-M`/`TrailingSL` parking), post-April 2026 Zerodha/NSE fees (`i128`, incl. `FnoOptionsExercise` `0.15%` STT), `PaperLedger` | No |
+| `th-risk` | Synchronous fail-closed `RiskKernel` (mode lock, kill switch, idempotency, caps, anti-revenge, rate shaper, `sebi_algo_guard`) + zero-shell `guard.rs` (`inspect_shell_command`, `inspect_file_path`, `check_sebi_algo_preflight`) | No |
 | `th-chaos` | `SplitMix64` PRNG, 3 chaos scenarios, single-writer `Sequencer`, `Strategy` trait, `BarAggregator`, fuzz (with resting OMS) & latency benches | No |
-| `th-kite` | Fail-closed `kite-cli` subprocess adapter, safe-mode arg guard, `StreamHandle` NDJSON supervisor, `KiteRatePacer` | No |
+| `th-kite` | Fail-closed `kite-cli` subprocess adapter, safe-mode arg allowlist guard, timeout-bounded `run_checked_with_timeout`, read-only `account_snapshot` (`user margins`, `portfolio holdings`, `orders list`), `StreamHandle` NDJSON supervisor, `KiteRatePacer` | No |
 | `th-audit` | Read-only auto-detect 4-broker CSV (`ZerodhaConsole`, `Dhan`, `Fyers`, `Upstox`) + live fill FIFO round-trip engine, tilt/revenge detector, 3 counterfactual simulators | No |
-| `th-mcp` | Safe stdio JSON-RPC 2.0 MCP server locked to `ReadOnly`/`PaperOnly` (8 tools + client config generator) | No |
+| `th-mcp` | Local stdio JSON-RPC 2.0 MCP server locked to `ReadOnly`/`PaperOnly` (15 tools: 8 primary + 7 aliases/read helpers + client config generator) | No |
 | `th-store` | Pure-Rust Zstd Parquet warehouse (`ticks/`, `candles_1m/`, `options_oi/`), `read_ticks_parquet_path`, fee calibrator, Black-Scholes Greeks/GEX | **`greeks.rs` only** |
 | `th-compat` | Wire-exact OpenAlgo v1 Axum sub-router (`/api/v1/*`) with real resting OMS (`placeorder`, `modifyorder`, `cancelorder`, `cancelallorder`, `orderbook`) routed strictly to `EngineState` | No |
 | `th-dhan` | Direct DhanHQ v2 `BrokerAdapter` (`rustls-tls`, redacted `Debug`, `DhanRatePacer`, mutation lock) + supervised read-only `DhanStreamHandle` | No |
 | `th-sync` | Protocol v2 HKDF-SHA256 per-session subkeys (`64`-bit `session_id`) + ChaCha20-Poly1305 AEAD RPC codec, `SessionLruTable`, `ReplayGuard`, and `WalMirror` | No |
-| `th-server` | Localhost-only authenticated Axum server, `rust-embed` UI, WebSocket stream, `RemoteForwarder` proxy, pure-Rust `tokio-rustls` (`ring`) daemon TLS, headless `/rpc/v1/sync` | No |
-| `th-cli` | Single-binary `tapehelm` CLI (`--version`/`-V`/`version`, `init`, `doctor`, `audit`, `replay` incl. `--parquet`, `record`, `archive`, `watch`, `up`, `daemon`, `connect`, `completions`, `mcp`) | No |
+| `th-server` | Localhost-only authenticated Axum server, `rust-embed` UI, `GET /api/kite/account` (15s TTL cache), WebSocket stream, `RemoteForwarder` proxy, pure-Rust `tokio-rustls` (`ring`) daemon TLS, headless `/rpc/v1/sync`, WAL-backed kill-switch & resting-order recovery | No |
+| `th-cli` | Single-binary `tapehelm` CLI (`--version`/`-V`/`version`, `init`, `doctor`, `audit`, `replay` incl. `--parquet`, `record`, `archive`, `watch`, `up`, `daemon`, `connect`, `hook`, `agent`, `guard`, `kite`, `completions`, `mcp`) | No |
 | `th-py` *(excluded)* | PyO3 `0.23` `abi3-py310` Python Strategy SDK (`maturin` build) wrapping `th-chaos`, `th-store` (`run_parquet`), & `th-audit` | No |
 
 ---
@@ -63,11 +63,11 @@ flowchart LR
 ### 1. Fixed-Point Arithmetic & Exact `0`-Paise Conservation
 - `Price(i64)` uses `PRICE_SCALE = 10_000` (`1` rupee = `10_000`, `1` paisa = `100`). Notional multiplies promote to `i128` (`checked_mul_qty`) to prevent 64-bit overflow.
 - `PaperLedger` stores an exact signed integer `cost_basis_paise` per open position alongside `cash_paise`, `realized_pnl_paise`, and `fees_paid_paise`.
-- **Pre-`v0.1.0` fuzzer catch:** During Sprint 4A, our 100k-op differential fuzzer uncovered a 2-paisa drift (`actual=499953962`, `expected=499953960`) caused by independently rounding `mark * qty` and `avg_entry_price * qty` after multi-level sub-paisa VWAP fills. Moving realization and MTM to exact integer `cost_basis_paise` eliminated the drift completely (**`max_conservation_drift_paise = 0`** across 100,000 ops).
+- **Fuzzer catch:** During Sprint 4A, our 100k-op differential fuzzer uncovered a 2-paisa drift (`actual=499953962`, `expected=499953960`) caused by independently rounding `mark * qty` and `avg_entry_price * qty` after multi-level sub-paisa VWAP fills. Moving realization and MTM to exact integer `cost_basis_paise` eliminated the drift completely (**`max_conservation_drift_paise = 0`** across `1,000,000 × 2` fuzzed ops).
 
 ### 2. Binary Write-Ahead Log Frame Layout (Little-Endian)
 | Offset | Size | Field |
-|---|---|---|
+| --- | --- | --- |
 | `0..4` | `4` | `magic` = `*b"THWL"` |
 | `4` | `1` | `version` = `1` |
 | `5` | `1` | `kind` (`1=Tick`, `2=OrderSubmitted`, `3=RiskEvaluated`, `4=OrderFilled`, `5=OrderCancelled`, `6=SessionMarker`, `7=Checkpoint`) |
@@ -79,6 +79,7 @@ flowchart LR
 
 - **Torn-tail recovery:** Incomplete trailing bytes at EOF (short header, short payload, or short CRC trailer) are truncated back to the last valid frame boundary and reported in `RecoveryReport`.
 - **Mid-stream corruption:** Any complete frame with bad magic, version, sequence gap, CRC32 mismatch, or decode failure returns `WalError::MidStreamCorruption` — valid history is never silently dropped.
+- **Durable runtime markers:** `SessionMarker` notes persist kill-switch latch state/reason/timestamp (`KILL_SWITCH:LATCHED|...` / `KILL_SWITCH:RESET_PAPER`) and resting paper order lifecycle (`PAPER_ORDER_OPEN|`, `PAPER_ORDER_MODIFIED|`, `PAPER_ORDER_CLOSED|`) across restarts.
 
 ### 3. Cold-Path Float Boundary
 Transcendental math (`exp`, `ln`, `sqrt`) for Black-Scholes IV/Greeks and Dealer GEX lives exclusively in `crates/th-store/src/greeks.rs`. All outputs are returned immediately as scaled integers (`iv_bps`, `delta_e4`, `gamma_e6`, `net_gex_inr`, `gamma_flip_price: Price`). `scripts/check_invariants.py` fails CI on any `f32`/`f64` or Rust `unsafe` violation elsewhere.
@@ -86,9 +87,20 @@ Transcendental math (`exp`, `ln`, `sqrt`) for Black-Scholes IV/Greeks and Dealer
 ### 4. OI Unit Convention (Kite Share Quantity)
 Zerodha Kite reports NFO `oi` in **share quantity** rather than lot count. `analyze_option_chain_gex()` defaults to `oi_is_quantity = true` (`contract_multiplier = 1`) so Net GEX is never double-multiplied by `lot_size`.
 
-### 5. `v0.2.0` Production Capabilities & Partitioning
+### 5. `v0.3.1` Runtime Behavior
+- **Agent hook & transparent `kite` proxy (`th-risk`, `th-cli`):** `tapehelm hook check` blocks direct live `kite` mutations, `--confirm`, and credential paths (`config.json`, `KITE_ACCESS_TOKEN`, `KITE_API_SECRET`) in pure Rust with zero shell execution (direct exit `2`, exit `0` + `PreToolUse` JSON deny under `--claude-hook`, and exit `0` + `{"decision":"allow"|"deny"}` JSON under `--format antigravity` / auto-detected `toolCall`). `tapehelm agent install --client <claude|cursor|codex|antigravity|all>` merges workspace `.agents/hooks.json` + global `~/.gemini/config/mcp_config.json` (`["mcp", "serve", "--mode", "paper-only"]`) for Google Antigravity, and `tapehelm guard test` verifies 4/4 checks in under 100 ms. `tapehelm kite` intercepts mutating commands and `--confirm` locally, routing to a running loopback console discovered via `~/.tapehelm/console.json` (`TAPEHELM_CONSOLE_FILE` override).
+- **Dynamic live symbol resubscription (`th-server`, `th-cli`):** `POST /api/market/subscribe` seeds an instant one-shot quote and pushes deduplicated `EXCHANGE:SYMBOL` additions (capped at 25, preserving `NSE:`/`BSE:` prefixes) over a watch channel to `run_kite_stream_supervisor`, which coalesces updates with a `250 ms` debounce and respawns `kite stream ticks` with zero backoff.
+- **SEBI 2026 pre-flight guard (`th-risk`, `th-cli`):** `check_sebi_algo_preflight` runs before `parse_exchange` in `tapehelm kite orders place`, rejecting naked `MARKET` orders missing `--market-protection` (`-1` auto and `1..=100` pass) with `SEBI_NAKED_MARKET_BLOCKED`, and rejecting `IOC` validity on `MCX`/`NCDEX`/`BCO` with `SEBI_IOC_BLOCKED`.
+- **Read-only Kite account summary (`th-kite`, `th-server`):** `GET /api/kite/account` aggregates `user margins`, `portfolio holdings` (CNC + `t1_quantity` + `collateral_quantity` + MTF in `i128` paise), and `orders list` open count under a 15s TTL cache and 4s per-command timeout outside the engine mutex.
 - **`tapehelm connect`:** Forwards local UI orders, modifies, cancels, and kill-switch trips over AEAD `/rpc/v1/sync` by default (pass `--read-only` to opt into mirror-only `403` mode).
-- **Multi-broker CLI wiring:** `--broker dhan` is live on `tapehelm doctor`, `tapehelm up --symbols`, and `tapehelm record` via supervised read-only `GET /marketfeed/quote` polling (`0` live `POST /orders`).
+- **Multi-broker CLI wiring:** `--broker dhan` is wired on `tapehelm doctor`, `tapehelm up --symbols`, and `tapehelm record` via supervised read-only `GET /marketfeed/quote` polling (`0` live `POST /orders`).
 - **OpenAlgo v1 resting OMS (`th-compat`):** Real `LIMIT`, `SL`, `SL-M`, and `TRAILING_SL` resting orders with live `modifyorder`, `cancelorder` (`404` on unknown ID), `cancelallorder`, and `orderbook` states.
 - **Unique Parquet partitions:** `record` and `archive` generate IST `YYYY-MM-DD` partition directories and unique `<prefix>_<HHMMSS>_<mmm>_<pid>_<seq>` identifiers so back-to-back runs never overwrite earlier captures.
-- **Pure-Rust TLS:** `tapehelm daemon --tls-cert <pem> --tls-key <pem>` serves HTTPS via `tokio-rustls` (`ring`, zero OpenSSL C dependencies).
+- **Pure-Rust TLS & provenance:** `tapehelm daemon --tls-cert <pem> --tls-key <pem>` serves HTTPS via `tokio-rustls` (`ring`, zero OpenSSL C dependencies). Release workflow attests `*.tar.gz`, `*.zip`, and `SHA256SUMS.txt` with `actions/attest-build-provenance@v4`.
+
+---
+
+## Explicit Non-Goals
+
+- Exchange FIFO queue priority, hidden/iceberg order modeling, broker RMS/SPAN margin simulation, and live exchange latency modeling are out of scope.
+- Tapehelm does not store broker credentials/TOTP secrets, generate trade signals or advisory recommendations, or submit live `--confirm` orders autonomously.

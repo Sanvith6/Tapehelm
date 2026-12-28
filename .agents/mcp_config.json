@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "tapehelm": {
+      "args": [
+        "mcp"
+      ],
+      "command": "C:\\project\\Tapehelm\\target\\release\\tapehelm.exe"
+    }
+  }
+}

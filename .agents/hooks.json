@@ -1,0 +1,17 @@
+{
+  "tapehelm-firewall": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "\"C:\\project\\Tapehelm\\target\\release\\tapehelm.exe\" hook check --format antigravity",
+            "timeout": 10,
+            "type": "command"
+          }
+        ],
+        "matcher": "run_command|read_file|write_file|edit_file"
+      }
+    ],
+    "enabled": true
+  }
+}

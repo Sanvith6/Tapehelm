@@ -182,8 +182,8 @@ fn print_usage() {
            tapehelm daemon [--bind 127.0.0.1:7700] [--broker kite|dhan] [--mode paper-only|read-only] [--tls-cert <pem> --tls-key <pem>] [--allow-insecure-http] [--compat openalgo-v1] [--compat-apikey <key>] [--demo-replay] [--wal <path>]\n\
            tapehelm connect --remote <url> --token <hex> [--port 7701] [--mirror-wal <path>] [--read-only]\n\
            tapehelm watch [--config <path>] [--broker kite|dhan] [--max-daily-loss <inr>] [--max-qty-jump <pct>] [--poll-secs <n>] [--webhook <https-url>] [--flip-alert <UNDERLYING>] [--wal <path>] [--once] [--json]\n\
-           tapehelm hook check [--command <CMD>] [--console-url <URL>]\n\
-           tapehelm agent install [--target claude|cursor|all] [--dry-run] [--uninstall]\n\
+           tapehelm hook check [--command <CMD>] [--console-url <URL>] [--format <auto|claude|cursor|antigravity>] [--claude-hook]\n\
+           tapehelm agent install [--client claude|cursor|codex|antigravity|all] [--global] [--workspace-mcp] [--dry-run] [--uninstall]\n\
            tapehelm kite <ARGS...>\n\
            tapehelm guard test [--json] | --exec -- <CMD...>\n\
            tapehelm completions <bash|zsh|fish|powershell>\n\
@@ -253,11 +253,12 @@ fn print_subcommand_usage(sub: &str) -> bool {
              Runs the fail-closed stdio JSON-RPC 2.0 MCP server or prints client config snippets.\n"
         }
         "hook" => {
-            "Usage: tapehelm hook check [--command <CMD>] [--console-url <URL>]\n\
-             PreToolUse safety hook blocking direct live kite mutations, --confirm, and credential reads (exit 2).\n"
+            "Usage: tapehelm hook check [--command <CMD>] [--console-url <URL>] [--format <auto|claude|cursor|antigravity>] [--claude-hook]\n\
+             PreToolUse safety hook blocking direct live kite mutations, --confirm, and credential reads.\n\
+             Direct CLI/Cursor/Codex exits 2 on block; --format antigravity always exits 0 with {\"decision\":\"allow\"|\"deny\"} JSON.\n"
         }
         "agent" => {
-            "Usage: tapehelm agent install [--target claude|cursor|all] [--dry-run] [--uninstall] [--home <DIR>]\n\
+            "Usage: tapehelm agent install [--client|--target claude|cursor|codex|antigravity|all] [--global] [--workspace-mcp] [--workspace <DIR>] [--dry-run] [--uninstall] [--home <DIR>]\n\
              Safely merges Tapehelm's PreToolUse hook and SKILL.md without clobbering existing settings.\n"
         }
         "kite" => {
@@ -910,9 +911,13 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
             println!("{s}");
             Ok(())
         }
-        Some("serve") => {
+        None | Some("serve") => {
             let mut mode = ExecutionMode::PaperOnly;
-            let mut i = 1;
+            let mut i = if args.first().map(String::as_str) == Some("serve") {
+                1
+            } else {
+                0
+            };
             while i < args.len() {
                 match args[i].as_str() {
                     "--mode" => {
@@ -943,7 +948,6 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
                 .map_err(|e| e.to_string())
         }
         Some(other) => Err(format!("unknown mcp subcommand '{other}'")),
-        None => Err("expected `mcp serve` or `mcp config`".to_owned()),
     }
 }
 
@@ -1428,7 +1432,8 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
     }
 
     // Spawn live stream upfront (strictly READ_ONLY feed; never invokes --confirm or POST /orders).
-    let mut live_kite_stream: Option<(StreamHandle, th_kite::TokenSymbolMap)> = None;
+    let mut live_kite_stream: Option<StreamHandle> = None;
+    let mut live_kite_sub_rx: Option<tokio::sync::watch::Receiver<Vec<String>>> = None;
     let mut live_dhan_stream: Option<DhanStreamHandle> = None;
     if !use_demo {
         if broker == "dhan" {
@@ -1436,16 +1441,27 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
             live_dhan_stream =
                 Some(DhanStreamHandle::spawn(dhan, &symbols, 1_024).map_err(|e| e.to_string())?);
         } else {
-            let (token_to_symbol, initial_ticks) = engine.kite.resolve_symbols_via_quote(&symbols);
+            let mut initial_subs: Vec<String> = Vec::new();
+            for s in &symbols {
+                let norm = s.trim().to_ascii_uppercase();
+                if !norm.is_empty() && !initial_subs.contains(&norm) {
+                    initial_subs.push(norm);
+                }
+            }
+            let (token_to_symbol, initial_ticks) = engine.kite.resolve_symbols_via_quote(&initial_subs);
             for (&tok, (exch, sym)) in &token_to_symbol {
                 engine.register_token_symbol(th_core::InstrumentToken(tok), exch, sym);
             }
             for (display, tick) in initial_ticks {
                 engine.ingest_tick(Some(&display), tick);
             }
-            let handle = StreamHandle::spawn(kite_bin, ExecutionMode::ReadOnly, &symbols, 1_024)
-                .map_err(|e| e.to_string())?;
-            live_kite_stream = Some((handle, token_to_symbol));
+            let handle =
+                StreamHandle::spawn(kite_bin.clone(), ExecutionMode::ReadOnly, &initial_subs, 1_024)
+                    .map_err(|e| e.to_string())?;
+            let (sub_tx, sub_rx) = tokio::sync::watch::channel(initial_subs);
+            engine.live_subscriptions = Some(sub_tx);
+            live_kite_stream = Some(handle);
+            live_kite_sub_rx = Some(sub_rx);
         }
     }
 
@@ -1478,7 +1494,8 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
         let _ = std::io::Write::flush(&mut std::io::stdout());
 
         let stop_stream_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut stream_killer: Option<th_kite::StreamKiller> = None;
+        let (kite_shutdown_tx, kite_shutdown_rx) = tokio::sync::watch::channel(false);
+        let mut kite_supervisor_task: Option<tokio::task::JoinHandle<()>> = None;
         let mut dhan_killer: Option<DhanStreamKiller> = None;
         let mut stream_thread: Option<std::thread::JoinHandle<()>> = None;
         if use_demo && !demo_ticks.is_empty() {
@@ -1531,39 +1548,21 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
                 }
                 handle.stop();
             }));
-        } else if let Some((mut handle, token_to_symbol)) = live_kite_stream.take() {
-            stream_killer = Some(handle.kill_handle());
+        } else if let (Some(initial_handle), Some(sub_rx)) =
+            (live_kite_stream.take(), live_kite_sub_rx.take())
+        {
             let eng = Arc::clone(&shared_engine);
             let tx = events_tx.clone();
-            let stop_c = Arc::clone(&stop_stream_flag);
-            stream_thread = Some(std::thread::spawn(move || {
-                while !stop_c.load(Ordering::Relaxed) {
-                    match handle.recv_tick() {
-                        Some(tick) => {
-                            let display = token_to_symbol
-                                .get(&tick.instrument_token.0)
-                                .map(|(exch, sym)| format!("{exch}:{sym}"));
-                            if let Ok(mut g) = eng.lock() {
-                                g.ingest_tick(display.as_deref(), tick);
-                            }
-                            let _ = tx.send(
-                                json!({
-                                    "type": "Tick",
-                                    "token": tick.instrument_token.0,
-                                    "last_price_e4": tick.last_price.raw()
-                                })
-                                .to_string(),
-                            );
-                        }
-                        None => break,
-                    }
-                }
-                let sess = handle.session_state();
-                if !matches!(sess, SessionState::Active) {
-                    eprintln!("stream warning: {}", session_nudge_message(sess));
-                }
-                handle.stop();
-            }));
+            let kb = kite_bin.clone();
+            kite_supervisor_task = Some(tokio::spawn(run_kite_stream_supervisor(
+                kb,
+                initial_handle,
+                eng,
+                tx,
+                sub_rx,
+                kite_shutdown_rx,
+                Duration::from_millis(250),
+            )));
         }
 
         let compat_router = match compat.as_deref() {
@@ -1584,8 +1583,9 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
 
         stop_stream_flag.store(true, Ordering::Relaxed);
-        if let Some(killer) = stream_killer.take() {
-            killer.stop();
+        let _ = kite_shutdown_tx.send(true);
+        if let Some(task) = kite_supervisor_task.take() {
+            let _ = task.await;
         }
         if let Some(killer) = dhan_killer.take() {
             killer.stop();
@@ -1598,6 +1598,240 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
         }
         Ok::<(), String>(())
     })
+}
+
+fn spawn_kite_stream_reader(
+    mut handle: StreamHandle,
+    eng: Arc<Mutex<EngineState>>,
+    tx: broadcast::Sender<String>,
+) -> (
+    th_kite::StreamKiller,
+    std::thread::JoinHandle<SessionState>,
+    tokio::sync::oneshot::Receiver<SessionState>,
+) {
+    let killer = handle.kill_handle();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let jh = std::thread::spawn(move || {
+        while let Some(tick) = handle.recv_tick() {
+            if let Ok(mut g) = eng.lock() {
+                // Passing `None` lets `EngineState::ingest_tick` resolve dynamically subscribed
+                // `token_to_symbol` mappings registered by `POST /api/market/subscribe`.
+                g.ingest_tick(None, tick);
+            }
+            let _ = tx.send(
+                json!({
+                    "type": "Tick",
+                    "token": tick.instrument_token.0,
+                    "last_price_e4": tick.last_price.raw()
+                })
+                .to_string(),
+            );
+        }
+        let sess = handle.session_state();
+        handle.stop();
+        let _ = done_tx.send(sess);
+        sess
+    });
+    (killer, jh, done_rx)
+}
+
+async fn stop_kite_stream_reader(
+    active: &mut Option<(
+        th_kite::StreamKiller,
+        std::thread::JoinHandle<SessionState>,
+        tokio::sync::oneshot::Receiver<SessionState>,
+    )>,
+) {
+    if let Some((killer, jh, _)) = active.take() {
+        killer.stop();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = jh.join();
+        })
+        .await;
+    }
+}
+
+/// Supervises `kite stream ticks`, coalescing dynamic `EXCHANGE:SYMBOL` updates from
+/// `POST /api/market/subscribe` with `debounce` and immediately respawning with zero backoff.
+async fn run_kite_stream_supervisor(
+    kite_bin: PathBuf,
+    initial_handle: StreamHandle,
+    eng: Arc<Mutex<EngineState>>,
+    tx: broadcast::Sender<String>,
+    mut sub_rx: tokio::sync::watch::Receiver<Vec<String>>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    debounce: Duration,
+) {
+    let mut current_symbols = sub_rx.borrow_and_update().clone();
+    let mut active = Some(spawn_kite_stream_reader(
+        initial_handle,
+        Arc::clone(&eng),
+        tx.clone(),
+    ));
+    let mut crash_attempts: u32 = 0;
+
+    loop {
+        if *shutdown_rx.borrow() {
+            stop_kite_stream_reader(&mut active).await;
+            return;
+        }
+
+        enum WakeReason {
+            Shutdown,
+            Resubscribe,
+            StreamEnded(SessionState),
+        }
+
+        let wake = if let Some((_, _, ref mut done_rx)) = active {
+            tokio::select! {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        WakeReason::Shutdown
+                    } else {
+                        continue;
+                    }
+                }
+                res = sub_rx.changed() => {
+                    if res.is_err() {
+                        WakeReason::Shutdown
+                    } else {
+                        WakeReason::Resubscribe
+                    }
+                }
+                res = done_rx => {
+                    WakeReason::StreamEnded(res.unwrap_or(SessionState::Active))
+                }
+            }
+        } else {
+            tokio::select! {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        WakeReason::Shutdown
+                    } else {
+                        continue;
+                    }
+                }
+                res = sub_rx.changed() => {
+                    if res.is_err() {
+                        WakeReason::Shutdown
+                    } else {
+                        WakeReason::Resubscribe
+                    }
+                }
+            }
+        };
+
+        match wake {
+            WakeReason::Shutdown => {
+                stop_kite_stream_reader(&mut active).await;
+                return;
+            }
+            WakeReason::Resubscribe => {
+                // Coalesce rapid consecutive subscribes before restarting the subprocess.
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(debounce) => break,
+                        res = sub_rx.changed() => {
+                            if res.is_err() {
+                                stop_kite_stream_reader(&mut active).await;
+                                return;
+                            }
+                        }
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() {
+                                stop_kite_stream_reader(&mut active).await;
+                                return;
+                            }
+                        }
+                    }
+                }
+                let next_symbols = sub_rx.borrow_and_update().clone();
+                if next_symbols.is_empty() || next_symbols == current_symbols {
+                    continue;
+                }
+                // Intentional resubscribe: terminate cleanly and respawn immediately (zero backoff).
+                stop_kite_stream_reader(&mut active).await;
+                crash_attempts = 0;
+                current_symbols = next_symbols;
+                let kb = kite_bin.clone();
+                let syms = current_symbols.clone();
+                match tokio::task::spawn_blocking(move || {
+                    StreamHandle::spawn(kb, ExecutionMode::ReadOnly, &syms, 1_024)
+                })
+                .await
+                {
+                    Ok(Ok(handle)) => {
+                        active = Some(spawn_kite_stream_reader(
+                            handle,
+                            Arc::clone(&eng),
+                            tx.clone(),
+                        ));
+                    }
+                    Ok(Err(err)) => {
+                        eprintln!("stream warning: failed to resubscribe {}: {err}", current_symbols.join(","));
+                    }
+                    Err(err) => {
+                        eprintln!("stream warning: resubscribe join error: {err}");
+                    }
+                }
+            }
+            WakeReason::StreamEnded(sess) => {
+                if let Some((_, jh, _)) = active.take() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = jh.join();
+                    })
+                    .await;
+                }
+                if !matches!(sess, SessionState::Active) {
+                    eprintln!("stream warning: {}", session_nudge_message(sess));
+                    continue;
+                }
+                // Unexpected EOF while active: gentle interruptible backoff.
+                let delay_secs = match crash_attempts {
+                    0 => 1,
+                    1 => 2,
+                    _ => 5,
+                };
+                crash_attempts = crash_attempts.saturating_add(1);
+                let mut should_respawn = false;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(delay_secs)) => {
+                        should_respawn = true;
+                    }
+                    res = sub_rx.changed() => {
+                        if res.is_ok() {
+                            let next_symbols = sub_rx.borrow_and_update().clone();
+                            if !next_symbols.is_empty() {
+                                current_symbols = next_symbols;
+                            }
+                            crash_attempts = 0;
+                            should_respawn = true;
+                        }
+                    }
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            return;
+                        }
+                    }
+                }
+                if should_respawn && !current_symbols.is_empty() {
+                    let kb = kite_bin.clone();
+                    let syms = current_symbols.clone();
+                    if let Ok(Ok(handle)) = tokio::task::spawn_blocking(move || {
+                        StreamHandle::spawn(kb, ExecutionMode::ReadOnly, &syms, 1_024)
+                    })
+                    .await
+                    {
+                        active = Some(spawn_kite_stream_reader(
+                            handle,
+                            Arc::clone(&eng),
+                            tx.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn cmd_daemon(args: &[String]) -> Result<(), String> {

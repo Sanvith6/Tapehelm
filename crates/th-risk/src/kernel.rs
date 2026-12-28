@@ -33,6 +33,9 @@ pub struct RiskConfig {
     pub max_orders_per_day: u32,
     /// Maximum modifications allowed per order (default `24`, under 25).
     pub max_mods_per_order: u32,
+    /// Enforces SEBI 2026 retail algo pre-flight guard on automated orders (`MARKET` without
+    /// `--market-protection` buffer and `IOC` on commodity exchanges).
+    pub sebi_algo_guard: bool,
 }
 
 impl Default for RiskConfig {
@@ -48,6 +51,7 @@ impl Default for RiskConfig {
             max_orders_per_min: 380,
             max_orders_per_day: 4_800,
             max_mods_per_order: 24,
+            sebi_algo_guard: true,
         }
     }
 }

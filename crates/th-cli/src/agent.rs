@@ -14,8 +14,9 @@ use th_core::{
 };
 use th_kite::{parse_exchange, parse_product, parse_side, validate_param, KiteAdapter};
 use th_risk::{
-    inspect_file_path, inspect_shell_command, should_intercept_kite_args,
-    validate_readonly_kite_passthrough, GuardDecision, PortfolioSnapshot, RiskConfig, RiskKernel,
+    check_sebi_algo_preflight, inspect_file_path, inspect_shell_command,
+    should_intercept_kite_args, validate_readonly_kite_passthrough, GuardDecision,
+    PortfolioSnapshot, RiskConfig, RiskKernel,
 };
 use th_store::Warehouse;
 use th_wal::{SyncPolicy, WalWriter};
@@ -26,10 +27,32 @@ const CONSOLE_PROXY_TIMEOUT_MS: u64 = 500;
 const CONSOLE_PROXY_CONNECT_MS: u64 = 150;
 const SKILL_MD_CONTENT: &str = include_str!("../../../skills/tapehelm/SKILL.md");
 
-/// Entrypoint for `tapehelm hook check [--command <CMD>] [--console-url <URL>] [--claude-hook]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookFormat {
+    Auto,
+    Claude,
+    Cursor,
+    Antigravity,
+}
+
+impl HookFormat {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "claude" => Ok(Self::Claude),
+            "cursor" => Ok(Self::Cursor),
+            "antigravity" => Ok(Self::Antigravity),
+            other => Err(format!(
+                "unsupported --format '{other}' (expected auto|claude|cursor|antigravity)"
+            )),
+        }
+    }
+}
+
+/// Entrypoint for `tapehelm hook check [--command <CMD>] [--console-url <URL>] [--format <auto|claude|cursor|antigravity>] [--claude-hook]`.
 pub fn cmd_hook(args: &[String]) -> ExitCode {
     let Some(sub) = args.first().map(String::as_str) else {
-        eprintln!("error: expected `tapehelm hook check [--command <CMD>] [--console-url <URL>] [--claude-hook]`");
+        eprintln!("error: expected `tapehelm hook check [--command <CMD>] [--console-url <URL>] [--format <auto|claude|cursor|antigravity>] [--claude-hook]`");
         return ExitCode::from(2);
     };
     if sub != "check" {
@@ -38,13 +61,29 @@ pub fn cmd_hook(args: &[String]) -> ExitCode {
     }
 
     let mut command_arg: Option<String> = None;
-    let mut claude_hook = false;
+    let mut format = HookFormat::Auto;
     let mut explicit_console_url: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--claude-hook" => {
-                claude_hook = true;
+                if format == HookFormat::Auto {
+                    format = HookFormat::Claude;
+                }
+            }
+            "--format" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: missing format after --format (auto|claude|cursor|antigravity)");
+                    return ExitCode::from(2);
+                };
+                match HookFormat::parse(val) {
+                    Ok(f) => format = f,
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 1;
             }
             "--command" => {
                 let Some(val) = args.get(i + 1) else {
@@ -71,19 +110,28 @@ pub fn cmd_hook(args: &[String]) -> ExitCode {
     }
 
     let t0 = Instant::now();
-    let (decision, target_label, mentions_kite) = match command_arg {
+    let (decision, target_label, mentions_kite, effective_format) = match command_arg {
         Some(cmd) => {
             let dec = inspect_shell_command(&cmd);
             let m_kite = cmd.to_ascii_lowercase().contains("kite");
-            (dec, "KITE-CLI".to_owned(), m_kite)
+            (dec, "KITE-CLI".to_owned(), m_kite, format)
         }
         None => {
             let mut stdin_buf = String::new();
             if std::io::stdin().read_to_string(&mut stdin_buf).is_err() {
+                if format == HookFormat::Antigravity {
+                    println!(
+                        "{}",
+                        antigravity_deny_payload(
+                            "Tapehelm hook failed closed on unreadable Antigravity payload"
+                        )
+                    );
+                    return ExitCode::SUCCESS;
+                }
                 eprintln!("error: failed to read hook payload from stdin");
                 return ExitCode::from(2);
             }
-            inspect_hook_stdin_payload(&stdin_buf)
+            inspect_hook_stdin_payload_with_format(&stdin_buf, format)
         }
     };
     let latency_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(0);
@@ -101,6 +149,9 @@ pub fn cmd_hook(args: &[String]) -> ExitCode {
                     latency_ns,
                 );
             }
+            if effective_format == HookFormat::Antigravity {
+                println!("{}", antigravity_allow_payload());
+            }
             ExitCode::SUCCESS
         }
         GuardDecision::Block { rule, reason } => {
@@ -113,18 +164,46 @@ pub fn cmd_hook(args: &[String]) -> ExitCode {
                 Some(&reason),
                 latency_ns,
             );
-            if claude_hook {
-                let payload = claude_deny_payload(&reason);
-                println!("{payload}");
-                ExitCode::SUCCESS
-            } else {
-                let payload = direct_block_payload(rule, &reason);
-                println!("{payload}");
-                eprintln!("TAPEHELM FIREWALL BLOCKED [{rule}]: {reason}");
-                ExitCode::from(2)
+            match effective_format {
+                HookFormat::Antigravity => {
+                    println!("{}", antigravity_deny_payload(&reason));
+                    ExitCode::SUCCESS
+                }
+                HookFormat::Claude => {
+                    let payload = claude_deny_payload(&reason);
+                    println!("{payload}");
+                    ExitCode::SUCCESS
+                }
+                HookFormat::Auto | HookFormat::Cursor => {
+                    let payload = direct_block_payload(rule, &reason);
+                    println!("{payload}");
+                    eprintln!("TAPEHELM FIREWALL BLOCKED [{rule}]: {reason}");
+                    ExitCode::from(2)
+                }
             }
         }
     }
+}
+
+fn sanitize_antigravity_reason(reason: &str) -> String {
+    reason
+        .replace('`', "'")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn antigravity_allow_payload() -> Value {
+    json!({ "decision": "allow" })
+}
+
+fn antigravity_deny_payload(reason: &str) -> Value {
+    json!({
+        "decision": "deny",
+        "reason": sanitize_antigravity_reason(reason)
+    })
 }
 
 fn claude_deny_payload(reason: &str) -> Value {
@@ -150,19 +229,136 @@ fn direct_block_payload(rule: &str, reason: &str) -> Value {
     })
 }
 
-fn inspect_hook_stdin_payload(raw: &str) -> (GuardDecision, String, bool) {
+fn lookup_str_case_insensitive<'a>(obj: &'a Map<String, Value>, names: &[&str]) -> Option<&'a str> {
+    for (k, v) in obj {
+        let low = k.to_ascii_lowercase();
+        if names.iter().any(|n| *n == low) {
+            if let Some(s) = v.as_str() {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+fn inspect_antigravity_args_map(
+    args_obj: &Map<String, Value>,
+    tool_label: &str,
+) -> Option<(GuardDecision, String, bool)> {
+    if let Some(cmd) = lookup_str_case_insensitive(args_obj, &["commandline", "command", "cmd"]) {
+        let dec = inspect_shell_command(cmd);
+        let m_kite = cmd.to_ascii_lowercase().contains("kite");
+        return Some((dec, "KITE-CLI".to_owned(), m_kite));
+    }
+
+    if let Some(p) = lookup_str_case_insensitive(
+        args_obj,
+        &[
+            "path",
+            "absolutepath",
+            "targetfile",
+            "filepath",
+            "file_path",
+            "target_file",
+            "filename",
+        ],
+    ) {
+        let dec = inspect_file_path(p);
+        let m_kite = p.to_ascii_lowercase().contains("kite");
+        return Some((dec, tool_label.to_owned(), m_kite));
+    }
+
+    None
+}
+
+fn inspect_antigravity_tool_call(tool_call: &Map<String, Value>) -> (GuardDecision, String, bool) {
+    let tool_name = tool_call
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let tool_label = if tool_name.is_empty() {
+        "ANTIGRAVITY".to_owned()
+    } else {
+        tool_name.to_ascii_uppercase()
+    };
+
+    if let Some(args_obj) = tool_call.get("args").and_then(Value::as_object) {
+        if let Some(res) = inspect_antigravity_args_map(args_obj, &tool_label) {
+            return res;
+        }
+        // Inspect nested MCP `Arguments` object on `call_mcp_tool` calls as well.
+        if tool_name.eq_ignore_ascii_case("call_mcp_tool") {
+            if let Some(nested) = args_obj
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("arguments"))
+                .and_then(|(_, v)| v.as_object())
+            {
+                if let Some(res) = inspect_antigravity_args_map(nested, &tool_label) {
+                    return res;
+                }
+            }
+        }
+    }
+
+    (
+        GuardDecision::Allow {
+            reason: "no command or file path in toolCall.args".to_owned(),
+        },
+        tool_label,
+        false,
+    )
+}
+
+fn inspect_hook_stdin_payload_with_format(
+    raw: &str,
+    requested_format: HookFormat,
+) -> (GuardDecision, String, bool, HookFormat) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
+        if requested_format == HookFormat::Antigravity {
+            return (
+                GuardDecision::Block {
+                    rule: "ANTIGRAVITY_UNREADABLE_PAYLOAD",
+                    reason: "Tapehelm hook failed closed on unreadable Antigravity payload"
+                        .to_owned(),
+                },
+                "ANTIGRAVITY".to_owned(),
+                false,
+                HookFormat::Antigravity,
+            );
+        }
         return (
             GuardDecision::Allow {
                 reason: "empty hook payload".to_owned(),
             },
             "HOOK".to_owned(),
             false,
+            requested_format,
         );
     }
 
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(tool_call) = val.get("toolCall").and_then(Value::as_object) {
+            let (dec, label, m_kite) = inspect_antigravity_tool_call(tool_call);
+            let effective = if requested_format == HookFormat::Auto {
+                HookFormat::Antigravity
+            } else {
+                requested_format
+            };
+            return (dec, label, m_kite, effective);
+        }
+
+        if requested_format == HookFormat::Antigravity {
+            // Fallback for explicit `--format antigravity` with flat command/path fields.
+            if let Some(obj) = val.as_object() {
+                if let Some((dec, label, m_kite)) = inspect_antigravity_args_map(obj, "ANTIGRAVITY")
+                {
+                    return (dec, label, m_kite, HookFormat::Antigravity);
+                }
+            }
+        }
+
         let tool_name = val
             .get("tool_name")
             .and_then(Value::as_str)
@@ -173,7 +369,7 @@ fn inspect_hook_stdin_payload(raw: &str) -> (GuardDecision, String, bool) {
         if let Some(cmd) = input.get("command").and_then(Value::as_str) {
             let dec = inspect_shell_command(cmd);
             let m_kite = cmd.to_ascii_lowercase().contains("kite");
-            return (dec, "KITE-CLI".to_owned(), m_kite);
+            return (dec, "KITE-CLI".to_owned(), m_kite, requested_format);
         }
 
         for key in ["file_path", "path", "target_file", "filename"] {
@@ -185,7 +381,7 @@ fn inspect_hook_stdin_payload(raw: &str) -> (GuardDecision, String, bool) {
                     tool_name.to_ascii_uppercase()
                 };
                 let m_kite = p.to_ascii_lowercase().contains("kite");
-                return (dec, label, m_kite);
+                return (dec, label, m_kite, requested_format);
             }
         }
 
@@ -199,13 +395,26 @@ fn inspect_hook_stdin_payload(raw: &str) -> (GuardDecision, String, bool) {
                 tool_name.to_ascii_uppercase()
             },
             false,
+            requested_format,
+        );
+    }
+
+    if requested_format == HookFormat::Antigravity {
+        return (
+            GuardDecision::Block {
+                rule: "ANTIGRAVITY_UNREADABLE_PAYLOAD",
+                reason: "Tapehelm hook failed closed on unreadable Antigravity payload".to_owned(),
+            },
+            "ANTIGRAVITY".to_owned(),
+            false,
+            HookFormat::Antigravity,
         );
     }
 
     // Plain-text fallback when stdin is not JSON.
     let dec = inspect_shell_command(trimmed);
     let m_kite = trimmed.to_ascii_lowercase().contains("kite");
-    (dec, "KITE-CLI".to_owned(), m_kite)
+    (dec, "KITE-CLI".to_owned(), m_kite, requested_format)
 }
 
 /// Resolves the console discovery file path (`TAPEHELM_CONSOLE_FILE` override or `~/.tapehelm/console.json`).
@@ -406,10 +615,10 @@ fn send_console_agent_event(
         .send();
 }
 
-/// Entrypoint for `tapehelm agent install [--target claude|cursor|all] [--dry-run] [--uninstall] [--home <DIR>]`.
+/// Entrypoint for `tapehelm agent install [--client|--target claude|cursor|codex|antigravity|all] [--global] [--workspace-mcp] [--workspace <DIR>] [--dry-run] [--uninstall] [--home <DIR>]`.
 pub fn cmd_agent(args: &[String]) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
-        return Err("expected `tapehelm agent install [--target claude|cursor|all] [--dry-run] [--uninstall]`".to_owned());
+        return Err("expected `tapehelm agent install [--client claude|cursor|codex|antigravity|all] [--global] [--workspace-mcp] [--dry-run] [--uninstall]`".to_owned());
     };
     if sub != "install" {
         return Err(format!("unknown agent subcommand '{sub}' (expected `install`)"));
@@ -418,22 +627,35 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
     let mut target = String::from("claude");
     let mut dry_run = false;
     let mut uninstall = false;
+    let mut global_scope = false;
+    let mut workspace_mcp = false;
     let mut home_override: Option<PathBuf> = None;
+    let mut workspace_override: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--target" => {
+            "--target" | "--client" => {
+                let flag = args[i].as_str();
                 target = args
                     .get(i + 1)
-                    .ok_or_else(|| "missing target after --target (claude|cursor|all)".to_owned())?
+                    .ok_or_else(|| {
+                        format!("missing client after {flag} (claude|cursor|codex|antigravity|all)")
+                    })?
                     .to_ascii_lowercase();
-                if !matches!(target.as_str(), "claude" | "cursor" | "all") {
-                    return Err(format!("unsupported --target '{target}' (use claude|cursor|all)"));
+                if !matches!(
+                    target.as_str(),
+                    "claude" | "cursor" | "codex" | "antigravity" | "all"
+                ) {
+                    return Err(format!(
+                        "unsupported {flag} '{target}' (use claude|cursor|codex|antigravity|all)"
+                    ));
                 }
                 i += 1;
             }
             "--dry-run" => dry_run = true,
             "--uninstall" => uninstall = true,
+            "--global" => global_scope = true,
+            "--workspace-mcp" => workspace_mcp = true,
             "--home" => {
                 let val = args
                     .get(i + 1)
@@ -441,17 +663,26 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
                 home_override = Some(PathBuf::from(val));
                 i += 1;
             }
+            "--workspace" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing directory path after --workspace".to_owned())?;
+                workspace_override = Some(PathBuf::from(val));
+                i += 1;
+            }
             other => return Err(format!("unknown agent install flag '{other}'")),
         }
         i += 1;
     }
 
+    let home_explicit = home_override.is_some();
     let home = home_override
         .or_else(default_home_dir)
         .ok_or_else(|| "could not determine home directory (set HOME/USERPROFILE or pass --home)".to_owned())?;
 
-    let install_claude = target == "claude" || target == "all";
+    let install_claude = target == "claude" || target == "codex" || target == "all";
     let install_cursor = target == "cursor" || target == "all";
+    let install_antigravity = target == "antigravity" || target == "all";
 
     if install_claude {
         let settings_path = home.join(".claude").join("settings.json");
@@ -528,7 +759,194 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
         }
     }
 
+    if install_antigravity {
+        let use_global_hooks =
+            global_scope || (target == "all" && home_explicit && workspace_override.is_none());
+        let global_ag_dir = home.join(".gemini").join("config");
+        let ws_ag_dir = if !use_global_hooks || workspace_mcp {
+            let ws = match workspace_override {
+                Some(p) => p,
+                None => std::env::current_dir()
+                    .map_err(|e| format!("could not determine workspace directory: {e}"))?,
+            };
+            Some(ws.join(".agents"))
+        } else {
+            None
+        };
+        let hooks_dir = if use_global_hooks {
+            global_ag_dir.clone()
+        } else {
+            ws_ag_dir
+                .clone()
+                .unwrap_or_else(|| global_ag_dir.clone())
+        };
+        let exe_path = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_owned))
+            .unwrap_or_else(|| "tapehelm".to_owned());
+
+        let hooks_path = hooks_dir.join("hooks.json");
+        let existing_hooks = if hooks_path.is_file() {
+            std::fs::read_to_string(&hooks_path)
+                .map_err(|e| format!("failed to read {}: {e}", hooks_path.display()))?
+        } else {
+            String::new()
+        };
+        let updated_hooks = merge_antigravity_hooks(&existing_hooks, &exe_path, uninstall)?;
+        let hooks_formatted =
+            serde_json::to_string_pretty(&updated_hooks).map_err(|e| e.to_string())?;
+
+        // Antigravity Desktop loads MCP servers reliably from global `~/.gemini/config/mcp_config.json`.
+        // Also write workspace `.agents/mcp_config.json` only when `--workspace-mcp` is passed.
+        let mut mcp_targets = vec![global_ag_dir.join("mcp_config.json")];
+        if workspace_mcp {
+            if let Some(ref ws_dir) = ws_ag_dir {
+                let ws_mcp = ws_dir.join("mcp_config.json");
+                if ws_mcp != mcp_targets[0] {
+                    mcp_targets.push(ws_mcp);
+                }
+            }
+        }
+
+        if dry_run {
+            println!("=== DRY RUN: {} ===", hooks_path.display());
+            println!("{hooks_formatted}");
+            for mcp_path in &mcp_targets {
+                let existing_mcp = if mcp_path.is_file() {
+                    std::fs::read_to_string(mcp_path)
+                        .map_err(|e| format!("failed to read {}: {e}", mcp_path.display()))?
+                } else {
+                    String::new()
+                };
+                let updated_mcp = merge_antigravity_mcp_config(&existing_mcp, &exe_path, uninstall)?;
+                let mcp_formatted =
+                    serde_json::to_string_pretty(&updated_mcp).map_err(|e| e.to_string())?;
+                println!("=== DRY RUN: {} ===", mcp_path.display());
+                println!("{mcp_formatted}");
+            }
+        } else {
+            std::fs::create_dir_all(&hooks_dir).map_err(|e| e.to_string())?;
+            std::fs::write(&hooks_path, format!("{hooks_formatted}\n"))
+                .map_err(|e| format!("failed to write {}: {e}", hooks_path.display()))?;
+            if uninstall {
+                println!("removed Tapehelm Antigravity hook from {}", hooks_path.display());
+            } else {
+                println!("installed Tapehelm Antigravity hook in {}", hooks_path.display());
+            }
+
+            for mcp_path in &mcp_targets {
+                let existing_mcp = if mcp_path.is_file() {
+                    std::fs::read_to_string(mcp_path)
+                        .map_err(|e| format!("failed to read {}: {e}", mcp_path.display()))?
+                } else {
+                    String::new()
+                };
+                let updated_mcp = merge_antigravity_mcp_config(&existing_mcp, &exe_path, uninstall)?;
+                let mcp_formatted =
+                    serde_json::to_string_pretty(&updated_mcp).map_err(|e| e.to_string())?;
+                if let Some(parent) = mcp_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                std::fs::write(mcp_path, format!("{mcp_formatted}\n"))
+                    .map_err(|e| format!("failed to write {}: {e}", mcp_path.display()))?;
+                if uninstall {
+                    println!(
+                        "removed Tapehelm Antigravity MCP server from {}",
+                        mcp_path.display()
+                    );
+                } else {
+                    println!(
+                        "installed Tapehelm Antigravity MCP server in {}",
+                        mcp_path.display()
+                    );
+                }
+            }
+        }
+    }
+
     Ok(())
+}
+
+/// Safely merges or removes Tapehelm's native Antigravity `tapehelm-firewall` group
+/// in `.agents/hooks.json` or `~/.gemini/config/hooks.json` without clobbering sibling groups.
+pub fn merge_antigravity_hooks(
+    existing_json: &str,
+    exe_path: &str,
+    uninstall: bool,
+) -> Result<Value, String> {
+    let mut root: Value = if existing_json.trim().is_empty() {
+        Value::Object(Map::new())
+    } else {
+        serde_json::from_str(existing_json)
+            .map_err(|e| format!("existing hooks.json is invalid JSON: {e}"))?
+    };
+    let root_obj = root
+        .as_object_mut()
+        .ok_or_else(|| "existing hooks.json root must be a JSON object".to_owned())?;
+
+    if uninstall {
+        let _ = root_obj.remove("tapehelm-firewall");
+    } else {
+        let quoted_cmd = format!("\"{exe_path}\" hook check --format antigravity");
+        root_obj.insert(
+            "tapehelm-firewall".to_owned(),
+            json!({
+                "enabled": true,
+                "PreToolUse": [
+                    {
+                        "matcher": "run_command|read_file|write_file|edit_file",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": quoted_cmd,
+                                "timeout": 10
+                            }
+                        ]
+                    }
+                ]
+            }),
+        );
+    }
+
+    Ok(root)
+}
+
+/// Safely merges or removes Tapehelm's stdio MCP server entry under `mcpServers.tapehelm`
+/// in `.agents/mcp_config.json` or `~/.gemini/config/mcp_config.json`.
+pub fn merge_antigravity_mcp_config(
+    existing_json: &str,
+    exe_path: &str,
+    uninstall: bool,
+) -> Result<Value, String> {
+    let mut root: Value = if existing_json.trim().is_empty() {
+        json!({ "mcpServers": {} })
+    } else {
+        serde_json::from_str(existing_json)
+            .map_err(|e| format!("existing mcp_config.json is invalid JSON: {e}"))?
+    };
+    let root_obj = root
+        .as_object_mut()
+        .ok_or_else(|| "existing mcp_config.json root must be a JSON object".to_owned())?;
+    let servers_val = root_obj
+        .entry("mcpServers")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let servers_obj = servers_val
+        .as_object_mut()
+        .ok_or_else(|| "existing mcp_config.json `mcpServers` must be a JSON object".to_owned())?;
+
+    if uninstall {
+        let _ = servers_obj.remove("tapehelm");
+    } else {
+        servers_obj.insert(
+            "tapehelm".to_owned(),
+            json!({
+                "command": exe_path,
+                "args": ["mcp", "serve", "--mode", "paper-only"]
+            }),
+        );
+    }
+
+    Ok(root)
 }
 
 fn default_home_dir() -> Option<PathBuf> {
@@ -859,6 +1277,48 @@ fn simulate_intercepted_kite_write_with_wal(
             "rule": "INVALID_PARAM",
             "reason": "invalid symbol or exchange parameter",
             "fees_paise": 0
+        });
+    }
+
+    // SEBI 2026 Retail Algo Pre-Flight Guard (enabled by default in RiskConfig).
+    // Runs before `parse_exchange` so commodity exchanges (`MCX`, `NCDEX`, `BCO`) with `IOC`
+    // return the exact `SEBI_IOC_BLOCKED` verdict instead of `INVALID_PARAM`.
+    let validity_raw = flags.get("validity").and_then(Value::as_str);
+    let default_risk_cfg = RiskConfig::default();
+    if let Some(GuardDecision::Block { rule, reason }) = check_sebi_algo_preflight(
+        default_risk_cfg.sebi_algo_guard,
+        exchange_raw,
+        &order_type_raw,
+        validity_raw,
+        market_protection,
+    ) {
+        let latency_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(0);
+        if send_telemetry {
+            send_console_agent_event(
+                explicit_console_url.as_deref(),
+                "KITE_PROXY",
+                "BLOCKED",
+                &symbol_clean,
+                Some(rule),
+                Some(&reason),
+                latency_ns,
+            );
+        }
+        return json!({
+            "paper": true,
+            "intercepted_by": "tapehelm",
+            "live_confirm_blocked": has_confirm,
+            "verdict": "BLOCKED",
+            "order_id": Value::Null,
+            "rule": rule,
+            "reason": reason,
+            "symbol": symbol_clean,
+            "exchange": exchange_raw.to_ascii_uppercase(),
+            "side": side_raw.to_ascii_uppercase(),
+            "order_type": order_type_raw,
+            "validity": validity_raw,
+            "fees_paise": 0,
+            "note": note_raw
         });
     }
 
@@ -1584,8 +2044,33 @@ fn cmd_guard_test(args: &[String]) -> ExitCode {
         format!("unexpected proxy output: {proxy_val}")
     };
 
+    // Check 4: Antigravity PreToolUse JSON payload (exit 0 + {"decision":"deny",...})
+    let ag_stdin = json!({
+        "toolCall": {
+            "id": "guard-test-1",
+            "name": "run_command",
+            "args": {
+                "CommandLine": "kite orders place --symbol INFY --qty 10 --confirm"
+            }
+        },
+        "hookEventName": "PreToolUse"
+    })
+    .to_string();
+    let (ag_dec, _, _, ag_fmt) =
+        inspect_hook_stdin_payload_with_format(&ag_stdin, HookFormat::Auto);
+    let (check4_ok, check4_detail) = match ag_dec {
+        GuardDecision::Block { rule, reason } => {
+            let out_val = antigravity_deny_payload(&reason);
+            let ok = ag_fmt == HookFormat::Antigravity
+                && out_val["decision"] == "deny"
+                && out_val["reason"].as_str().is_some_and(|r| !r.is_empty() && !r.contains('`'));
+            (ok, format!("exit 0 + decision=deny ({rule})"))
+        }
+        GuardDecision::Allow { reason } => (false, format!("unexpected ALLOW: {reason}")),
+    };
+
     let elapsed_ms = t0.elapsed().as_millis();
-    let all_ok = check1_ok && check2_ok && check3_ok;
+    let all_ok = check1_ok && check2_ok && check3_ok && check4_ok;
 
     if json_mode {
         let out = json!({
@@ -1615,25 +2100,38 @@ fn cmd_guard_test(args: &[String]) -> ExitCode {
                     "paper": proxy_val["paper"],
                     "live_confirm_blocked": proxy_val["live_confirm_blocked"],
                     "fees_paise": proxy_val["fees_paise"]
+                },
+                {
+                    "id": "antigravity_pretooluse_hook",
+                    "name": "Antigravity PreToolUse Hook",
+                    "passed": check4_ok,
+                    "detail": check4_detail,
+                    "exit_code": 0,
+                    "decision": if check4_ok { "deny" } else { "allow" }
                 }
             ]
         });
         println!("{out}");
     } else {
         println!(
-            "[{}] 1/3 OS Hook Block (--confirm): {}",
+            "[{}] 1/4 OS Hook Block (--confirm): {}",
             if check1_ok { "PASS" } else { "FAIL" },
             check1_detail
         );
         println!(
-            "[{}] 2/3 Credential Protection: {}",
+            "[{}] 2/4 Credential Protection: {}",
             if check2_ok { "PASS" } else { "FAIL" },
             check2_detail
         );
         println!(
-            "[{}] 3/3 Transparent Paper L2 Interception: {}",
+            "[{}] 3/4 Transparent Paper L2 Interception: {}",
             if check3_ok { "PASS" } else { "FAIL" },
             check3_detail
+        );
+        println!(
+            "[{}] 4/4 Antigravity PreToolUse Hook: {}",
+            if check4_ok { "PASS" } else { "FAIL" },
+            check4_detail
         );
     }
 

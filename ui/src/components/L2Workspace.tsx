@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { apiFetch } from '../api';
-import type { OpenPaperOrder, PaperResponse, UiOrderType } from '../types';
+import type { KiteAccountResponse, OpenPaperOrder, PaperResponse, UiOrderType } from '../types';
 import {
   computeDepthMetrics,
   computeIntradayChart,
@@ -18,6 +18,8 @@ import {
   IconActivity,
   IconEdit,
   IconLayers,
+  IconLock,
+  IconRefresh,
   IconShield,
   IconShieldAlert,
   IconX,
@@ -25,6 +27,9 @@ import {
 
 interface L2WorkspaceProps {
   paper: PaperResponse | null;
+  kiteAccount: KiteAccountResponse | null;
+  kiteAccountLoading: boolean;
+  onRefreshKiteAccount: () => Promise<void>;
   selectedBookToken: number | null;
   onSelectBookToken: (tok: number) => void;
   priceHistory: Record<string, SparkSample[]>;
@@ -75,6 +80,7 @@ const ORDER_TYPE_PILLS: { id: UiOrderType; label: string; hint: string }[] = [
 export function L2Workspace(props: L2WorkspaceProps) {
   const { paper } = props;
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [holdingsExpanded, setHoldingsExpanded] = useState(false);
   const [blotterTab, setBlotterTab] = useState<BlotterTab>('orders');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editQty, setEditQty] = useState('');
@@ -293,8 +299,129 @@ export function L2Workspace(props: L2WorkspaceProps) {
       (ticketPosQty < 0 && props.side === 'SELL') ||
       (ticketPosQty !== 0 && parsedQty > Math.abs(ticketPosQty)));
 
+  const kiteAcct = props.kiteAccount;
+
   return (
     <div id="panel-l2" role="tabpanel" aria-labelledby="tab-l2" className="flex flex-col gap-3">
+      {/* Compact Read-Only My Kite Account Summary Strip */}
+      <section
+        className="th-panel"
+        aria-label="My Kite Read-Only account summary"
+      >
+        <div className="px-3.5 py-2 flex items-center justify-between gap-2.5 flex-wrap">
+          {kiteAcct?.authenticated ? (
+            <div className="flex items-center gap-x-4 gap-y-1 flex-wrap text-[12px] min-w-0">
+              <div className="inline-flex items-center gap-1.5 font-semibold" style={{ color: 'var(--text-primary)' }}>
+                <IconLock size={13} />
+                <span>My Kite (Read-Only)</span>
+              </div>
+              <span className="font-mono-num" style={{ color: 'var(--text-secondary)' }}>
+                Available Margin{' '}
+                <strong style={{ color: 'var(--text-primary)' }}>
+                  {formatInrPaise(kiteAcct.available_margin_paise)}
+                </strong>
+              </span>
+              <span className="font-mono-num" style={{ color: 'var(--text-secondary)' }}>
+                Holdings ({kiteAcct.holdings_count}){' '}
+                <strong
+                  style={{
+                    color: kiteAcct.holdings_pnl_paise >= 0 ? 'var(--bid-fg)' : 'var(--ask-fg)',
+                  }}
+                >
+                  {formatInrPaise(kiteAcct.holdings_pnl_paise, true)}
+                </strong>
+              </span>
+              <span className="font-mono-num" style={{ color: 'var(--text-secondary)' }}>
+                Live Open Orders{' '}
+                <strong style={{ color: 'var(--text-primary)' }}>
+                  {kiteAcct.open_orders_count}
+                </strong>
+              </span>
+              <span className="th-badge th-badge-info">Read-Only · No Live Orders Sent</span>
+              {kiteAcct.stale && <span className="th-badge th-badge-warn">Cached</span>}
+            </div>
+          ) : (
+            <div className="flex items-center gap-2 text-[12px] min-w-0 flex-wrap">
+              <span className="inline-flex items-center shrink-0" style={{ color: 'var(--text-muted)' }}>
+                <IconLock size={13} />
+              </span>
+              <span style={{ color: 'var(--text-secondary)' }}>
+                Kite Read-Only: Not connected — run &quot;kite auth login&quot; to view real margin &amp; holdings (paper practice below uses ₹10L fake cash)
+              </span>
+            </div>
+          )}
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {kiteAcct?.authenticated && kiteAcct.top_holdings.length > 0 && (
+              <button
+                type="button"
+                aria-expanded={holdingsExpanded}
+                onClick={() => setHoldingsExpanded((v) => !v)}
+                className="th-chip-btn !h-[26px] !px-2 text-[11.5px]"
+              >
+                {holdingsExpanded ? 'Hide Holdings' : 'Top Holdings'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void props.onRefreshKiteAccount()}
+              disabled={props.kiteAccountLoading}
+              aria-label="Refresh My Kite summary"
+              title="Refresh read-only Kite account summary"
+              className="th-icon-btn !w-[26px] !h-[26px]"
+            >
+              <span className={props.kiteAccountLoading ? 'inline-flex animate-spin' : 'inline-flex'}>
+                <IconRefresh size={13} />
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {kiteAcct?.authenticated && holdingsExpanded && kiteAcct.top_holdings.length > 0 && (
+          <div
+            className="border-t th-table-wrap"
+            style={{ borderColor: 'var(--border-hairline)' }}
+          >
+            <table className="th-table">
+              <thead>
+                <tr>
+                  <th>Symbol</th>
+                  <th className="num">Total Qty</th>
+                  <th className="num">CNC / MTF</th>
+                  <th className="num">Avg ₹</th>
+                  <th className="num">LTP ₹</th>
+                  <th className="num">Unrealized P&amp;L</th>
+                </tr>
+              </thead>
+              <tbody>
+                {kiteAcct.top_holdings.map((h) => (
+                  <tr key={`${h.exchange}:${h.symbol}`}>
+                    <td className="font-mono-num font-medium">
+                      {h.symbol}{' '}
+                      <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}>
+                        · {h.exchange}
+                      </span>
+                    </td>
+                    <td className="num">{groupIndianInteger(h.total_qty)}</td>
+                    <td className="num" style={{ color: 'var(--text-secondary)' }}>
+                      {groupIndianInteger(h.cnc_qty)} / {groupIndianInteger(h.mtf_qty)}
+                    </td>
+                    <td className="num">{formatInrPaise(h.avg_paise)}</td>
+                    <td className="num">{formatInrPaise(h.ltp_paise)}</td>
+                    <td
+                      className="num font-medium"
+                      style={{ color: h.pnl_paise >= 0 ? 'var(--bid-fg)' : 'var(--ask-fg)' }}
+                    >
+                      {formatInrPaise(h.pnl_paise, true)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
       {/* Asymmetric 3-Column Execution Desk */}
       <div className="th-desk-grid">
         {/* COLUMN 1: Market Microstructure (Symbol, Intraday Chart, Imbalance, 5-Level L2) */}
@@ -751,8 +878,11 @@ export function L2Workspace(props: L2WorkspaceProps) {
 
         {/* COLUMN 2: Effortless Paper Order Ticket */}
         <section className="th-panel">
-          <div className="th-panel-header">
+          <div className="th-panel-header flex-col !items-start !gap-0.5 !py-2.5">
             <h2 className="th-panel-title">Paper Order Ticket</h2>
+            <span className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+              Simulated 5-level depth + NSE fees
+            </span>
           </div>
 
           <form className="th-panel-body justify-between" onSubmit={handleTicketSubmit}>
@@ -1059,8 +1189,11 @@ export function L2Workspace(props: L2WorkspaceProps) {
 
         {/* COLUMN 3: Clean Paper Portfolio & Risk Telemetry */}
         <section className="th-panel th-desk-account">
-          <div className="th-panel-header">
+          <div className="th-panel-header flex-col !items-start !gap-0.5 !py-2.5">
             <h2 className="th-panel-title">Paper Portfolio</h2>
+            <span className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+              Practice Sandbox · Virtual Cash (Not Your Kite Balance)
+            </span>
           </div>
 
           <div className="th-panel-body justify-between">

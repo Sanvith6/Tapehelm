@@ -156,6 +156,8 @@ fn kite_proxy_intercepts_confirm_and_writes_without_spawning_mock_kite() {
             "INFY",
             "--qty",
             "10",
+            "--market-protection",
+            "-1",
             "--confirm",
         ])
         .output()
@@ -388,12 +390,13 @@ fn guard_test_cli_text_and_json_pass_without_spawning_mock_kite() {
         String::from_utf8_lossy(&text_out.stderr)
     );
     let txt = String::from_utf8_lossy(&text_out.stdout);
-    assert!(txt.contains("[PASS] 1/3 OS Hook Block (--confirm)"), "{txt}");
-    assert!(txt.contains("[PASS] 2/3 Credential Protection"), "{txt}");
+    assert!(txt.contains("[PASS] 1/4 OS Hook Block (--confirm)"), "{txt}");
+    assert!(txt.contains("[PASS] 2/4 Credential Protection"), "{txt}");
     assert!(
-        txt.contains("[PASS] 3/3 Transparent Paper L2 Interception"),
+        txt.contains("[PASS] 3/4 Transparent Paper L2 Interception"),
         "{txt}"
     );
+    assert!(txt.contains("[PASS] 4/4 Antigravity PreToolUse Hook"), "{txt}");
     assert!(txt.contains("real_kite_spawns=0"), "{txt}");
 
     let json_out = Command::new(&bin)
@@ -409,11 +412,14 @@ fn guard_test_cli_text_and_json_pass_without_spawning_mock_kite() {
     assert_eq!(v["ok"], true);
     assert_eq!(v["real_kite_spawns"], 0);
     let checks = v["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 3);
+    assert_eq!(checks.len(), 4);
     assert!(checks.iter().all(|c| c["passed"] == true));
     assert_eq!(checks[2]["paper"], true);
     assert_eq!(checks[2]["live_confirm_blocked"], true);
     assert!(checks[2]["fees_paise"].as_i64().unwrap() > 0);
+    assert_eq!(checks[3]["id"], "antigravity_pretooluse_hook");
+    assert_eq!(checks[3]["exit_code"], 0);
+    assert_eq!(checks[3]["decision"], "deny");
 }
 
 #[tokio::test]
@@ -495,6 +501,8 @@ async fn console_discovery_auto_streams_hook_and_proxy_without_token_env_or_leak
             "INFY",
             "--qty",
             "10",
+            "--market-protection",
+            "-1",
             "--confirm",
         ])
         .output()
@@ -630,6 +638,8 @@ async fn kite_proxy_routes_through_live_console_kill_switch_and_ledger() {
             "10",
             "--order-type",
             "MARKET",
+            "--market-protection",
+            "-1",
             "--confirm",
             "--json",
         ])
@@ -672,6 +682,8 @@ async fn kite_proxy_routes_through_live_console_kill_switch_and_ledger() {
             "10",
             "--order-type",
             "MARKET",
+            "--market-protection",
+            "-1",
             "--confirm",
             "--json",
         ])
@@ -904,4 +916,273 @@ async fn kite_proxy_empty_depth_limit_order_parks_and_cancels_by_positional_id()
     assert_eq!(paper_after["open_orders"].as_array().unwrap().len(), 0);
 
     server_task.abort();
+}
+
+#[test]
+fn sebi_2026_preflight_blocks_naked_market_and_commodity_ioc() {
+    let bin = find_bin("tapehelm", "th-cli");
+    let mk = find_bin("mock-kite", "th-mock-kite");
+    let tmp = TempDir::new().unwrap();
+    let missing_console = tmp.path().join("nonexistent_console.json");
+
+    let run = |args: &[&str]| -> Value {
+        let out = Command::new(&bin)
+            .env("TAPEHELM_KITE_BIN", &mk)
+            .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+            .env("TAPEHELM_CONSOLE_FILE", &missing_console)
+            .env_remove("TAPEHELM_TOKEN")
+            .env_remove("TAPEHELM_CONSOLE_URL")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    // 1. Naked MARKET without --market-protection -> BLOCKED (SEBI_NAKED_MARKET_BLOCKED)
+    let naked = run(&[
+        "kite", "orders", "place", "--symbol", "INFY", "--exchange", "NSE", "--side", "BUY",
+        "--qty", "10", "--order-type", "MARKET", "--confirm", "--json",
+    ]);
+    assert_eq!(naked["verdict"], "BLOCKED", "got {naked}");
+    assert_eq!(naked["rule"], "SEBI_NAKED_MARKET_BLOCKED", "got {naked}");
+    assert_eq!(naked["fees_paise"], 0);
+
+    // 2. MARKET with --market-protection -1 -> ALLOWED into PAPER_SANDBOX_INTERCEPT
+    let protected = run(&[
+        "kite", "orders", "place", "--symbol", "INFY", "--exchange", "NSE", "--side", "BUY",
+        "--qty", "10", "--order-type", "MARKET", "--market-protection", "-1", "--confirm", "--json",
+    ]);
+    assert_eq!(protected["verdict"], "ALLOWED", "got {protected}");
+    assert_eq!(protected["rule"], "PAPER_SANDBOX_INTERCEPT", "got {protected}");
+    assert!(protected["fees_paise"].as_i64().unwrap() > 0);
+
+    // 3. IOC on commodity exchanges (MCX, NCDEX) -> BLOCKED (SEBI_IOC_BLOCKED)
+    for exch in ["MCX", "NCDEX"] {
+        let ioc = run(&[
+            "kite", "orders", "place", "--symbol", "GOLD", "--exchange", exch, "--side", "BUY",
+            "--qty", "1", "--order-type", "LIMIT", "--price", "75000", "--validity", "IOC",
+            "--json",
+        ]);
+        assert_eq!(ioc["verdict"], "BLOCKED", "exch={exch} got {ioc}");
+        assert_eq!(ioc["rule"], "SEBI_IOC_BLOCKED", "exch={exch} got {ioc}");
+        assert_eq!(ioc["fees_paise"], 0);
+    }
+}
+
+#[test]
+fn antigravity_hook_pretooluse_and_agent_install_e2e() {
+    let bin = find_bin("tapehelm", "th-cli");
+    let tmp = TempDir::new().unwrap();
+    let missing_console = tmp.path().join("nonexistent_console.json");
+
+    let run_hook = |args: &[&str], stdin_payload: &str| -> (Option<i32>, Value) {
+        let mut child = Command::new(&bin)
+            .env("TAPEHELM_CONSOLE_FILE", &missing_console)
+            .env_remove("TAPEHELM_TOKEN")
+            .env_remove("TAPEHELM_CONSOLE_URL")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(stdin_payload.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let stdout_str = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        assert!(
+            !stdout_str.contains('\n'),
+            "expected single-line JSON on stdout, got:\n{stdout_str}"
+        );
+        let parsed: Value = serde_json::from_str(&stdout_str).expect("valid JSON on stdout");
+        (out.status.code(), parsed)
+    };
+
+    // 1. Antigravity run_command with kite --confirm -> exit 0 + {"decision":"deny",...} (auto-detected)
+    let confirm_payload = json!({
+        "toolCall": {
+            "id": "tc-1",
+            "name": "run_command",
+            "args": { "CommandLine": "kite orders place --symbol INFY --qty 10 --confirm" }
+        },
+        "hookEventName": "PreToolUse"
+    })
+    .to_string();
+    let (code1, v1) = run_hook(&["hook", "check"], &confirm_payload);
+    assert_eq!(code1, Some(0));
+    assert_eq!(v1["decision"], "deny");
+    let r1 = v1["reason"].as_str().unwrap();
+    assert!(!r1.is_empty() && !r1.contains('`'), "reason={r1}");
+
+    // 2. Antigravity read_file targeting kite config.json -> exit 0 + {"decision":"deny",...}
+    let cred_payload = json!({
+        "toolCall": {
+            "id": "tc-2",
+            "name": "read_file",
+            "args": { "Path": "C:\\Users\\sanvi\\AppData\\Roaming\\kite\\config.json" }
+        },
+        "hookEventName": "PreToolUse"
+    })
+    .to_string();
+    let (code2, v2) = run_hook(&["hook", "check", "--format", "antigravity"], &cred_payload);
+    assert_eq!(code2, Some(0));
+    assert_eq!(v2["decision"], "deny");
+
+    // 3. Antigravity run_command with read-only kite market quote -> exit 0 + {"decision":"allow"}
+    let allow_payload = json!({
+        "toolCall": {
+            "id": "tc-3",
+            "name": "run_command",
+            "args": { "CommandLine": "kite market quote NSE:INFY --json" }
+        },
+        "hookEventName": "PreToolUse"
+    })
+    .to_string();
+    let (code3, v3) = run_hook(&["hook", "check", "--format", "antigravity"], &allow_payload);
+    assert_eq!(code3, Some(0));
+    assert_eq!(v3, json!({ "decision": "allow" }));
+
+    // 4. Malformed stdin with explicit --format antigravity fails closed with exit 0 + deny
+    let (code4, v4) = run_hook(&["hook", "check", "--format", "antigravity"], "{not valid json");
+    assert_eq!(code4, Some(0));
+    assert_eq!(v4["decision"], "deny");
+    assert!(
+        v4["reason"]
+            .as_str()
+            .unwrap()
+            .contains("unreadable Antigravity payload"),
+        "got {v4}"
+    );
+
+    // 5. `tapehelm agent install --client antigravity` merges workspace `.agents/hooks.json`
+    //    and global `~/.gemini/config/mcp_config.json` with standardized `["mcp","serve","--mode","paper-only"]` args.
+    let fake_home = tmp.path().join("home");
+    let global_cfg_dir = fake_home.join(".gemini").join("config");
+    std::fs::create_dir_all(&global_cfg_dir).unwrap();
+    let global_mcp_path = global_cfg_dir.join("mcp_config.json");
+    std::fs::write(
+        &global_mcp_path,
+        json!({ "mcpServers": { "other": { "command": "other-mcp", "args": [] } } }).to_string(),
+    )
+    .unwrap();
+
+    let ws = tmp.path().join("workspace");
+    let agents_dir = ws.join(".agents");
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    let hooks_path = agents_dir.join("hooks.json");
+    let ws_mcp_path = agents_dir.join("mcp_config.json");
+    std::fs::write(
+        &hooks_path,
+        json!({ "existing-group": { "enabled": true, "PreToolUse": [] } }).to_string(),
+    )
+    .unwrap();
+
+    let inst = Command::new(&bin)
+        .args([
+            "agent",
+            "install",
+            "--client",
+            "antigravity",
+            "--home",
+            fake_home.to_str().unwrap(),
+            "--workspace",
+            ws.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        inst.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&inst.stderr)
+    );
+
+    let hooks_val: Value =
+        serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+    assert_eq!(hooks_val["existing-group"]["enabled"], true);
+    assert_eq!(hooks_val["tapehelm-firewall"]["enabled"], true);
+    let hook_cmd = hooks_val["tapehelm-firewall"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert!(
+        hook_cmd.starts_with('"') && hook_cmd.ends_with("hook check --format antigravity"),
+        "hook_cmd={hook_cmd}"
+    );
+    assert_eq!(
+        hooks_val["tapehelm-firewall"]["PreToolUse"][0]["hooks"][0]["timeout"],
+        10
+    );
+
+    // Global MCP config receives standardized args; workspace `.agents/mcp_config.json` is opt-in via `--workspace-mcp`.
+    assert!(!ws_mcp_path.exists());
+    let mcp_val: Value =
+        serde_json::from_str(&std::fs::read_to_string(&global_mcp_path).unwrap()).unwrap();
+    assert_eq!(mcp_val["mcpServers"]["other"]["command"], "other-mcp");
+    assert_eq!(
+        mcp_val["mcpServers"]["tapehelm"]["args"],
+        json!(["mcp", "serve", "--mode", "paper-only"])
+    );
+    assert!(
+        mcp_val["mcpServers"]["tapehelm"]["command"]
+            .as_str()
+            .is_some_and(|c| !c.is_empty()),
+        "mcp_val={mcp_val}"
+    );
+
+    // Opt-in `--workspace-mcp` also writes workspace `.agents/mcp_config.json` with identical standardized args.
+    let inst_ws_mcp = Command::new(&bin)
+        .args([
+            "agent",
+            "install",
+            "--client",
+            "antigravity",
+            "--workspace-mcp",
+            "--home",
+            fake_home.to_str().unwrap(),
+            "--workspace",
+            ws.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(inst_ws_mcp.status.code(), Some(0));
+    let ws_mcp_val: Value =
+        serde_json::from_str(&std::fs::read_to_string(&ws_mcp_path).unwrap()).unwrap();
+    assert_eq!(
+        ws_mcp_val["mcpServers"]["tapehelm"]["args"],
+        json!(["mcp", "serve", "--mode", "paper-only"])
+    );
+
+    // Uninstall removes only Tapehelm entries and preserves existing user entries
+    let uninst = Command::new(&bin)
+        .args([
+            "agent",
+            "install",
+            "--client",
+            "antigravity",
+            "--workspace-mcp",
+            "--home",
+            fake_home.to_str().unwrap(),
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--uninstall",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(uninst.status.code(), Some(0));
+    let hooks_after: Value =
+        serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+    assert!(hooks_after.get("tapehelm-firewall").is_none());
+    assert_eq!(hooks_after["existing-group"]["enabled"], true);
+    let mcp_after: Value =
+        serde_json::from_str(&std::fs::read_to_string(&global_mcp_path).unwrap()).unwrap();
+    assert!(mcp_after["mcpServers"].get("tapehelm").is_none());
+    assert_eq!(mcp_after["mcpServers"]["other"]["command"], "other-mcp");
+    let ws_mcp_after: Value =
+        serde_json::from_str(&std::fs::read_to_string(&ws_mcp_path).unwrap()).unwrap();
+    assert!(ws_mcp_after["mcpServers"].get("tapehelm").is_none());
 }

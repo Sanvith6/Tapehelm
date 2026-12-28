@@ -3,6 +3,30 @@
 All notable changes to **Tapehelm** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-28
+
+Read-only `My Kite` account strip, plain-English UI clarity, SEBI 2026 retail algo pre-flight guard, dynamic live symbol resubscription, native Google Antigravity hook/MCP support, and signed release provenance (`18.68 MB` single binary, `15/15` gates PASS, `170` automated tests).
+
+### Added
+- **Read-Only `My Kite` Account Summary (`th-kite`, `th-server`, `ui/`):**
+  - Added timeout-bounded `KiteAdapter::account_snapshot` (`user margins`, `portfolio holdings`, `orders list`) with exact `i128` paise reconciliation across `CNC + t1_quantity + collateral_quantity + MTF` holdings and top-5 summary sorting.
+  - Added authenticated `GET /api/kite/account` (15s TTL cache, `?refresh=1`, `4s` per-command timeout via `spawn_blocking`, stale-snapshot preservation, and `200 OK` disconnected fallback in demo/unauthenticated mode) wired to a compact read-only strip + expandable holdings drawer on Tab 1.
+- **SEBI 2026 Retail Algo Pre-Flight Guard (`th-risk`, `th-cli`, `ui/`):**
+  - Added `sebi_algo_guard: bool` (default `true`) on `RiskConfig` and pure `check_sebi_algo_preflight` blocking naked `MARKET` orders lacking `--market-protection` (`-1` auto and `1..=100` pass) with `SEBI_NAKED_MARKET_BLOCKED`, and commodity-exchange (`MCX`/`NCDEX`/`BCO`) `IOC` orders with `SEBI_IOC_BLOCKED`.
+- **Dynamic Live `kite stream ticks` Resubscription (`th-server`, `th-cli`, `th-mock-kite`):**
+  - Added `live_subscriptions` watch channel (`MAX_LIVE_SUBSCRIPTIONS = 25`, case-insensitive dedup preserving `NSE:`/`BSE:` prefixes) on `EngineState` and `run_kite_stream_supervisor` (`250 ms` debounce coalescing, clean child termination, and immediate zero-backoff respawn on `POST /api/market/subscribe`).
+- **Native Google Antigravity Hook & Global MCP Support (`th-cli`, `skills/`):**
+  - Added `--format <auto|claude|cursor|antigravity>` to `tapehelm hook check` with auto-detection of `toolCall` `PreToolUse` payloads and strict exit `0` fail-closed JSON output (`{"decision":"allow"}` / `{"decision":"deny","reason":"..."}`).
+  - Extended `tapehelm agent install --client <claude|cursor|codex|antigravity|all>` to merge workspace `.agents/hooks.json` + global `~/.gemini/config/mcp_config.json` (`["mcp", "serve", "--mode", "paper-only"]`, optional `--workspace-mcp`), expanded `tapehelm guard test` to 4/4 checks, and aligned `skills/prompt.md` + `skills/tapehelm/SKILL.md`.
+- **Signed Release Build Provenance (`.github/workflows/release.yml`, `README.md`):**
+  - Added `id-token: write` / `attestations: write` and `actions/attest-build-provenance@v4` over `*.tar.gz`, `*.zip`, and `SHA256SUMS.txt` with pinned `gh attestation verify` instructions.
+
+### Changed
+- **Plain-English UI Clarity & Polish (`ui/`):**
+  - Renamed workspace tabs to **Paper Sandbox**, **Options GEX**, **AI Firewall**, and **Tradebook Audit**, replaced `WAL #` with `Log #` (with tooltip), added `Virtual Cash` / `5-level depth + NSE fees` subtitles, GEX glossary strip, `Beyond Range` zero-gamma wording, wrapped Verdict Log `Reason` cells (`.th-cell-wrap`), unambiguous sample tradebook badge, and updated `<title>` to `Tapehelm — AI Firewall & L2 Paper Sandbox`.
+- **Documentation De-Hype (`README.md`, `docs/ARCHITECTURE.md`):**
+  - Replaced marketing phrasing with direct systems-engineering language, synced crate/CLI/MCP architecture truth, and added an explicit **What Tapehelm Cannot Simulate (Limitations & Non-Goals)** section.
+
 ## [0.3.0] - 2026-12-27
 
 AI-agent OS safety firewall, transparent `kite` L2 paper sandbox, resting OMS hardening, and live `kite 0.3.0` end-to-end verification (`18.42 MB` single binary, `15/15` gates PASS, `162` automated tests).

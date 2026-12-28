@@ -145,6 +145,15 @@ test('live embedded console serves assets, security headers, API contracts, and 
     assert.equal(health.kill_switch_tripped, false);
     const initialWalSeq = health.wal_seq;
 
+    // 2b. GET /api/kite/account (read-only demo snapshot -> 200 OK, authenticated: false)
+    const acctResp = await fetch(`${srv.baseUrl}/api/kite/account`, { headers: authHeaders });
+    assert.equal(acctResp.status, 200);
+    const acct = await acctResp.json();
+    assert.equal(acct.authenticated, false);
+    assert.equal(acct.demo_replay, true);
+    assert.equal(acct.available_margin_paise, 0);
+    assert.ok(Array.isArray(acct.top_holdings));
+
     // 3. GET /api/paper (5-level depth)
     const paperResp = await fetch(`${srv.baseUrl}/api/paper`, { headers: authHeaders });
     assert.equal(paperResp.status, 200);
