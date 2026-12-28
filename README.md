@@ -23,26 +23,80 @@
 
 </div>
 
-Scripts and AI coding agents using `kite-cli` can accidentally dispatch live `--confirm` orders or read local session credentials, while naive LTP-based simulators hide L2 depth slippage and post-April 2026 Indian statutory charges.
+Scripts and AI coding agents using `kite-cli` can accidentally dispatch live `--confirm` orders or read local session credentials, while naive LTP-based simulators hide L2 depth slippage and post-April 2026 Indian statutory charges. Prompt-only `SKILL.md` instructions are an honor system that prompt injection or bad tool calls can ignore; Tapehelm's `PreToolUse` hooks deterministically reject `kite ... --confirm`, mutating `kite` commands, and `config.json` reads before execution.
 
-## Quickstart
+```mermaid
+flowchart LR
+  A["AI Agent (Antigravity / Claude / Cursor / Codex)"] --> B["PreToolUse Hook / Local MCP"]
+  B --> C["Tapehelm (5-Level L2 + Risk Kernel)"]
+  C --> D["Read-Only kite-cli"]
+  D --> E["Zerodha"]
+```
+
+## Installation
 
 ```sh
-# 1. Install (SHA-256 verified, HTTPS-only) — Windows PowerShell: irm https://raw.githubusercontent.com/Sanvith6/Tapehelm/main/scripts/install.ps1 | iex
-curl -fsSL https://raw.githubusercontent.com/Sanvith6/Tapehelm/main/scripts/install.sh | sh
+# macOS / Linux (SHA-256 verified, HTTPS-only)
+curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/Sanvith6/Tapehelm/main/scripts/install.sh | sh
 
-# 2. Verify 4/4 checks: hook blocks, credential protection, paper L2 interception & Antigravity PreToolUse (<100 ms, 0 live kite spawns)
-tapehelm guard test
-
-# 3. Start the local console (127.0.0.1 only, per-launch 256-bit bearer token)
-tapehelm
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/Sanvith6/Tapehelm/main/scripts/install.ps1 | iex
 ```
+
+<details>
+<summary>Windows upgrade note (file-lock when an AI IDE holds <code>tapehelm.exe</code>)</summary>
+
+If Antigravity, Claude Code, Cursor, or Codex is running `tapehelm.exe mcp serve` in the background, Windows locks the binary during upgrades. Stop background processes (or close the IDE) before re-running `install.ps1`:
+
+```powershell
+Stop-Process -Name tapehelm -ErrorAction SilentlyContinue
+irm https://raw.githubusercontent.com/Sanvith6/Tapehelm/main/scripts/install.ps1 | iex
+```
+
+</details>
 
 Verify GitHub build provenance on any release archive:
 
 ```sh
 gh attestation verify tapehelm-v0.3.1-<platform>.tar.gz --repo Sanvith6/Tapehelm --signer-workflow Sanvith6/Tapehelm/.github/workflows/release.yml
 ```
+
+## Quickstart
+
+### 1. AI-Agent Users (Antigravity / Claude Code / Cursor / Codex)
+
+**1-prompt setup:** Paste this into your AI coding agent:
+
+> Fetch `https://raw.githubusercontent.com/Sanvith6/Tapehelm/main/skills/prompt.md` and follow it step by step to install Tapehelm, configure the `PreToolUse` safety hook and local MCP server, and run `tapehelm guard test`.
+
+Or install manually in two commands:
+
+```sh
+tapehelm agent install --client antigravity   # or claude | cursor | codex | all
+tapehelm guard test                           # 4/4 checks (<100 ms, 0 live kite spawns)
+```
+
+### 2. Retail Algo Builders (OpenAlgo v1 / Python)
+
+Start the local paper sandbox with the opt-in OpenAlgo v1 shim at `/api/v1`:
+
+```sh
+tapehelm up --demo-replay --compat openalgo-v1 --compat-apikey dev-key
+```
+
+OpenAlgo endpoints expect `"apikey"` inside the JSON request body (native `/api/*` endpoints use `Authorization: Bearer <token>`):
+
+```sh
+curl -s http://127.0.0.1:7700/api/v1/placeorder \
+  -H "Content-Type: application/json" \
+  -d '{"apikey":"dev-key","strategy":"vwap","symbol":"NIFTY26DECCE","exchange":"NFO","action":"BUY","product":"MIS","pricetype":"MARKET","quantity":"10"}'
+```
+
+### 3. Intraday & F&O Traders (Zero-Setup Audit & Sandbox)
+
+1. Start the local console: `tapehelm up` (or `tapehelm` with no arguments).
+2. Open the printed `http://127.0.0.1:7700/#token=...` URL in your browser to view 5-level depth (`Paper Sandbox`), read-only `My Kite` margins/holdings/open orders, and `Options GEX`.
+3. Switch to **Tradebook Audit** and drag-and-drop your Zerodha Console CSV for local FIFO, fee, and counterfactual analysis (zero data leaves your machine).
 
 Build from source:
 
@@ -80,7 +134,8 @@ Tapehelm is intentionally narrow. Do not treat paper fills or audit output as a 
 - **No exchange queue priority:** Resting `LIMIT` orders do not model FIFO position at top-of-book.
 - **No hidden or iceberg liquidity:** The matcher sees only the 5 visible depth levels emitted by broker feeds.
 - **No broker RMS or margin rejections:** Pre-trade checks enforce local configured caps (`MAX_ORDER_VALUE`, `MAX_SYMBOL_EXPOSURE`, `DAILY_LOSS_KILL_SWITCH`, rate limits, and SEBI 2026 `MARKET`/commodity-`IOC` pre-flight rules), not Zerodha/Dhan SPAN, peak margin, or surveillance blocks.
-- **No live network or exchange latency spikes:** Local microsecond timings (`6.0 µs` order `p99`) measure the in-process Rust risk/matching/WAL path, not real internet RTT, Cloudflare challenges, or NSE matching-engine jitter.
+- **No live network or exchange latency spikes:** Local microsecond timings (`5.9 µs` order `p99`) measure the in-process Rust risk/matching/WAL path, not real internet RTT, Cloudflare challenges, or NSE matching-engine jitter.
+- **Editor-layer hook boundary (not OS/container isolation):** `PreToolUse` hooks are cooperative editor/agent-harness guardrails — strictly stronger than prompt-only `SKILL.md` rules, but not OS kernel or container isolation against an arbitrary host subprocess invoking `kite --confirm` directly.
 - **No live fill or profitability guarantees:** Paper execution exists strictly to test bot plumbing, risk guards, and approximate 5-level slippage plus post-April 2026 statutory fees.
 - **Single-user, local, read-only toward Kite, non-advisory:** Zero signals, zero stock or IPO tips, zero telemetry, zero credential/TOTP storage, and zero autonomous live `--confirm` execution.
 
@@ -114,13 +169,13 @@ Auto-detects Zerodha Console, Dhan, Fyers, and Upstox CSVs; computes FIFO round-
 ### AI-Agent Firewall, Hook & Transparent `kite` Proxy
 
 ```sh
-tapehelm agent install --client antigravity         # Google Antigravity (.agents/hooks.json + global ~/.gemini/config/mcp_config.json)
-tapehelm agent install --target claude --dry-run   # Claude Code / Cursor / Codex PreToolUse hook preview
+tapehelm agent install --client antigravity         # Google Antigravity (.agents/hooks.json + global ~/.gemini/config/mcp_config.json; add --global or --workspace-mcp)
+tapehelm agent install --client claude --dry-run   # Claude Code / Cursor / Codex PreToolUse hook preview
 tapehelm hook check --claude-hook --command "kite orders place --symbol INFY --qty 10 --confirm"
 tapehelm kite orders place --symbol INFY --exchange NSE --side BUY --qty 10 --order-type MARKET --market-protection -1 --confirm --json
 ```
 
-See [`skills/prompt.md`](skills/prompt.md) for the agent setup checklist. Naked `MARKET` orders without `--market-protection` (`-1` auto or `1..=100` passes) and commodity-exchange (`MCX`/`NCDEX`/`BCO`) `IOC` orders are blocked with `SEBI_NAKED_MARKET_BLOCKED` / `SEBI_IOC_BLOCKED`.
+See [`skills/prompt.md`](skills/prompt.md) for the agent setup checklist. On `tapehelm kite` proxy orders, naked `MARKET` orders without `--market-protection` (`-1` auto or `1..=100` passes) and commodity-exchange (`MCX`/`NCDEX`/`BCO`) `IOC` orders are blocked with `SEBI_NAKED_MARKET_BLOCKED` / `SEBI_IOC_BLOCKED` (not yet enforced on standalone MCP `paper_place_order` or OpenAlgo `/api/v1/placeorder` in `v0.3.1`).
 
 ### Local Console & Read-Only `My Kite` Strip
 
@@ -138,7 +193,7 @@ The console binds strictly to `127.0.0.1` with a 256-bit bearer token and 4 plai
 
 ```sh
 tapehelm replay --chaos all --ticks 100000
-tapehelm record --broker dhan --symbols NSE:RELIANCE --out data/
+tapehelm record --broker dhan --symbols NSE:RELIANCE --out-dir data/
 tapehelm replay --parquet data/
 ```
 
@@ -148,7 +203,11 @@ tapehelm replay --parquet data/
 # Local stdio MCP server (15 tools, locked to read-only / paper-only)
 tapehelm mcp config
 tapehelm mcp serve --mode paper-only
+```
 
+> **State boundary (`v0.3.1`):** `tapehelm kite` routes intercepted paper orders directly into a running console (`http://127.0.0.1:7700`) via `~/.tapehelm/console.json`, whereas `tapehelm mcp serve` runs a standalone in-memory paper ledger.
+
+```sh
 # Split VPS / desktop mode (pure-Rust rustls TLS + ChaCha20-Poly1305 AEAD RPC)
 tapehelm daemon --bind 0.0.0.0:7700 --broker kite --tls-cert cert.pem --tls-key key.pem --demo-replay
 tapehelm connect --remote https://vps.example:7700 --token <hex-token>

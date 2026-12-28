@@ -12,7 +12,7 @@ Set up **Tapehelm** as my local safety firewall and paper-trading sandbox for Ze
      - **Windows (PowerShell):** `irm https://raw.githubusercontent.com/Sanvith6/Tapehelm/main/scripts/install.ps1 | iex`
      - **macOS / Linux:** `curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/Sanvith6/Tapehelm/main/scripts/install.sh | sh`
 
-2. **Preview and install the `PreToolUse` OS-level safety hook:**
+2. **Preview and install the deterministic `PreToolUse` safety hook:**
    - First preview cleanly: `tapehelm agent install --client antigravity --dry-run` (for Google Antigravity: workspace `.agents/hooks.json` + global `~/.gemini/config/mcp_config.json`, add `--workspace-mcp` to also write `.agents/mcp_config.json`) or `--client claude` / `--client cursor` / `--client codex` / `--client all`.
    - Show me the exact diff, then run the install command after I confirm.
    - This hook blocks any direct `kite --confirm`, mutating `kite` orders/GTT/MF/logout commands, and reads of `kite/config.json` or `KITE_ACCESS_TOKEN`/`KITE_API_SECRET` while leaving all read-only `kite` commands untouched.
