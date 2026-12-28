@@ -1038,7 +1038,7 @@ async fn api_market_subscribe(
         }
     };
 
-    if let Ok(mut guard) = state.engine.lock() {
+    let live_stream_updated = if let Ok(mut guard) = state.engine.lock() {
         // Avoid clobbering an active symbol's book (e.g., demo-replay `NFO:NIFTY26DECCE`
         // shares `DEFAULT_TOKEN = 408_065` with catalog `NSE:INFY`) on synthetic subscribes.
         if is_synthetic {
@@ -1059,7 +1059,14 @@ async fn api_market_subscribe(
         }
         guard.register_token_symbol(tick.instrument_token, &exch, &sym);
         guard.ingest_tick(Some(&display), tick);
-    }
+        if !guard.demo_replay {
+            guard.add_live_subscription(&display)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     let _ = state.events_tx.send(
         json!({
             "type": "Tick",
@@ -1074,7 +1081,8 @@ async fn api_market_subscribe(
         "exchange": exch,
         "symbol": sym,
         "display": display,
-        "is_synthetic": is_synthetic
+        "is_synthetic": is_synthetic,
+        "live_stream_updated": live_stream_updated
     }))
     .into_response()
 }

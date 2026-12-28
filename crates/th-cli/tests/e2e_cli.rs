@@ -1000,3 +1000,121 @@ async fn sprint5c_parquet_replay_connect_write_forwarding_and_dhan_live_feed() {
     assert_eq!(d_ticks.len(), 2);
     assert_eq!(d_ticks[0].instrument_token.0, 1333);
 }
+
+#[tokio::test]
+async fn live_market_subscribe_resubscribes_stream_supervisor_without_backoff() {
+    let bin = tapehelm_bin();
+    let mk = mock_kite_bin();
+    let tmp = TempDir::new().unwrap();
+    let wal_path = tmp.path().join("resub.wal");
+    let disc_path = tmp.path().join("console.json");
+    let stream_log = tmp.path().join("stream_invocations.log");
+
+    let mut child = Command::new(&bin)
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+        .env("TAPEHELM_CONSOLE_FILE", &disc_path)
+        .env("MOCK_KITE_STREAM_LOG", &stream_log)
+        .env("MOCK_KITE_STREAM_COUNT", "5")
+        .env("MOCK_KITE_STREAM_SLEEP_MS", "2500")
+        .args([
+            "up",
+            "--port",
+            "0",
+            "--symbols",
+            "NSE:INFY",
+            "--wal",
+            wal_path.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+
+    // Parse URL + token from printed console banner.
+    let (base_url, token) = line
+        .split_whitespace()
+        .find(|s| s.starts_with("http://127.0.0.1:"))
+        .and_then(|u| u.split_once("/#token="))
+        .map(|(b, t)| (b.to_owned(), t.to_owned()))
+        .expect("missing console URL in banner");
+
+    // Wait for initial `mock-kite stream ticks NSE:INFY` invocation.
+    let read_lines = || -> Vec<String> {
+        std::fs::read_to_string(&stream_log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+    let mut saw_initial = false;
+    for _ in 0..40 {
+        if read_lines().iter().any(|l| l == "NSE:INFY") {
+            saw_initial = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(saw_initial, "initial stream not logged: {:?}", read_lines());
+
+    // Subscribe BSE:ENCUBE -> returns live_stream_updated=true and triggers respawn with both symbols.
+    let client = reqwest::Client::new();
+    let sub1: Value = client
+        .post(format!("{base_url}/api/market/subscribe"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({ "symbol": "BSE:ENCUBE" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sub1["ok"], true, "got {sub1}");
+    assert_eq!(sub1["display"], "BSE:ENCUBE", "got {sub1}");
+    assert_eq!(sub1["live_stream_updated"], true, "got {sub1}");
+
+    let mut saw_respawn = false;
+    for _ in 0..40 {
+        let lines = read_lines();
+        if lines.iter().any(|l| l == "NSE:INFY BSE:ENCUBE") {
+            saw_respawn = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_respawn,
+        "stream supervisor did not respawn with BSE:ENCUBE: {:?}",
+        read_lines()
+    );
+
+    let count_after_first = read_lines().len();
+
+    // Duplicate case-insensitive subscribe returns live_stream_updated=false (no respawn).
+    let sub2: Value = client
+        .post(format!("{base_url}/api/market/subscribe"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({ "symbol": "bse:encube" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sub2["live_stream_updated"], false, "got {sub2}");
+
+    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    assert_eq!(
+        read_lines().len(),
+        count_after_first,
+        "duplicate subscribe should not respawn stream: {:?}",
+        read_lines()
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+}

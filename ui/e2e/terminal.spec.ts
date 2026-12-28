@@ -28,7 +28,7 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
     const guard = attachStrictErrorGuards(page);
     await page.goto(srv.authUrl, { waitUntil: 'domcontentloaded' });
 
-    await expect(page).toHaveTitle('TAPEHELM — Deterministic Trading OS');
+    await expect(page).toHaveTitle('Tapehelm — AI Firewall & L2 Paper Sandbox');
 
     // `#token=` must be immediately stripped from window.location.hash via history.replaceState
     const hash = await page.evaluate(() => window.location.hash);

@@ -462,7 +462,10 @@ export function RiskWorkspace({
                       <td className="num" title={`${ev.latency_ns} ns`}>
                         {formatLatencyNs(ev.latency_ns)}
                       </td>
-                      <td style={{ color: 'var(--text-secondary)' }}>
+                      <td
+                        className="th-cell-wrap whitespace-normal break-words max-w-[360px] leading-snug"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
                         {ev.reason ?? 'Cleared pre-trade checks'}
                       </td>
                     </tr>

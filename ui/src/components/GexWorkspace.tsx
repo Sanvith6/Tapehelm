@@ -191,10 +191,15 @@ export function GexWorkspace({
             </span>
           </div>
           <div className="th-kpi-value" style={{ color: 'var(--vwap-fg)' }}>
-            {gex?.gamma_flip_price ? formatPriceE4Inr(gex.gamma_flip_price) : 'Unbounded'}
+            {gex?.gamma_flip_price ? formatPriceE4Inr(gex.gamma_flip_price) : 'Beyond Range'}
           </div>
           <div className="th-kpi-sub font-mono-num">
-            <span>{flipDistancePct ?? 'Single-signed regime'}</span>
+            <span>
+              {flipDistancePct ??
+                (isPositiveRegime
+                  ? 'Net GEX stays positive across strike grid'
+                  : 'Net GEX stays negative across strike grid')}
+            </span>
           </div>
         </div>
 
