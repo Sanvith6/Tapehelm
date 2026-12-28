@@ -31,7 +31,7 @@ Scripts and AI coding agents using `kite-cli` can accidentally dispatch live `--
 # 1. Install (SHA-256 verified, HTTPS-only) — Windows PowerShell: irm https://raw.githubusercontent.com/Sanvith6/Tapehelm/main/scripts/install.ps1 | iex
 curl -fsSL https://raw.githubusercontent.com/Sanvith6/Tapehelm/main/scripts/install.sh | sh
 
-# 2. Verify hook blocks, credential protection, and paper L2 interception (<100 ms, 0 live kite spawns)
+# 2. Verify 4/4 checks: hook blocks, credential protection, paper L2 interception & Antigravity PreToolUse (<100 ms, 0 live kite spawns)
 tapehelm guard test
 
 # 3. Start the local console (127.0.0.1 only, per-launch 256-bit bearer token)
@@ -41,7 +41,7 @@ tapehelm
 Verify GitHub build provenance on any release archive:
 
 ```sh
-gh attestation verify tapehelm-*.tar.gz --repo Sanvith6/Tapehelm
+gh attestation verify tapehelm-v0.3.1-<platform>.tar.gz --repo Sanvith6/Tapehelm --signer-workflow Sanvith6/Tapehelm/.github/workflows/release.yml
 ```
 
 Build from source:
@@ -56,18 +56,18 @@ cargo build --release -p th-cli
 
 ## Verified Benchmarks
 
-Measured on Windows x86_64 (`rustc`, `--release`, single-machine snapshot on branch `feat/v0.3.1-clarity-kite-sebi` at version `0.3.0`; see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for reproduction commands and `EveryNFrames(256)` disk `fsync` disclosure):
+Measured on Windows x86_64 (`rustc`, `--release`, single-machine snapshot for `v0.3.1`; see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for reproduction commands and `EveryNFrames(256)` disk `fsync` disclosure):
 
 | Metric | Measured Result |
 | --- | --- |
-| Release binary size (`tapehelm.exe`, embedded UI) | **`18.54 MB`** (`19,440,640` bytes) |
+| Release binary size (`tapehelm.exe`, embedded UI) | **`18.68 MB`** (`19,585,536` bytes) |
 | Rust `unsafe` lines (`scripts/check_invariants.py`) | **`0`** |
 | Disallowed floats (`f32`/`f64` outside `th-store/src/greeks.rs`) | **`0`** |
-| Isolated order-only `p99` (`SyncPolicy::Never`, 10k orders) | **`6.0 µs`** (`p50 = 1.5 µs`) |
-| Cold WAL replay (100k frames / `27.4 MB`, CRC32 + SHA-256) | **`524 MiB/s`** (`49.79 ms`) |
+| Isolated order-only `p99` (`SyncPolicy::Never`, 10k orders) | **`5.9 µs`** (`p50 = 1.3 µs`) |
+| Cold WAL replay (100k frames / `27.4 MB`, CRC32 + SHA-256) | **`466–577 MiB/s`** (`45.3–56.0 ms`) |
 | Differential fuzz (`1,000,000 × 2` ops, `seed=2026`, resting OMS) | **`0 paise` drift**, deterministic SHA-256 match |
-| Concurrent soak (8 HTTP clients + OpenAlgo + 4 WS + hostile probes) | `58,804` HTTP reqs, `0` `5xx`, `147,160` WS frames, `relatch=true` |
-| Automated tests (`scripts/verify_all.ps1 -Full`) | **`167` total (`15/15` gates)** (`134` Rust + `2` soak + `15` UI + `1` live console + `4` Python + `11` Playwright E2E/WCAG AA) |
+| Concurrent soak (8 HTTP clients + OpenAlgo + 4 WS + hostile probes) | `47,742` HTTP reqs, `0` `5xx`, `120,612` WS frames, `relatch=true` |
+| Automated tests (`scripts/verify_all.ps1 -Full`) | **`170` total (`15/15` gates)** (`137` Rust + `2` soak + `15` UI + `1` live console + `4` Python + `11` Playwright E2E/WCAG AA) |
 
 > **Fuzzer catch:** An earlier 100k-op differential fuzz run caught a real **2-paisa accounting drift** from rounding `mark * qty` and `avg_entry_price * qty` independently after multi-level sub-paisa VWAP fills. Tracking exact signed integer `cost_basis_paise` in `PaperLedger` eliminated the drift (`max_conservation_drift_paise = 0` across `1M × 2` ops).
 
@@ -88,15 +88,15 @@ Tapehelm is intentionally narrow. Do not treat paper fills or audit output as a 
 
 ## Comparison Against Common Alternatives
 
-| Capability | Typical Python Monoliths | Raw CLI / MCP Wrappers | Tapehelm (`0.3.0`) |
+| Capability | Typical Python Monoliths | Raw CLI / MCP Wrappers | Tapehelm (`v0.3.1`) |
 | --- | --- | --- | --- |
-| Order hot-path `p99` | ~5–50 ms (GIL + ORM) | Network-bound | **`6.0 µs`** (`SyncPolicy::Never`, local) |
+| Order hot-path `p99` | ~5–50 ms (GIL + ORM) | Network-bound | **`5.9 µs`** (`SyncPolicy::Never`, local) |
 | Price & P&L math | IEEE-754 `float` | Pass-through | Fixed-point `Price(i64)` (`0 paise` drift) |
 | Paper fill model | LTP / mid-price | None | 5-level L2 depth + resting Limit/SL/Trailing-SL + post-April 2026 fees |
 | AI / MCP safety | Prompt instructions | Direct CLI forwarding | Fail-closed `READ_ONLY`/`PAPER_ONLY`, hard `--confirm` & SEBI pre-flight blocks |
-| Crash & replay log | SQLite WAL | None | 26-byte CRC32 binary WAL + SHA-256 parity (`524 MiB/s`) |
+| Crash & replay log | SQLite WAL | None | 26-byte CRC32 binary WAL + SHA-256 parity (`466–577 MiB/s`) |
 | Historical archive | SQLite / CSV | None | Zstd Parquet + deterministic `replay --parquet` |
-| Packaging | Python venv + deps | Runtime scripts | Single `18.54 MB` binary with embedded UI & `rustls` TLS |
+| Packaging | Python venv + deps | Runtime scripts | Single `18.68 MB` binary with embedded UI & `rustls` TLS |
 | License | Often GPL / AGPL | Varies | **Apache-2.0** |
 
 ---
