@@ -116,6 +116,23 @@ def check_release_and_installer_parity() -> None:
         raise AssertionError("install.ps1 missing post-redirect HTTPS check")
     if "[Guid]::NewGuid()" not in install_ps1:
         raise AssertionError("install.ps1 missing GUID exclusive temp staging")
+    if "tapehelm.exe.old" not in install_ps1 or "Move-Item" not in install_ps1:
+        raise AssertionError("install.ps1 missing lock-free rename-on-upgrade logic (tapehelm.exe.old)")
+    if sys.platform == "win32":
+        import subprocess
+        ps_check = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                f"$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('{REPO_ROOT / 'scripts' / 'install.ps1'}', [ref]$null, [ref]$e); if ($e.Count -gt 0) {{ $e | Out-String | Write-Error; exit 1 }}",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if ps_check.returncode != 0:
+            raise AssertionError(f"install.ps1 PowerShell AST syntax error: {ps_check.stderr}")
 
 
 def check_no_stale_placeholders() -> None:
@@ -141,7 +158,7 @@ def check_no_stale_placeholders() -> None:
 
 
 def check_sha256_tamper_rejection() -> None:
-    tag = "v0.3.1"
+    tag = "v0.3.2"
     unix_archive_name = f"tapehelm-{tag}-x86_64-unknown-linux-gnu.tar.gz"
     win_archive_name = f"tapehelm-{tag}-x86_64-pc-windows-msvc.zip"
 
@@ -151,7 +168,7 @@ def check_sha256_tamper_rejection() -> None:
         # Build dummy Unix tar.gz matching release.yml layout
         unix_arc = tmp / unix_archive_name
         with tarfile.open(unix_arc, "w:gz") as tf:
-            payload = b"#!/bin/sh\necho tapehelm 0.3.1\n"
+            payload = b"#!/bin/sh\necho tapehelm 0.3.2\n"
             info = tarfile.TarInfo(name=f"tapehelm-{tag}-x86_64-unknown-linux-gnu/tapehelm")
             info.size = len(payload)
             info.mode = 0o755
@@ -160,7 +177,7 @@ def check_sha256_tamper_rejection() -> None:
         # Build dummy Windows zip matching release.yml layout
         win_arc = tmp / win_archive_name
         with zipfile.ZipFile(win_arc, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("tapehelm.exe", b"MZ-dummy-tapehelm-0.3.1")
+            zf.writestr("tapehelm.exe", b"MZ-dummy-tapehelm-0.3.2")
 
         sums = tmp / "SHA256SUMS.txt"
         sums.write_text(
@@ -176,7 +193,7 @@ def check_sha256_tamper_rejection() -> None:
             raise AssertionError("valid Windows zip failed SHA-256 check")
 
         # Missing entry must fail closed
-        missing_arc = tmp / "tapehelm-v0.3.1-unknown.tar.gz"
+        missing_arc = tmp / "tapehelm-v0.3.2-unknown.tar.gz"
         missing_arc.write_bytes(b"unknown")
         if verify_sha256sums(sums, missing_arc):
             raise AssertionError("missing SHA256SUMS entry unexpectedly passed")

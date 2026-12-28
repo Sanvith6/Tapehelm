@@ -98,6 +98,12 @@ impl RiskKernel {
         }
     }
 
+    /// Returns the active [`RiskConfig`].
+    #[must_use]
+    pub const fn config(&self) -> &RiskConfig {
+        &self.config
+    }
+
     /// Manually latches the kill switch until explicitly cleared.
     pub fn trigger_manual_kill_switch(&mut self) {
         self.kill_switch_tripped = true;

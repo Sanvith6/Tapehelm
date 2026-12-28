@@ -6,6 +6,8 @@
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::time::Duration;
 use th_audit::{from_kite_trade, parse_console_csv, run_audit, AuditConfig};
 use th_book::{L2Matcher, PaperLedger, Segment};
 use th_core::{
@@ -16,7 +18,10 @@ use th_kite::{
     days_to_expiry_from_ist, parse_exchange, parse_product, parse_side, validate_param,
     KiteAdapter, OptionChain, OptionLeg, OptionStrikeRow,
 };
-use th_risk::{is_sensitive_credential_path, PortfolioSnapshot, RiskConfig, RiskKernel};
+use th_risk::{
+    check_sebi_algo_preflight, is_sensitive_credential_path, GuardDecision, PortfolioSnapshot,
+    RiskConfig, RiskKernel,
+};
 use th_store::analyze_option_chain_gex;
 use thiserror::Error;
 
@@ -235,7 +240,41 @@ impl McpServer {
         let tick = self.kite.market_quote(symbol).map_err(|e| e.to_string())?;
         self.marks.insert(tick.instrument_token, tick.last_price);
         self.matcher.update_tick(tick);
-        serde_json::to_value(tick).map_err(|e| e.to_string())
+        let bids: Vec<Value> = tick
+            .bids
+            .iter()
+            .map(|l| {
+                json!({
+                    "price": l.price.to_string(),
+                    "price_e4": l.price.raw(),
+                    "quantity": l.quantity.raw(),
+                    "orders": l.orders
+                })
+            })
+            .collect();
+        let asks: Vec<Value> = tick
+            .asks
+            .iter()
+            .map(|l| {
+                json!({
+                    "price": l.price.to_string(),
+                    "price_e4": l.price.raw(),
+                    "quantity": l.quantity.raw(),
+                    "orders": l.orders
+                })
+            })
+            .collect();
+        Ok(json!({
+            "instrument_token": tick.instrument_token.0,
+            "ts_ns": tick.ts_ns,
+            "last_price": tick.last_price.to_string(),
+            "last_price_e4": tick.last_price.raw(),
+            "last_qty": tick.last_qty.raw(),
+            "volume": tick.volume,
+            "oi": tick.oi,
+            "bids": bids,
+            "asks": asks
+        }))
     }
 
     fn tool_get_gex_regime(&self, args: &Value) -> Result<Value, String> {
@@ -306,7 +345,58 @@ impl McpServer {
     }
 
     fn tool_check_risk_status(&self) -> Value {
+        if let Some(console_val) = console_get_json("/api/risk/feed") {
+            let events = console_val
+                .get("events")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let allowed_cnt = events
+                .iter()
+                .filter(|e| e.get("verdict").and_then(Value::as_str) == Some("ALLOWED"))
+                .count() as u64;
+            let blocked_cnt = events
+                .iter()
+                .filter(|e| e.get("verdict").and_then(Value::as_str) == Some("BLOCKED"))
+                .count() as u64;
+            return json!({
+                "routed_to_console": true,
+                "mode": console_val
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{:?}", self.mode)),
+                "kill_switch_tripped": console_val
+                    .get("kill_switch_tripped")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                "kill_switch_reason": console_val.get("kill_switch_reason").cloned().unwrap_or(Value::Null),
+                "consecutive_losses": console_val
+                    .get("consecutive_losses")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                "limits": console_val.get("limits").cloned().unwrap_or_else(|| json!({
+                    "max_order_value_paise": self.risk_config.max_order_value_paise,
+                    "max_daily_loss_paise": self.risk_config.max_daily_loss_paise,
+                    "max_symbol_exposure_paise": self.risk_config.max_symbol_exposure_paise,
+                    "max_orders_per_sec": self.risk_config.max_orders_per_sec,
+                    "max_orders_per_min": self.risk_config.max_orders_per_min,
+                    "max_orders_per_day": self.risk_config.max_orders_per_day,
+                    "max_mods_per_order": self.risk_config.max_mods_per_order,
+                    "live_confirm_allowed": false
+                })),
+                "verdicts": {
+                    "allowed": allowed_cnt,
+                    "blocked": blocked_cnt
+                },
+                "open_resting_orders": console_val
+                    .get("open_resting_orders")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            });
+        }
         json!({
+            "routed_to_console": false,
             "mode": format!("{:?}", self.mode),
             "kill_switch_tripped": self.risk.is_kill_switch_tripped(),
             "consecutive_losses": self.risk.consecutive_losses(),
@@ -434,6 +524,73 @@ impl McpServer {
             .map(|s| s.trim().chars().take(160).collect::<String>())
             .filter(|s| !s.is_empty());
 
+        let market_protection = parse_mcp_market_protection(args.get("market_protection"));
+        let validity = args
+            .get("validity")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty());
+
+        if let Some(GuardDecision::Block { rule, reason }) = check_sebi_algo_preflight(
+            self.risk_config.sebi_algo_guard,
+            exchange.as_str(),
+            &order_type_label,
+            validity.as_deref(),
+            market_protection,
+        ) {
+            self.blocked_verdicts = self.blocked_verdicts.saturating_add(1);
+            let routed = console_post_agent_event("MCP", "BLOCKED", symbol, Some(rule), Some(&reason));
+            return Ok(json!({
+                "status": "blocked",
+                "routed_to_console": routed,
+                "rule": rule,
+                "reason": reason
+            }));
+        }
+
+        let explicit_cid = args
+            .get("client_order_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let Some(ref cid) = explicit_cid {
+            validate_param("client_order_id", cid).map_err(|e| e.to_string())?;
+        }
+
+        // Route directly through a running local Tapehelm console when reachable so MCP orders
+        // appear live in Paper Sandbox + AI Firewall and obey the browser Kill Switch.
+        let mut console_body = serde_json::Map::new();
+        console_body.insert("symbol".to_owned(), Value::String(symbol.to_owned()));
+        console_body.insert("exchange".to_owned(), Value::String(exchange.as_str().to_owned()));
+        console_body.insert("side".to_owned(), Value::String(side.as_str().to_owned()));
+        console_body.insert("order_type".to_owned(), Value::String(order_type_label.clone()));
+        console_body.insert("product".to_owned(), Value::String(product.as_str().to_owned()));
+        console_body.insert("quantity".to_owned(), Value::Number(qty.raw().into()));
+        console_body.insert("source".to_owned(), Value::String("MCP".to_owned()));
+        if let Some(lp) = limit_price {
+            console_body.insert("limit_price".to_owned(), Value::String(lp.to_string()));
+        }
+        if let Some(tp) = trigger_price {
+            console_body.insert("trigger_price".to_owned(), Value::String(tp.to_string()));
+        }
+        if let Some(to) = trailing_offset {
+            console_body.insert("trailing_offset".to_owned(), Value::String(to.to_string()));
+        }
+        if let Some(ref note) = thesis_note {
+            console_body.insert("note".to_owned(), Value::String(note.clone()));
+        }
+        if let Some(ref cid) = explicit_cid {
+            console_body.insert("client_order_id".to_owned(), Value::String(cid.clone()));
+        }
+        if let Some(res) = console_post_json("/api/paper/order", &Value::Object(console_body)) {
+            let mut val = res?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("routed_to_console".to_owned(), Value::Bool(true));
+                obj.insert("dry_run".to_owned(), Value::Bool(true));
+            }
+            return Ok(val);
+        }
+
+        // Standalone fallback when no local console is running.
         // Fetch 5-level L2 quote via read-only `market quote` — NEVER live `orders place --confirm`.
         // Note: if `market quote` fails (e.g. offline), reject unless we already have a cached tick.
         let quote_key = format!("{}:{symbol}", exchange.as_str());
@@ -456,12 +613,7 @@ impl McpServer {
 
         self.order_seq = self.order_seq.saturating_add(1);
         let order_id = format!("MCP-{:06}", self.order_seq);
-        let client_order_id = args
-            .get("client_order_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("paper-{:06}", self.order_seq));
-        validate_param("client_order_id", &client_order_id).map_err(|e| e.to_string())?;
+        let client_order_id = explicit_cid.unwrap_or_else(|| format!("paper-{:06}", self.order_seq));
 
         let intent = OrderIntent {
             client_order_id: client_order_id.clone(),
@@ -495,6 +647,7 @@ impl McpServer {
             self.blocked_verdicts = self.blocked_verdicts.saturating_add(1);
             return Ok(json!({
                 "status": "blocked",
+                "routed_to_console": false,
                 "order_id": order_id,
                 "client_order_id": client_order_id,
                 "rule": rule,
@@ -532,6 +685,7 @@ impl McpServer {
             return Ok(json!({
                 "status": "open",
                 "dry_run": true,
+                "routed_to_console": false,
                 "order_id": order_id,
                 "client_order_id": client_order_id,
                 "order_type": order_type_label,
@@ -539,7 +693,7 @@ impl McpServer {
                 "remaining_qty": qty.raw(),
                 "trigger_price": eff_trigger.map(|p| p.to_string()),
                 "limit_price": limit_price.map(|p| p.to_string()),
-                "portfolio": self.paper_portfolio_json()
+                "portfolio": self.standalone_paper_portfolio_json()
             }));
         }
 
@@ -587,6 +741,7 @@ impl McpServer {
         Ok(json!({
             "status": "simulated",
             "dry_run": true,
+            "routed_to_console": false,
             "order_id": order_id,
             "client_order_id": client_order_id,
             "filled_qty": match_res.filled_qty.raw(),
@@ -594,7 +749,7 @@ impl McpServer {
             "avg_fill_price": match_res.avg_fill_price.map(|p| p.to_string()),
             "slippage_raw": match_res.slippage_raw,
             "fees_paise": match_res.fees.total_paise,
-            "portfolio": self.paper_portfolio_json()
+            "portfolio": self.standalone_paper_portfolio_json()
         }))
     }
 
@@ -606,6 +761,34 @@ impl McpServer {
             .get("order_id")
             .and_then(Value::as_str)
             .ok_or_else(|| "missing required parameter 'order_id'".to_owned())?;
+        validate_param("order_id", target_id).map_err(|e| e.to_string())?;
+
+        let mut mod_body = serde_json::Map::new();
+        if let Some(q) = args.get("qty").or_else(|| args.get("quantity")).and_then(Value::as_i64) {
+            mod_body.insert("quantity".to_owned(), Value::Number(q.into()));
+        }
+        if let Some(v) = args.get("price").or_else(|| args.get("limit_price")) {
+            if !v.is_null() {
+                let p = th_kite::parse_json_price(v).map_err(|e| e.to_string())?;
+                mod_body.insert("limit_price".to_owned(), Value::String(p.to_string()));
+            }
+        }
+        if let Some(v) = args.get("trigger_price") {
+            if !v.is_null() {
+                let p = th_kite::parse_json_price(v).map_err(|e| e.to_string())?;
+                mod_body.insert("trigger_price".to_owned(), Value::String(p.to_string()));
+            }
+        }
+        let mod_path = format!("/api/paper/order/{target_id}/modify");
+        if let Some(res) = console_post_json(&mod_path, &Value::Object(mod_body)) {
+            return res.map(|mut val| {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("routed_to_console".to_owned(), Value::Bool(true));
+                }
+                val
+            });
+        }
+
         let idx = self
             .open_orders
             .iter()
@@ -686,6 +869,7 @@ impl McpServer {
 
         Ok(json!({
             "status": "modified",
+            "routed_to_console": false,
             "order_id": entry.order_id,
             "client_order_id": entry.client_order_id,
             "qty": entry.qty,
@@ -703,6 +887,18 @@ impl McpServer {
             .get("order_id")
             .and_then(Value::as_str)
             .ok_or_else(|| "missing required parameter 'order_id'".to_owned())?;
+        validate_param("order_id", target_id).map_err(|e| e.to_string())?;
+
+        let cancel_path = format!("/api/paper/order/{target_id}/cancel");
+        if let Some(res) = console_post_json(&cancel_path, &json!({})) {
+            return res.map(|mut val| {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("routed_to_console".to_owned(), Value::Bool(true));
+                }
+                val
+            });
+        }
+
         let idx = self
             .open_orders
             .iter()
@@ -711,6 +907,7 @@ impl McpServer {
         let removed = self.open_orders.remove(idx);
         Ok(json!({
             "status": "cancelled",
+            "routed_to_console": false,
             "order_id": removed.order_id,
             "client_order_id": removed.client_order_id,
             "symbol": removed.symbol
@@ -718,6 +915,47 @@ impl McpServer {
     }
 
     fn paper_portfolio_json(&self) -> Value {
+        if let Some(console_val) = console_get_json("/api/paper") {
+            let positions: Vec<Value> = console_val
+                .get("positions")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|p| {
+                            let avg_str = p
+                                .get("avg_entry_price_e4")
+                                .and_then(Value::as_i64)
+                                .map(|raw| Price::from_raw(raw).to_string())
+                                .unwrap_or_else(|| "0.0000".to_owned());
+                            json!({
+                                "instrument_token": p.get("instrument_token").cloned().unwrap_or(Value::Null),
+                                "symbol": p.get("symbol").cloned().unwrap_or(Value::Null),
+                                "qty": p.get("qty").cloned().unwrap_or(json!(0)),
+                                "avg_entry_price": avg_str
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            return json!({
+                "routed_to_console": true,
+                "kill_switch_tripped": console_val
+                    .get("kill_switch_tripped")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                "cash_paise": console_val.get("cash_paise").cloned().unwrap_or(json!(0)),
+                "realized_pnl_paise": console_val.get("realized_pnl_paise").cloned().unwrap_or(json!(0)),
+                "unrealized_mtm_paise": console_val.get("unrealized_mtm_paise").cloned().unwrap_or(json!(0)),
+                "fees_paid_paise": console_val.get("fees_paid_paise").cloned().unwrap_or(json!(0)),
+                "equity_paise": console_val.get("equity_paise").cloned().unwrap_or(json!(0)),
+                "positions": positions,
+                "open_orders": console_val.get("open_orders").cloned().unwrap_or_else(|| json!([]))
+            });
+        }
+        self.standalone_paper_portfolio_json()
+    }
+
+    fn standalone_paper_portfolio_json(&self) -> Value {
         let positions: Vec<Value> = self
             .ledger
             .positions()
@@ -751,6 +989,7 @@ impl McpServer {
             })
             .collect();
         json!({
+            "routed_to_console": false,
             "cash_paise": self.ledger.cash_paise(),
             "realized_pnl_paise": self.ledger.realized_pnl_paise(),
             "unrealized_mtm_paise": self.ledger.unrealized_mtm_paise(&self.marks),
@@ -783,6 +1022,10 @@ fn format_compact_inr_i128(rupees: i128) -> String {
     }
 }
 
+fn fmt_opt_level(level: Option<i64>) -> String {
+    level.map_or_else(|| "N/A".to_owned(), |v| v.to_string())
+}
+
 fn build_regime_summary(
     spot_e4: i64,
     flip_e4: Option<i64>,
@@ -791,42 +1034,199 @@ fn build_regime_summary(
     call_wall_e4: Option<i64>,
 ) -> String {
     let net_str = format_compact_inr_i128(i128::from(net_gex_inr));
-    let sup = put_wall_e4.map(|p| p / 10_000);
-    let res = call_wall_e4.map(|p| p / 10_000);
+    let sup = fmt_opt_level(put_wall_e4.map(|p| p / 10_000));
+    let res = fmt_opt_level(call_wall_e4.map(|p| p / 10_000));
     match flip_e4 {
         None if net_gex_inr >= 0 => format!(
-            "Long Gamma ({net_str}): Single-signed positive dealer gamma (Support {:?}, Resistance {:?}).",
-            sup, res
+            "Long Gamma ({net_str}): Single-signed positive dealer gamma (Support {sup}, Resistance {res})."
         ),
         None => format!(
-            "Short Gamma ({net_str}): Single-signed negative dealer gamma (Support {:?}, Resistance {:?}).",
-            sup, res
+            "Short Gamma ({net_str}): Single-signed negative dealer gamma (Support {sup}, Resistance {res})."
         ),
         Some(f) if net_gex_inr >= 0 && spot_e4 >= f => format!(
-            "Long Gamma ({net_str}): Spot above {} Flip — range-bound regime between Support {:?} and Resistance {:?}.",
-            f / 10_000,
-            sup,
-            res
+            "Long Gamma ({net_str}): Spot above {} Flip — range-bound regime between Support {sup} and Resistance {res}.",
+            f / 10_000
         ),
         Some(f) if net_gex_inr >= 0 => format!(
-            "Transitional Gamma ({net_str} net, Spot below {} Flip): Wider swings below Flip toward Support {:?}; reclaiming above {} stabilizes.",
+            "Transitional Gamma ({net_str} net, Spot below {} Flip): Wider swings below Flip toward Support {sup}; reclaiming above {} stabilizes.",
             f / 10_000,
-            sup,
             f / 10_000
         ),
         Some(f) if spot_e4 < f => format!(
-            "Short Gamma ({net_str}): Spot below {} Flip — dealers amplify directional moves between Support {:?} and Resistance {:?}.",
-            f / 10_000,
-            sup,
-            res
+            "Short Gamma ({net_str}): Spot below {} Flip — dealers amplify directional moves between Support {sup} and Resistance {res}.",
+            f / 10_000
         ),
         Some(f) => format!(
-            "Short Gamma ({net_str}): Short gamma exposure near {} Flip — watch for wider swings beyond Support {:?} / Resistance {:?}.",
-            f / 10_000,
-            sup,
-            res
+            "Short Gamma ({net_str}): Short gamma exposure near {} Flip — watch for wider swings beyond Support {sup} / Resistance {res}.",
+            f / 10_000
         ),
     }
+}
+
+/// Parses optional `market_protection` from MCP JSON (`-1` auto, integer `1..=100`, or positive
+/// decimal percentage string like `"0.5"`..`"5"` using pure integer fixed-point math — zero floats).
+fn parse_mcp_market_protection(val: Option<&Value>) -> Option<i64> {
+    let v = val?;
+    match v {
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if i == -1 || (0..=100).contains(&i) {
+                    return Some(i);
+                }
+                return None;
+            }
+            parse_mcp_market_protection_str(&n.to_string())
+        }
+        Value::String(s) => parse_mcp_market_protection_str(s),
+        _ => None,
+    }
+}
+
+fn parse_mcp_market_protection_str(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if let Ok(i) = trimmed.parse::<i64>() {
+        return if i == -1 || (0..=100).contains(&i) {
+            Some(i)
+        } else {
+            None
+        };
+    }
+    let px = Price::from_decimal_str(trimmed).ok()?;
+    let raw_e4 = px.raw();
+    if raw_e4 <= 0 || raw_e4 > 1_000_000 {
+        return if raw_e4 == 0 { Some(0) } else { None };
+    }
+    // Positive percentage in (0, 100] maps into `1..=100` (ceiling to at least 1%).
+    let pct = ((raw_e4 + 9_999) / 10_000).clamp(1, 100);
+    Some(pct)
+}
+
+fn is_loopback_console_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    host_port == "127.0.0.1"
+        || host_port.starts_with("127.0.0.1:")
+        || host_port == "localhost"
+        || host_port.starts_with("localhost:")
+        || host_port == "[::1]"
+        || host_port.starts_with("[::1]:")
+}
+
+fn resolve_console_file_path() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("TAPEHELM_CONSOLE_FILE") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)?;
+    Some(home.join(".tapehelm").join("console.json"))
+}
+
+fn resolve_console_target() -> Option<(String, String)> {
+    if let Ok(env_tok) = std::env::var("TAPEHELM_TOKEN") {
+        let clean_tok = env_tok.trim();
+        if !clean_tok.is_empty() {
+            let raw_url = std::env::var("TAPEHELM_CONSOLE_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "http://127.0.0.1:7700".to_owned());
+            let clean_url = raw_url.trim().trim_end_matches('/').to_owned();
+            if is_loopback_console_url(&clean_url) {
+                return Some((clean_url, clean_tok.to_owned()));
+            }
+            return None;
+        }
+    }
+    let path = resolve_console_file_path()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let url = val.get("url").and_then(Value::as_str)?.trim().trim_end_matches('/');
+    let tok = val.get("token").and_then(Value::as_str)?.trim();
+    if tok.is_empty() || !is_loopback_console_url(url) {
+        return None;
+    }
+    Some((url.to_owned(), tok.to_owned()))
+}
+
+fn build_console_http_client() -> Option<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_millis(350))
+        .timeout(Duration::from_millis(1_500))
+        .build()
+        .ok()
+}
+
+fn console_get_json(path: &str) -> Option<Value> {
+    let (base, token) = resolve_console_target()?;
+    let client = build_console_http_client()?;
+    let resp = client
+        .get(format!("{base}{path}"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<Value>().ok()
+}
+
+fn console_post_json(path: &str, body: &Value) -> Option<Result<Value, String>> {
+    let (base, token) = resolve_console_target()?;
+    let client = build_console_http_client()?;
+    let resp = client
+        .post(format!("{base}{path}"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(body)
+        .send()
+        .ok()?;
+    let status = resp.status();
+    if status.is_success() {
+        Some(resp.json::<Value>().map_err(|e| format!("invalid console response: {e}")))
+    } else if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        // Stale console.json token from a prior run — fall back cleanly to standalone mode.
+        None
+    } else {
+        let msg = resp.text().unwrap_or_else(|_| format!("console returned HTTP {status}"));
+        Some(Err(msg))
+    }
+}
+
+fn console_post_agent_event(
+    source: &str,
+    verdict: &str,
+    symbol: &str,
+    rule: Option<&str>,
+    reason: Option<&str>,
+) -> bool {
+    let Some((base, token)) = resolve_console_target() else {
+        return false;
+    };
+    let Some(client) = build_console_http_client() else {
+        return false;
+    };
+    let body = json!({
+        "source": source,
+        "verdict": verdict,
+        "symbol": symbol,
+        "rule": rule,
+        "reason": reason,
+        "latency_ns": 0
+    });
+    client
+        .post(format!("{base}/api/risk/agent-event"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&body)
+        .send()
+        .is_ok_and(|r| r.status().is_success())
 }
 
 fn build_synthetic_option_chain(underlying: &str) -> OptionChain {
@@ -910,7 +1310,7 @@ fn tool_definitions() -> Value {
         { "name": "get_gex_regime", "description": "Black-76 dealer GEX in Crores, Call/Put OI walls, Zero-Gamma Flip, and 4-regime Spot-vs-Flip summary.", "inputSchema": { "type": "object", "properties": { "underlying": { "type": "string" } } } },
         { "name": "get_portfolio", "description": "Paper ledger, open positions, resting orders, and optional read-only live Kite holdings/positions.", "inputSchema": { "type": "object", "properties": { "include_live": { "type": "boolean" } } } },
         { "name": "check_risk_status", "description": "Kill Switch state, active risk limits, rate-limit budget, and verdict counts.", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "paper_place_order", "description": "Risk-checked offline paper order (MARKET/LIMIT/SL/SL-M/TRAILING_SL) simulated against 5-level L2 depth (never live).", "inputSchema": { "type": "object", "required": ["symbol", "side", "qty"], "properties": { "exchange": { "type": "string" }, "symbol": { "type": "string" }, "side": { "type": "string" }, "qty": { "type": "integer" }, "order_type": { "type": "string" }, "product": { "type": "string" }, "price": { "type": "string" }, "trigger_price": { "type": "string" }, "trailing_offset": { "type": "string" }, "thesis_note": { "type": "string" }, "client_order_id": { "type": "string" } } } },
+        { "name": "paper_place_order", "description": "Risk-checked offline paper order (MARKET/LIMIT/SL/SL-M/TRAILING_SL) simulated against 5-level L2 depth (never live). Routes to running console when available.", "inputSchema": { "type": "object", "required": ["symbol", "side", "qty"], "properties": { "exchange": { "type": "string" }, "symbol": { "type": "string" }, "side": { "type": "string" }, "qty": { "type": "integer" }, "order_type": { "type": "string" }, "product": { "type": "string" }, "price": { "type": "string" }, "trigger_price": { "type": "string" }, "trailing_offset": { "type": "string" }, "market_protection": { "type": ["integer", "string"], "description": "Required for MARKET orders under SEBI 2026 pre-flight guard: -1 (exchange auto) or 0.5-5% buffer." }, "validity": { "type": "string", "description": "Order validity (DAY or IOC; commodity IOC blocked under SEBI 2026 guard)." }, "thesis_note": { "type": "string" }, "client_order_id": { "type": "string" } } } },
         { "name": "paper_modify_order", "description": "Modify a resting paper order (risk-revalidated on size increases).", "inputSchema": { "type": "object", "required": ["order_id"], "properties": { "order_id": { "type": "string" }, "qty": { "type": "integer" }, "price": { "type": "string" }, "trigger_price": { "type": "string" } } } },
         { "name": "paper_cancel_order", "description": "Cancel a resting paper order deterministically.", "inputSchema": { "type": "object", "required": ["order_id"], "properties": { "order_id": { "type": "string" } } } },
         { "name": "audit_tradebook", "description": "Deterministic integer i128 FIFO tradebook autopsy (post-April 2026 fees, win rate, revenge count, counterfactual savings; rejects kite/config.json).", "inputSchema": { "type": "object", "properties": { "csv_path": { "type": "string" }, "csv_paths": { "type": "array", "items": { "type": "string" } } } } },
@@ -921,7 +1321,7 @@ fn tool_definitions() -> Value {
         { "name": "get_margins", "description": "Read-only margins.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "run_trade_audit", "description": "Alias for audit_tradebook.", "inputSchema": { "type": "object", "properties": { "csv_paths": { "type": "array", "items": { "type": "string" } } } } },
         { "name": "get_paper_portfolio", "description": "Alias for get_portfolio (paper only).", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "simulate_paper_order", "description": "Alias for paper_place_order.", "inputSchema": { "type": "object", "required": ["symbol", "side", "quantity"], "properties": { "exchange": { "type": "string" }, "symbol": { "type": "string" }, "side": { "type": "string" }, "product": { "type": "string" }, "quantity": { "type": "integer" }, "limit_price": { "type": "string" }, "client_order_id": { "type": "string" } } } }
+        { "name": "simulate_paper_order", "description": "Alias for paper_place_order.", "inputSchema": { "type": "object", "required": ["symbol", "side", "quantity"], "properties": { "exchange": { "type": "string" }, "symbol": { "type": "string" }, "side": { "type": "string" }, "product": { "type": "string" }, "quantity": { "type": "integer" }, "limit_price": { "type": "string" }, "market_protection": { "type": ["integer", "string"], "description": "Required for MARKET orders under SEBI 2026 pre-flight guard: -1 (auto) or 0.5-5% buffer." }, "validity": { "type": "string" }, "client_order_id": { "type": "string" } } } }
     ])
 }
 
@@ -999,5 +1399,32 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["error"]["code"], -32600);
         assert_eq!(lines[1]["id"], 7);
+    }
+
+    #[test]
+    fn gex_regime_summary_never_leaks_rust_option_debug() {
+        let cases = [
+            (253_000_000, None, 50_000_000, Some(252_000_000), Some(254_000_000)),
+            (253_000_000, None, -50_000_000, None, None),
+            (253_000_000, Some(252_500_000), 10_000_000, Some(252_000_000), Some(255_000_000)),
+            (251_000_000, Some(252_500_000), 10_000_000, Some(250_000_000), None),
+            (251_000_000, Some(252_500_000), -10_000_000, None, Some(254_000_000)),
+            (253_000_000, Some(252_500_000), -10_000_000, Some(252_000_000), Some(254_000_000)),
+        ];
+        for (spot, flip, net, put_w, call_w) in cases {
+            let summary = build_regime_summary(spot, flip, net, put_w, call_w);
+            assert!(!summary.contains("Some("), "leaked Some( in: {summary}");
+            assert!(!summary.contains("None"), "leaked None in: {summary}");
+        }
+    }
+
+    #[test]
+    fn market_protection_parses_without_floats() {
+        assert_eq!(parse_mcp_market_protection(Some(&json!(-1))), Some(-1));
+        assert_eq!(parse_mcp_market_protection(Some(&json!(2))), Some(2));
+        assert_eq!(parse_mcp_market_protection(Some(&json!("0.5"))), Some(1));
+        assert_eq!(parse_mcp_market_protection(Some(&json!("2.5"))), Some(3));
+        assert_eq!(parse_mcp_market_protection(Some(&json!(0))), Some(0));
+        assert_eq!(parse_mcp_market_protection(None), None);
     }
 }

@@ -205,11 +205,12 @@ fn print_subcommand_usage(sub: &str) -> bool {
                --force        Overwrite an existing file\n"
         }
         "doctor" => {
-            "Usage: tapehelm doctor [--config <path>] [--broker kite|dhan] [--json]\n\
+            "Usage: tapehelm doctor [--config <path>] [--broker kite|dhan] [--no-live] [--json]\n\
              Checks broker CLI/API health and authentication state (read-only).\n\
              Flags:\n\
                --config <path>  Path to tapehelm.toml config file\n\
                --broker <name>  Broker adapter: kite or dhan (default: kite)\n\
+               --no-live        Offline check only (config, version, hooks & MCP; zero network/broker calls)\n\
                --json           Emit machine-readable JSON\n"
         }
         "audit" => {
@@ -229,7 +230,7 @@ fn print_subcommand_usage(sub: &str) -> bool {
              Archives option-chain OI + Greeks/GEX and optional candles to Zstd Parquet.\n"
         }
         "up" => {
-            "Usage: tapehelm up [--config <path>] [--port <7700>] [--broker kite|dhan] [--mode paper-only|read-only] [--symbols <EXCH:SYM,...>] [--underlying <NIFTY>] [--max-daily-loss <inr>] [--csv <path>] [--demo-replay] [--compat openalgo-v1] [--compat-apikey <key>] [--wal <path>]\n\
+            "Usage: tapehelm up [--config <path>] [--port <7700>] [--broker kite|dhan] [--mode paper-only|read-only] [--symbols <EXCH:SYM,...>] [--underlying <NIFTY>] [--max-daily-loss <inr>] [--csv <path>] [--demo-replay|--mock] [--compat openalgo-v1] [--compat-apikey <key>] [--wal <path>]\n\
              Starts the localhost-only authenticated Tapehelm console (embedded obsidian UI).\n\
              Config precedence: CLI flags > env vars > tapehelm.toml > safe defaults (PAPER_ONLY, 127.0.0.1).\n"
         }
@@ -283,12 +284,14 @@ fn print_subcommand_usage(sub: &str) -> bool {
 
 fn cmd_doctor(args: &[String]) -> Result<(), String> {
     let mut json_mode = false;
+    let mut no_live = false;
     let mut broker_arg: Option<String> = None;
     let mut config_override: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json_mode = true,
+            "--no-live" => no_live = true,
             "--config" => {
                 config_override = Some(PathBuf::from(
                     args.get(i + 1)
@@ -309,10 +312,60 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let (cfg, _) = config::load_config(config_override.as_deref())?;
+    let (cfg, cfg_path) = config::load_config(config_override.as_deref())?;
     let broker = broker_arg
         .or_else(|| cfg.broker.map(|s| s.to_ascii_lowercase()))
         .unwrap_or_else(|| String::from("kite"));
+
+    if no_live {
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from);
+        let ag_hook = PathBuf::from(".agents").join("hooks.json").is_file();
+        let ag_mcp = home
+            .as_ref()
+            .is_some_and(|h| h.join(".gemini").join("config").join("mcp_config.json").is_file());
+        let claude_hook = home
+            .as_ref()
+            .is_some_and(|h| h.join(".claude").join("settings.json").is_file());
+        let cursor_hook = home
+            .as_ref()
+            .is_some_and(|h| h.join(".cursor").join("hooks.json").is_file());
+        let console_file = agent::resolve_console_file_path();
+        let console_active = console_file.as_ref().is_some_and(|p| p.is_file());
+        let payload = serde_json::json!({
+            "ok": true,
+            "offline": true,
+            "version": env!("CARGO_PKG_VERSION"),
+            "broker": broker,
+            "config_loaded": cfg_path.is_some(),
+            "config_path": cfg_path.as_ref().map(|p| p.display().to_string()),
+            "hooks": {
+                "antigravity_workspace_hook": ag_hook,
+                "antigravity_global_mcp": ag_mcp,
+                "claude_settings": claude_hook,
+                "cursor_hooks": cursor_hook
+            },
+            "console_discovery_present": console_active,
+            "live_broker_checked": false
+        });
+        if json_mode {
+            let s = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+            println!("{s}");
+        } else {
+            println!(
+                "ok=true offline=true version={} broker={} config_loaded={} antigravity_hook={} antigravity_mcp={} claude_hook={} console_discovery={} live_broker_checked=false",
+                env!("CARGO_PKG_VERSION"),
+                broker,
+                cfg_path.is_some(),
+                ag_hook,
+                ag_mcp,
+                claude_hook,
+                console_active
+            );
+        }
+        return Ok(());
+    }
 
     match broker.as_str() {
         "kite" => {
@@ -1346,7 +1399,7 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
                 ));
                 i += 1;
             }
-            "--demo-replay" => demo_replay = true,
+            "--demo-replay" | "--mock" => demo_replay = true,
             "--compat" => {
                 compat = Some(
                     rest.get(i + 1)
@@ -1915,7 +1968,7 @@ fn cmd_daemon(args: &[String]) -> Result<(), String> {
                 ));
                 i += 1;
             }
-            "--demo-replay" => demo_replay = true,
+            "--demo-replay" | "--mock" => demo_replay = true,
             other => return Err(format!("unknown daemon flag '{other}'")),
         }
         i += 1;

@@ -831,10 +831,24 @@ async fn api_risk_feed(State(state): State<AppState>) -> Response {
         .iter()
         .filter_map(|e| serde_json::to_value(e).ok())
         .collect();
+    let cfg = guard.risk.config();
     Json(json!({
+        "mode": format!("{:?}", guard.mode),
         "kill_switch_tripped": guard.risk.is_kill_switch_tripped(),
         "kill_switch_reason": guard.kill_switch_reason,
         "kill_switch_latched_at_ms": guard.kill_switch_latched_at_ms,
+        "consecutive_losses": guard.risk.consecutive_losses(),
+        "open_resting_orders": guard.open_orders.len(),
+        "limits": {
+            "max_order_value_paise": cfg.max_order_value_paise,
+            "max_daily_loss_paise": cfg.max_daily_loss_paise,
+            "max_symbol_exposure_paise": cfg.max_symbol_exposure_paise,
+            "max_orders_per_sec": cfg.max_orders_per_sec,
+            "max_orders_per_min": cfg.max_orders_per_min,
+            "max_orders_per_day": cfg.max_orders_per_day,
+            "max_mods_per_order": cfg.max_mods_per_order,
+            "live_confirm_allowed": false
+        },
         "p50_ns": p50_ns,
         "p95_ns": p95_ns,
         "p99_ns": p99_ns,

@@ -4,7 +4,7 @@
       {
         "hooks": [
           {
-            "command": "\"C:\\project\\Tapehelm\\target\\release\\tapehelm.exe\" hook check --format antigravity",
+            "command": "\"C:\\Users\\sanvi\\AppData\\Local\\Tapehelm\\bin\\tapehelm.exe\" hook check --format antigravity",
             "timeout": 10,
             "type": "command"
           }

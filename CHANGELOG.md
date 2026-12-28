@@ -3,6 +3,27 @@
 All notable changes to **Tapehelm** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-28
+
+Console-attached MCP state sharing, clean MCP quote/GEX schemas, idiomatic `kite-cli` parity, OpenAlgo `MIS` product tracking, and lock-free Windows upgrades (`18.83 MB` single binary, `15/15` gates PASS, `176` automated tests).
+
+### Added
+- **Console-Attached MCP (`th-mcp`, `th-server`):**
+  - `tapehelm mcp serve` now auto-discovers a running loopback console via `~/.tapehelm/console.json` (`TAPEHELM_CONSOLE_FILE` / `TAPEHELM_TOKEN`) and routes `paper_place_order`, `simulate_paper_order`, `paper_modify_order`, `paper_cancel_order`, `get_paper_portfolio`, `get_portfolio`, and `check_risk_status` through the live console (`routed_to_console: true`, `Source: MCP`, immediate browser Kill Switch enforcement), with graceful standalone fallback (`routed_to_console: false`) when no console is running.
+- **Unified SEBI 2026 Pre-Flight Guard & `kite auth logout` Protection (`th-risk`, `th-mcp`):**
+  - Enforced `SEBI_NAKED_MARKET_BLOCKED` (`market_protection`: `-1` auto or `0.5-5%` buffer) and `SEBI_IOC_BLOCKED` on MCP `paper_place_order` / `simulate_paper_order` alongside `tapehelm kite`.
+  - Added dedicated `AUTH_LOGOUT_BLOCKED` firewall rule in `PreToolUse` blocking AI agents from revoking live Zerodha sessions via `kite auth logout` (plus `baskets` mutation coverage).
+- **`kite-cli`-Native Ergonomics & OpenAlgo `MIS` Parity (`th-cli`, `th-server`, `th-compat`):**
+  - Added `--mock` alias for `--demo-replay` on `tapehelm up` and offline `tapehelm doctor --no-live` (validates local config, version, hooks, and MCP without spawning `kite`).
+  - Tracked per-position `Product` (`MIS` / `CNC` / `NRML` / `MTF`) in `EngineState` so OpenAlgo `POST /api/v1/positionbook` preserves `"product": "MIS"`.
+- **Lock-Free Windows Upgrades (`scripts/install.ps1`):**
+  - Automatically renames a running/locked `tapehelm.exe` to `tapehelm.exe.old` before writing the upgraded binary, with AST + rename verification in `scripts/test_installers.py`.
+
+### Fixed
+- **Clean MCP JSON Schemas (`th-mcp`):**
+  - Eliminated Rust `Option` debug leaks (`Some(...)` / `None`) from `get_gex_regime.regime_summary`.
+  - Added formatted 4-decimal rupee strings (`last_price`, `price`) alongside exact integer `_e4` fields (`last_price_e4`, `price_e4`) in `get_quote`.
+
 ## [0.3.1] - 2026-12-28
 
 Read-only `My Kite` account strip, plain-English UI clarity, SEBI 2026 retail algo pre-flight guard, dynamic live symbol resubscription, native Google Antigravity hook/MCP support, and signed release provenance (`18.68 MB` single binary, `15/15` gates PASS, `170` automated tests).

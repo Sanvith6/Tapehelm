@@ -18,4 +18,5 @@ th-audit.workspace = true
 th-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+reqwest.workspace = true
 thiserror.workspace = true

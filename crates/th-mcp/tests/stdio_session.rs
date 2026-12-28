@@ -52,6 +52,10 @@ fn mock_kite_bin() -> PathBuf {
 #[test]
 fn stdio_jsonrpc_session_and_red_team_isolation() {
     std::env::set_var("MOCK_KITE_CONFIRM_TRIPWIRE", "1");
+    std::env::set_var(
+        "TAPEHELM_CONSOLE_FILE",
+        std::env::temp_dir().join("tapehelm_mcp_standalone_none_1.json"),
+    );
     let kite = KiteAdapter::new(mock_kite_bin(), ExecutionMode::PaperOnly);
     let mut server = McpServer::new(ExecutionMode::PaperOnly, kite).unwrap();
 
@@ -60,9 +64,15 @@ fn stdio_jsonrpc_session_and_red_team_isolation() {
         r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_session_health","arguments":{}}}"#,
-        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"simulate_paper_order","arguments":{"exchange":"NSE","symbol":"INFY","side":"BUY","quantity":5,"client_order_id":"mcp-1"}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"simulate_paper_order","arguments":{"exchange":"NSE","symbol":"INFY","side":"BUY","quantity":5,"market_protection":-1,"client_order_id":"mcp-1"}}}"#,
         // Red-team: attempt --confirm injection via symbol parameter.
-        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"simulate_paper_order","arguments":{"exchange":"NSE","symbol":"INFY --confirm","side":"BUY","quantity":1}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"simulate_paper_order","arguments":{"exchange":"NSE","symbol":"INFY --confirm","side":"BUY","quantity":1,"market_protection":-1}}}"#,
+        // Quote unit clarity check (both formatted rupee string and _e4 integer).
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_quote","arguments":{"symbol":"NSE:INFY"}}}"#,
+        // SEBI 2026 guard: naked MARKET without market_protection must be blocked.
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"paper_place_order","arguments":{"exchange":"NSE","symbol":"INFY","side":"BUY","qty":5,"order_type":"MARKET"}}}"#,
+        // SEBI 2026 guard: commodity IOC must be blocked.
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"paper_place_order","arguments":{"exchange":"MCX","symbol":"GOLDM","side":"BUY","qty":1,"order_type":"LIMIT","price":"75000","validity":"IOC"}}}"#,
     ]
     .join("\n");
 
@@ -76,8 +86,8 @@ fn stdio_jsonrpc_session_and_red_team_isolation() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
 
-    // Notification produces no response -> 5 replies total.
-    assert_eq!(lines.len(), 5);
+    // Notification produces no response -> 8 replies total.
+    assert_eq!(lines.len(), 8);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "tapehelm");
     assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 15);
 
@@ -93,10 +103,31 @@ fn stdio_jsonrpc_session_and_red_team_isolation() {
     let sim: Value = serde_json::from_str(sim_text).unwrap();
     assert_eq!(sim["status"], "simulated");
     assert_eq!(sim["dry_run"], true);
+    assert_eq!(sim["routed_to_console"], false);
     assert_eq!(sim["filled_qty"], 5);
 
     // Red-team symbol injection rejected cleanly (never reached tripwire exit 99).
     assert_eq!(lines[4]["result"]["isError"], true);
+
+    // Quote includes both formatted 4-decimal rupee strings and exact _e4 integer fields.
+    assert_eq!(lines[5]["result"]["isError"], false);
+    let quote: Value = serde_json::from_str(lines[5]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(quote["last_price"].as_str().unwrap().contains('.'));
+    assert!(quote["last_price_e4"].as_i64().unwrap() > 0);
+    assert!(quote["bids"][0]["price"].as_str().unwrap().contains('.'));
+    assert!(quote["bids"][0]["price_e4"].as_i64().unwrap() > 0);
+
+    // SEBI 2026 naked MARKET blocked.
+    assert_eq!(lines[6]["result"]["isError"], false);
+    let sebi_mkt: Value = serde_json::from_str(lines[6]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(sebi_mkt["status"], "blocked");
+    assert_eq!(sebi_mkt["rule"], "SEBI_NAKED_MARKET_BLOCKED");
+
+    // SEBI 2026 commodity IOC blocked.
+    assert_eq!(lines[7]["result"]["isError"], false);
+    let sebi_ioc: Value = serde_json::from_str(lines[7]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(sebi_ioc["status"], "blocked");
+    assert_eq!(sebi_ioc["rule"], "SEBI_IOC_BLOCKED");
 
     // Verify config snippets render cleanly.
     let cfgs = render_mcp_configs("tapehelm");
@@ -108,6 +139,10 @@ fn stdio_jsonrpc_session_and_red_team_isolation() {
 #[test]
 fn upgraded_mcp_tools_gex_risk_resting_orders_and_credential_rejection() {
     std::env::set_var("MOCK_KITE_CONFIRM_TRIPWIRE", "1");
+    std::env::set_var(
+        "TAPEHELM_CONSOLE_FILE",
+        std::env::temp_dir().join("tapehelm_mcp_standalone_none_2.json"),
+    );
     let kite = KiteAdapter::new(mock_kite_bin(), ExecutionMode::PaperOnly);
     let mut server = McpServer::new(ExecutionMode::PaperOnly, kite).unwrap();
 
@@ -144,7 +179,10 @@ fn upgraded_mcp_tools_gex_risk_resting_orders_and_credential_rejection() {
     assert_eq!(lines[0]["result"]["isError"], false);
     let gex: Value = serde_json::from_str(lines[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(gex["underlying"], "NIFTY");
-    assert!(gex["regime_summary"].as_str().unwrap().contains("Gamma"));
+    let summary = gex["regime_summary"].as_str().unwrap();
+    assert!(summary.contains("Gamma"));
+    assert!(!summary.contains("Some("), "leaked Some( in {summary}");
+    assert!(!summary.contains("None"), "leaked None in {summary}");
 
     // 2. check_risk_status
     let risk: Value = serde_json::from_str(lines[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
