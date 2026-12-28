@@ -615,10 +615,10 @@ fn send_console_agent_event(
         .send();
 }
 
-/// Entrypoint for `tapehelm agent install [--client|--target claude|cursor|codex|antigravity|all] [--global] [--workspace <DIR>] [--dry-run] [--uninstall] [--home <DIR>]`.
+/// Entrypoint for `tapehelm agent install [--client|--target claude|cursor|codex|antigravity|all] [--global] [--workspace-mcp] [--workspace <DIR>] [--dry-run] [--uninstall] [--home <DIR>]`.
 pub fn cmd_agent(args: &[String]) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
-        return Err("expected `tapehelm agent install [--client claude|cursor|codex|antigravity|all] [--global] [--dry-run] [--uninstall]`".to_owned());
+        return Err("expected `tapehelm agent install [--client claude|cursor|codex|antigravity|all] [--global] [--workspace-mcp] [--dry-run] [--uninstall]`".to_owned());
     };
     if sub != "install" {
         return Err(format!("unknown agent subcommand '{sub}' (expected `install`)"));
@@ -628,6 +628,7 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
     let mut dry_run = false;
     let mut uninstall = false;
     let mut global_scope = false;
+    let mut workspace_mcp = false;
     let mut home_override: Option<PathBuf> = None;
     let mut workspace_override: Option<PathBuf> = None;
     let mut i = 1;
@@ -654,6 +655,7 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
             "--dry-run" => dry_run = true,
             "--uninstall" => uninstall = true,
             "--global" => global_scope = true,
+            "--workspace-mcp" => workspace_mcp = true,
             "--home" => {
                 let val = args
                     .get(i + 1)
@@ -758,23 +760,32 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
     }
 
     if install_antigravity {
-        let use_global = global_scope || (target == "all" && home_explicit && workspace_override.is_none());
-        let ag_dir = if use_global {
-            home.join(".gemini").join("config")
-        } else {
+        let use_global_hooks =
+            global_scope || (target == "all" && home_explicit && workspace_override.is_none());
+        let global_ag_dir = home.join(".gemini").join("config");
+        let ws_ag_dir = if !use_global_hooks || workspace_mcp {
             let ws = match workspace_override {
                 Some(p) => p,
                 None => std::env::current_dir()
                     .map_err(|e| format!("could not determine workspace directory: {e}"))?,
             };
-            ws.join(".agents")
+            Some(ws.join(".agents"))
+        } else {
+            None
+        };
+        let hooks_dir = if use_global_hooks {
+            global_ag_dir.clone()
+        } else {
+            ws_ag_dir
+                .clone()
+                .unwrap_or_else(|| global_ag_dir.clone())
         };
         let exe_path = std::env::current_exe()
             .ok()
             .and_then(|p| p.to_str().map(str::to_owned))
             .unwrap_or_else(|| "tapehelm".to_owned());
 
-        let hooks_path = ag_dir.join("hooks.json");
+        let hooks_path = hooks_dir.join("hooks.json");
         let existing_hooks = if hooks_path.is_file() {
             std::fs::read_to_string(&hooks_path)
                 .map_err(|e| format!("failed to read {}: {e}", hooks_path.display()))?
@@ -785,37 +796,70 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
         let hooks_formatted =
             serde_json::to_string_pretty(&updated_hooks).map_err(|e| e.to_string())?;
 
-        let mcp_path = ag_dir.join("mcp_config.json");
-        let existing_mcp = if mcp_path.is_file() {
-            std::fs::read_to_string(&mcp_path)
-                .map_err(|e| format!("failed to read {}: {e}", mcp_path.display()))?
-        } else {
-            String::new()
-        };
-        let updated_mcp = merge_antigravity_mcp_config(&existing_mcp, &exe_path, uninstall)?;
-        let mcp_formatted =
-            serde_json::to_string_pretty(&updated_mcp).map_err(|e| e.to_string())?;
+        // Antigravity Desktop loads MCP servers reliably from global `~/.gemini/config/mcp_config.json`.
+        // Also write workspace `.agents/mcp_config.json` only when `--workspace-mcp` is passed.
+        let mut mcp_targets = vec![global_ag_dir.join("mcp_config.json")];
+        if workspace_mcp {
+            if let Some(ref ws_dir) = ws_ag_dir {
+                let ws_mcp = ws_dir.join("mcp_config.json");
+                if ws_mcp != mcp_targets[0] {
+                    mcp_targets.push(ws_mcp);
+                }
+            }
+        }
 
         if dry_run {
             println!("=== DRY RUN: {} ===", hooks_path.display());
             println!("{hooks_formatted}");
-            println!("=== DRY RUN: {} ===", mcp_path.display());
-            println!("{mcp_formatted}");
+            for mcp_path in &mcp_targets {
+                let existing_mcp = if mcp_path.is_file() {
+                    std::fs::read_to_string(mcp_path)
+                        .map_err(|e| format!("failed to read {}: {e}", mcp_path.display()))?
+                } else {
+                    String::new()
+                };
+                let updated_mcp = merge_antigravity_mcp_config(&existing_mcp, &exe_path, uninstall)?;
+                let mcp_formatted =
+                    serde_json::to_string_pretty(&updated_mcp).map_err(|e| e.to_string())?;
+                println!("=== DRY RUN: {} ===", mcp_path.display());
+                println!("{mcp_formatted}");
+            }
         } else {
-            std::fs::create_dir_all(&ag_dir).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(&hooks_dir).map_err(|e| e.to_string())?;
             std::fs::write(&hooks_path, format!("{hooks_formatted}\n"))
                 .map_err(|e| format!("failed to write {}: {e}", hooks_path.display()))?;
-            std::fs::write(&mcp_path, format!("{mcp_formatted}\n"))
-                .map_err(|e| format!("failed to write {}: {e}", mcp_path.display()))?;
             if uninstall {
-                println!(
-                    "removed Tapehelm Antigravity hook from {} and MCP server from {}",
-                    hooks_path.display(),
-                    mcp_path.display()
-                );
+                println!("removed Tapehelm Antigravity hook from {}", hooks_path.display());
             } else {
                 println!("installed Tapehelm Antigravity hook in {}", hooks_path.display());
-                println!("installed Tapehelm Antigravity MCP server in {}", mcp_path.display());
+            }
+
+            for mcp_path in &mcp_targets {
+                let existing_mcp = if mcp_path.is_file() {
+                    std::fs::read_to_string(mcp_path)
+                        .map_err(|e| format!("failed to read {}: {e}", mcp_path.display()))?
+                } else {
+                    String::new()
+                };
+                let updated_mcp = merge_antigravity_mcp_config(&existing_mcp, &exe_path, uninstall)?;
+                let mcp_formatted =
+                    serde_json::to_string_pretty(&updated_mcp).map_err(|e| e.to_string())?;
+                if let Some(parent) = mcp_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                std::fs::write(mcp_path, format!("{mcp_formatted}\n"))
+                    .map_err(|e| format!("failed to write {}: {e}", mcp_path.display()))?;
+                if uninstall {
+                    println!(
+                        "removed Tapehelm Antigravity MCP server from {}",
+                        mcp_path.display()
+                    );
+                } else {
+                    println!(
+                        "installed Tapehelm Antigravity MCP server in {}",
+                        mcp_path.display()
+                    );
+                }
             }
         }
     }
@@ -897,7 +941,7 @@ pub fn merge_antigravity_mcp_config(
             "tapehelm".to_owned(),
             json!({
                 "command": exe_path,
-                "args": ["mcp"]
+                "args": ["mcp", "serve", "--mode", "paper-only"]
             }),
         );
     }

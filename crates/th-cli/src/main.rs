@@ -183,7 +183,7 @@ fn print_usage() {
            tapehelm connect --remote <url> --token <hex> [--port 7701] [--mirror-wal <path>] [--read-only]\n\
            tapehelm watch [--config <path>] [--broker kite|dhan] [--max-daily-loss <inr>] [--max-qty-jump <pct>] [--poll-secs <n>] [--webhook <https-url>] [--flip-alert <UNDERLYING>] [--wal <path>] [--once] [--json]\n\
            tapehelm hook check [--command <CMD>] [--console-url <URL>] [--format <auto|claude|cursor|antigravity>] [--claude-hook]\n\
-           tapehelm agent install [--client claude|cursor|codex|antigravity|all] [--global] [--dry-run] [--uninstall]\n\
+           tapehelm agent install [--client claude|cursor|codex|antigravity|all] [--global] [--workspace-mcp] [--dry-run] [--uninstall]\n\
            tapehelm kite <ARGS...>\n\
            tapehelm guard test [--json] | --exec -- <CMD...>\n\
            tapehelm completions <bash|zsh|fish|powershell>\n\
@@ -258,7 +258,7 @@ fn print_subcommand_usage(sub: &str) -> bool {
              Direct CLI/Cursor/Codex exits 2 on block; --format antigravity always exits 0 with {\"decision\":\"allow\"|\"deny\"} JSON.\n"
         }
         "agent" => {
-            "Usage: tapehelm agent install [--client|--target claude|cursor|codex|antigravity|all] [--global] [--workspace <DIR>] [--dry-run] [--uninstall] [--home <DIR>]\n\
+            "Usage: tapehelm agent install [--client|--target claude|cursor|codex|antigravity|all] [--global] [--workspace-mcp] [--workspace <DIR>] [--dry-run] [--uninstall] [--home <DIR>]\n\
              Safely merges Tapehelm's PreToolUse hook and SKILL.md without clobbering existing settings.\n"
         }
         "kite" => {

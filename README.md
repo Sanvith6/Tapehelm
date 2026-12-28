@@ -114,7 +114,7 @@ Auto-detects Zerodha Console, Dhan, Fyers, and Upstox CSVs; computes FIFO round-
 ### AI-Agent Firewall, Hook & Transparent `kite` Proxy
 
 ```sh
-tapehelm agent install --client antigravity         # Google Antigravity (.agents/hooks.json + mcp_config.json)
+tapehelm agent install --client antigravity         # Google Antigravity (.agents/hooks.json + global ~/.gemini/config/mcp_config.json)
 tapehelm agent install --target claude --dry-run   # Claude Code / Cursor / Codex PreToolUse hook preview
 tapehelm hook check --claude-hook --command "kite orders place --symbol INFY --qty 10 --confirm"
 tapehelm kite orders place --symbol INFY --exchange NSE --side BUY --qty 10 --order-type MARKET --market-protection -1 --confirm --json

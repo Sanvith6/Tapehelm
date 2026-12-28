@@ -1059,20 +1059,26 @@ fn antigravity_hook_pretooluse_and_agent_install_e2e() {
         "got {v4}"
     );
 
-    // 5. `tapehelm agent install --client antigravity` merges non-destructively into .agents/hooks.json & mcp_config.json
+    // 5. `tapehelm agent install --client antigravity` merges workspace `.agents/hooks.json`
+    //    and global `~/.gemini/config/mcp_config.json` with standardized `["mcp","serve","--mode","paper-only"]` args.
+    let fake_home = tmp.path().join("home");
+    let global_cfg_dir = fake_home.join(".gemini").join("config");
+    std::fs::create_dir_all(&global_cfg_dir).unwrap();
+    let global_mcp_path = global_cfg_dir.join("mcp_config.json");
+    std::fs::write(
+        &global_mcp_path,
+        json!({ "mcpServers": { "other": { "command": "other-mcp", "args": [] } } }).to_string(),
+    )
+    .unwrap();
+
     let ws = tmp.path().join("workspace");
     let agents_dir = ws.join(".agents");
     std::fs::create_dir_all(&agents_dir).unwrap();
     let hooks_path = agents_dir.join("hooks.json");
-    let mcp_path = agents_dir.join("mcp_config.json");
+    let ws_mcp_path = agents_dir.join("mcp_config.json");
     std::fs::write(
         &hooks_path,
         json!({ "existing-group": { "enabled": true, "PreToolUse": [] } }).to_string(),
-    )
-    .unwrap();
-    std::fs::write(
-        &mcp_path,
-        json!({ "mcpServers": { "other": { "command": "other-mcp", "args": [] } } }).to_string(),
     )
     .unwrap();
 
@@ -1082,6 +1088,8 @@ fn antigravity_hook_pretooluse_and_agent_install_e2e() {
             "install",
             "--client",
             "antigravity",
+            "--home",
+            fake_home.to_str().unwrap(),
             "--workspace",
             ws.to_str().unwrap(),
         ])
@@ -1110,15 +1118,43 @@ fn antigravity_hook_pretooluse_and_agent_install_e2e() {
         10
     );
 
+    // Global MCP config receives standardized args; workspace `.agents/mcp_config.json` is opt-in via `--workspace-mcp`.
+    assert!(!ws_mcp_path.exists());
     let mcp_val: Value =
-        serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(&global_mcp_path).unwrap()).unwrap();
     assert_eq!(mcp_val["mcpServers"]["other"]["command"], "other-mcp");
-    assert_eq!(mcp_val["mcpServers"]["tapehelm"]["args"], json!(["mcp"]));
+    assert_eq!(
+        mcp_val["mcpServers"]["tapehelm"]["args"],
+        json!(["mcp", "serve", "--mode", "paper-only"])
+    );
     assert!(
         mcp_val["mcpServers"]["tapehelm"]["command"]
             .as_str()
             .is_some_and(|c| !c.is_empty()),
         "mcp_val={mcp_val}"
+    );
+
+    // Opt-in `--workspace-mcp` also writes workspace `.agents/mcp_config.json` with identical standardized args.
+    let inst_ws_mcp = Command::new(&bin)
+        .args([
+            "agent",
+            "install",
+            "--client",
+            "antigravity",
+            "--workspace-mcp",
+            "--home",
+            fake_home.to_str().unwrap(),
+            "--workspace",
+            ws.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(inst_ws_mcp.status.code(), Some(0));
+    let ws_mcp_val: Value =
+        serde_json::from_str(&std::fs::read_to_string(&ws_mcp_path).unwrap()).unwrap();
+    assert_eq!(
+        ws_mcp_val["mcpServers"]["tapehelm"]["args"],
+        json!(["mcp", "serve", "--mode", "paper-only"])
     );
 
     // Uninstall removes only Tapehelm entries and preserves existing user entries
@@ -1128,6 +1164,9 @@ fn antigravity_hook_pretooluse_and_agent_install_e2e() {
             "install",
             "--client",
             "antigravity",
+            "--workspace-mcp",
+            "--home",
+            fake_home.to_str().unwrap(),
             "--workspace",
             ws.to_str().unwrap(),
             "--uninstall",
@@ -1140,7 +1179,10 @@ fn antigravity_hook_pretooluse_and_agent_install_e2e() {
     assert!(hooks_after.get("tapehelm-firewall").is_none());
     assert_eq!(hooks_after["existing-group"]["enabled"], true);
     let mcp_after: Value =
-        serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(&global_mcp_path).unwrap()).unwrap();
     assert!(mcp_after["mcpServers"].get("tapehelm").is_none());
     assert_eq!(mcp_after["mcpServers"]["other"]["command"], "other-mcp");
+    let ws_mcp_after: Value =
+        serde_json::from_str(&std::fs::read_to_string(&ws_mcp_path).unwrap()).unwrap();
+    assert!(ws_mcp_after["mcpServers"].get("tapehelm").is_none());
 }
