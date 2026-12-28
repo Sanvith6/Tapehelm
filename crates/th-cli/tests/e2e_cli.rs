@@ -74,7 +74,7 @@ fn cli_version_completions_doctor_audit_replay_record_and_archive() {
     for flag in ["--version", "-V"] {
         let out = Command::new(&bin).arg(flag).output().unwrap();
         assert_eq!(out.status.code(), Some(0));
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tapehelm 0.3.3");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tapehelm 0.4.0");
     }
 
     // completions for all 4 shells
@@ -1319,6 +1319,7 @@ async fn console_attached_mcp_shares_live_state_and_obeys_kill_switch() {
     let _ = console.wait();
 }
 
+
 #[tokio::test]
 async fn status_kill_unkill_and_completions_e2e() {
     let bin = tapehelm_bin();
@@ -1451,6 +1452,7 @@ async fn status_kill_unkill_and_completions_e2e() {
     let _ = console.wait();
 }
 
+
 #[tokio::test]
 async fn up_auto_falls_back_when_default_port_7700_is_busy() {
     let bin = tapehelm_bin();
@@ -1504,6 +1506,7 @@ async fn up_auto_falls_back_when_default_port_7700_is_busy() {
     let _ = console.wait();
 }
 
+
 #[test]
 fn agent_shell_path_shim_intercepts_child_script_confirm() {
     let bin = tapehelm_bin();
@@ -1542,4 +1545,704 @@ fn agent_shell_path_shim_intercepts_child_script_confirm() {
     assert_eq!(val["paper"], true);
     assert_eq!(val["intercepted_by"], "tapehelm");
     assert_eq!(val["live_confirm_blocked"], true);
+}
+
+#[test]
+fn phase1_guard_mode_tty_lock_and_approve_fail_closed() {
+    let bin = tapehelm_bin();
+    let mk = mock_kite_bin();
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path();
+
+    // 1. Missing guard_mode.json defaults cleanly to `paper`.
+    let m0 = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .args(["mode", "--json"])
+        .output()
+        .unwrap();
+    assert!(m0.status.success());
+    let v0: Value = serde_json::from_slice(&m0.stdout).unwrap();
+    assert_eq!(v0["mode"], "paper");
+    assert_eq!(v0["approval_ttl_secs"], 60);
+
+    // 2. Piped `tapehelm mode approve` MUST fail closed with exit 2 + TTY_REQUIRED.
+    let mut child = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .args(["mode", "approve", "--max-order-value-inr", "25000", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "APPROVE").unwrap();
+    }
+    let m_approve = child.wait_with_output().unwrap();
+    assert_eq!(m_approve.status.code(), Some(2));
+    let va: Value = serde_json::from_slice(&m_approve.stdout).unwrap();
+    assert_eq!(va["error"], "TTY_REQUIRED");
+
+    // 3. `tapehelm mode paper` works even non-TTY (fail-safe revert).
+    let m_paper = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .args(["mode", "paper", "--json"])
+        .output()
+        .unwrap();
+    assert!(m_paper.status.success());
+    let vp: Value = serde_json::from_slice(&m_paper.stdout).unwrap();
+    assert_eq!(vp["mode"], "paper");
+
+    // 4. When guard_mode.json is set to `approve` and NO console is running, fails closed with APPROVAL_CONSOLE_OFFLINE.
+    let gm_path = fake_home.join(".tapehelm").join("guard_mode.json");
+    let no_console = tmp.path().join("no_console_p1.json");
+    std::fs::write(
+        &gm_path,
+        r#"{"mode":"approve","max_order_value_paise":2500000,"approval_ttl_secs":60,"updated_at_epoch_ms":1}"#,
+    )
+    .unwrap();
+    let k_out = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .env("TAPEHELM_CONSOLE_FILE", &no_console)
+        .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+        .args([
+            "kite",
+            "orders",
+            "place",
+            "--symbol",
+            "INFY",
+            "--exchange",
+            "NSE",
+            "--side",
+            "BUY",
+            "--qty",
+            "10",
+            "--order-type",
+            "MARKET",
+            "--market-protection",
+            "-1",
+            "--confirm",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(k_out.status.code(), Some(2));
+    let vk: Value = serde_json::from_slice(&k_out.stdout).unwrap();
+    assert_eq!(vk["verdict"], "BLOCKED");
+    assert_eq!(vk["rule"], "APPROVAL_CONSOLE_OFFLINE");
+    assert_eq!(vk["real_kite_spawns"], 0);
+}
+
+#[test]
+fn phase1_kite_proxy_six_families_and_dry_run_precedence() {
+    let bin = tapehelm_bin();
+    let mk = mock_kite_bin();
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path();
+    let disc_path = tmp.path().join("no_console.json");
+
+    // 1. Newly added write verbs (`alerts enable`, `portfolio convert`) are intercepted locally.
+    for args in [
+        vec!["kite", "alerts", "enable", "42", "--json"],
+        vec!["kite", "portfolio", "convert", "--symbol", "INFY", "--json"],
+    ] {
+        let out = Command::new(&bin)
+            .env("USERPROFILE", fake_home)
+            .env("HOME", fake_home)
+            .env("TAPEHELM_KITE_BIN", &mk)
+            .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+            .env("TAPEHELM_CONSOLE_FILE", &disc_path)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "args={args:?}");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["paper"], true, "args={args:?} out={v}");
+        assert_eq!(v["intercepted_by"], "tapehelm");
+    }
+
+    // 2. `--dry-run` alongside `--confirm` passes through to kite safely (does NOT hit paper intercept).
+    let dry = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .env("TAPEHELM_CONSOLE_FILE", &disc_path)
+        .args([
+            "kite",
+            "orders",
+            "place",
+            "--exchange",
+            "NSE",
+            "--tradingsymbol",
+            "INFY",
+            "--transaction-type",
+            "BUY",
+            "--quantity",
+            "5",
+            "--order-type",
+            "MARKET",
+            "--product",
+            "MIS",
+            "--dry-run",
+            "--confirm",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        dry.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dv: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_ne!(dv.get("intercepted_by").and_then(Value::as_str), Some("tapehelm"));
+}
+
+#[tokio::test]
+async fn phase2_two_key_approval_full_lifecycle_and_security() {
+    let bin = tapehelm_bin();
+    let mk = mock_kite_bin();
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path();
+    let wal_path = tmp.path().join("p2.wal");
+    let disc_path = tmp.path().join("console.json");
+
+    // Configure Approve mode with ₹5,000 fat-finger cap (500_000 paise) and 60s TTL.
+    let th_dir = fake_home.join(".tapehelm");
+    std::fs::create_dir_all(&th_dir).unwrap();
+    std::fs::write(
+        th_dir.join("guard_mode.json"),
+        r#"{"mode":"approve","max_order_value_paise":500000,"approval_ttl_secs":60,"updated_at_epoch_ms":1}"#,
+    )
+    .unwrap();
+
+    let mut console = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .env("TAPEHELM_CONSOLE_FILE", &disc_path)
+        .args([
+            "up",
+            "--port",
+            "0",
+            "--mock",
+            "--no-open",
+            "--wal",
+            wal_path.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut stdout = BufReader::new(console.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let (base_url, token) = line
+        .split_whitespace()
+        .find(|s| s.starts_with("http://127.0.0.1:"))
+        .and_then(|u| u.split_once("/#token="))
+        .map(|(b, t)| (b.to_owned(), t.to_owned()))
+        .expect("missing console URL");
+
+    let client = reqwest::Client::new();
+
+    // 1. Pre-queue risk gates (SEBI naked MARKET, fat-finger cap exceeded, unknown price) fail closed BEFORE queueing.
+    for (args, expected_rule) in [
+        (
+            vec!["kite", "orders", "place", "--exchange", "NSE", "--tradingsymbol", "INFY", "--transaction-type", "BUY", "--quantity", "1", "--order-type", "MARKET", "--confirm", "--json"],
+            "SEBI_NAKED_MARKET_BLOCKED",
+        ),
+        (
+            vec!["kite", "orders", "place", "--exchange", "NSE", "--tradingsymbol", "INFY", "--transaction-type", "BUY", "--quantity", "10", "--order-type", "LIMIT", "--price", "1500", "--confirm", "--json"],
+            "MAX_ORDER_VALUE_EXCEEDED",
+        ),
+        (
+            vec!["kite", "orders", "place", "--exchange", "NSE", "--tradingsymbol", "NOQUOTE", "--transaction-type", "BUY", "--quantity", "1", "--order-type", "MARKET", "--market-protection", "-1", "--confirm", "--json"],
+            "ORDER_VALUE_UNKNOWN_BLOCKED",
+        ),
+    ] {
+        let bin_c = bin.clone();
+        let mk_c = mk.clone();
+        let fh_c = fake_home.to_path_buf();
+        let dc_c = disc_path.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            Command::new(bin_c)
+                .env("USERPROFILE", &fh_c)
+                .env("HOME", &fh_c)
+                .env("TAPEHELM_KITE_BIN", &mk_c)
+                .env("TAPEHELM_CONSOLE_FILE", &dc_c)
+                .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+                .args(&args)
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(out.status.code(), Some(2), "expected exit 2 for {expected_rule}");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["rule"], expected_rule, "got {v}");
+        assert_eq!(v["real_kite_spawns"], 0);
+    }
+
+    // Confirm zero approvals were queued by those pre-queue rejections.
+    let list0: Value = client
+        .get(format!("{base_url}/api/approvals"))
+        .header("X-Tapehelm-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list0["approvals"].as_array().unwrap().len(), 0);
+
+    // 2. Code isolation check: POST /api/approvals and GET /status NEVER include `code`.
+    let created: Value = client
+        .post(format!("{base_url}/api/approvals"))
+        .header("X-Tapehelm-Token", &token)
+        .json(&json!({
+            "argv": ["orders", "cancel", "999", "--confirm"],
+            "command_family": "orders",
+            "ttl_secs": 60
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(created.get("code").is_none(), "POST /api/approvals leaked code: {created}");
+    let created_id = created["id"].as_str().unwrap().to_owned();
+    let created_sha = created["payload_sha256"].as_str().unwrap().to_owned();
+    let st_val: Value = client
+        .get(format!("{base_url}/api/approvals/{created_id}/status"))
+        .header("X-Tapehelm-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(st_val.get("code").is_none(), "GET /status leaked code: {st_val}");
+
+    // Non-TTY `tapehelm approve` MUST fail with exit 2 + TTY_REQUIRED.
+    let bin_tty = bin.clone();
+    let dc_tty = disc_path.clone();
+    let id_tty = created_id.clone();
+    let non_tty = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(bin_tty)
+            .env("TAPEHELM_CONSOLE_FILE", &dc_tty)
+            .args(["approve", &id_tty, "--json"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().unwrap();
+            writeln!(stdin, "ABCD").unwrap();
+        }
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(non_tty.status.code(), Some(2));
+    let ntv: Value = serde_json::from_slice(&non_tty.stdout).unwrap();
+    assert_eq!(ntv["error"], "TTY_REQUIRED");
+
+    // Wrong code -> 403; valid code + tampered hash claim -> 403.
+    let wrong_resp = client
+        .post(format!("{base_url}/api/approvals/{created_id}/approve"))
+        .header("X-Tapehelm-Token", &token)
+        .json(&json!({ "code": "0000", "decided_by": "console_ui" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let list_c: Value = client
+        .get(format!("{base_url}/api/approvals"))
+        .header("X-Tapehelm-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let valid_code = list_c["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == created_id)
+        .unwrap()["code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ok_app = client
+        .post(format!("{base_url}/api/approvals/{created_id}/approve"))
+        .header("X-Tapehelm-Token", &token)
+        .json(&json!({ "code": valid_code, "decided_by": "console_ui" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(ok_app.status().is_success());
+
+    let bad_claim = client
+        .post(format!("{base_url}/api/approvals/{created_id}/claim"))
+        .header("X-Tapehelm-Token", &token)
+        .json(&json!({ "payload_sha256": "deadbeef" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_claim.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let good_claim = client
+        .post(format!("{base_url}/api/approvals/{created_id}/claim"))
+        .header("X-Tapehelm-Token", &token)
+        .json(&json!({ "payload_sha256": created_sha }))
+        .send()
+        .await
+        .unwrap();
+    assert!(good_claim.status().is_success());
+
+    // Replay claim MUST fail with APPROVAL_ALREADY_CONSUMED.
+    let replay_claim = client
+        .post(format!("{base_url}/api/approvals/{created_id}/claim"))
+        .header("X-Tapehelm-Token", &token)
+        .json(&json!({ "payload_sha256": created_sha }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_claim.status(), reqwest::StatusCode::CONFLICT);
+    let rcv: Value = replay_claim.json().await.unwrap();
+    assert_eq!(rcv["error"], "APPROVAL_ALREADY_CONSUMED");
+
+    // 3. Full live-approved E2E path: `tapehelm kite` queues -> human approves -> mock-kite executes once -> exit 0.
+    let bin_ok = bin.clone();
+    let mk_ok = mk.clone();
+    let fh_ok = fake_home.to_path_buf();
+    let dc_ok = disc_path.clone();
+    let exec_task = tokio::task::spawn_blocking(move || {
+        Command::new(bin_ok)
+            .env("USERPROFILE", &fh_ok)
+            .env("HOME", &fh_ok)
+            .env("TAPEHELM_KITE_BIN", &mk_ok)
+            .env("TAPEHELM_CONSOLE_FILE", &dc_ok)
+            .env_remove("MOCK_KITE_CONFIRM_TRIPWIRE")
+            .args([
+                "kite",
+                "orders",
+                "place",
+                "--exchange",
+                "NSE",
+                "--tradingsymbol",
+                "INFY",
+                "--transaction-type",
+                "BUY",
+                "--quantity",
+                "2",
+                "--order-type",
+                "LIMIT",
+                "--price",
+                "1500",
+                "--product",
+                "MIS",
+                "--confirm",
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    });
+
+    // Wait for pending approval to appear and approve it with its 4-char code.
+    let mut approved_id = None;
+    for _ in 0..40 {
+        let lv: Value = client
+            .get(format!("{base_url}/api/approvals"))
+            .header("X-Tapehelm-Token", &token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(p) = lv["approvals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["status"] == "pending")
+        {
+            let pid = p["id"].as_str().unwrap().to_owned();
+            let pcode = p["code"].as_str().unwrap().to_owned();
+            let ar = client
+                .post(format!("{base_url}/api/approvals/{pid}/approve"))
+                .header("X-Tapehelm-Token", &token)
+                .json(&json!({ "code": pcode, "decided_by": "console_ui" }))
+                .send()
+                .await
+                .unwrap();
+            assert!(ar.status().is_success());
+            approved_id = Some(pid);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let approved_id = approved_id.expect("pending approval never appeared");
+    let exec_out = exec_task.await.unwrap();
+    assert_eq!(
+        exec_out.status.code(),
+        Some(0),
+        "approved mock-kite execution failed: stderr={}",
+        String::from_utf8_lossy(&exec_out.stderr)
+    );
+    let st_done: Value = client
+        .get(format!("{base_url}/api/approvals/{approved_id}/status"))
+        .header("X-Tapehelm-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st_done["status"], "executed");
+
+    // 4. Reject path: `tapehelm kite` queues -> human rejects -> exit 2 + HUMAN_REJECTED + 0 live spawns.
+    let bin_rej = bin.clone();
+    let mk_rej = mk.clone();
+    let fh_rej = fake_home.to_path_buf();
+    let dc_rej = disc_path.clone();
+    let rej_task = tokio::task::spawn_blocking(move || {
+        Command::new(bin_rej)
+            .env("USERPROFILE", &fh_rej)
+            .env("HOME", &fh_rej)
+            .env("TAPEHELM_KITE_BIN", &mk_rej)
+            .env("TAPEHELM_CONSOLE_FILE", &dc_rej)
+            .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+            .args([
+                "kite",
+                "orders",
+                "place",
+                "--exchange",
+                "NSE",
+                "--tradingsymbol",
+                "INFY",
+                "--transaction-type",
+                "BUY",
+                "--quantity",
+                "1",
+                "--order-type",
+                "LIMIT",
+                "--price",
+                "1500",
+                "--product",
+                "MIS",
+                "--confirm",
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    });
+
+    for _ in 0..40 {
+        let lv: Value = client
+            .get(format!("{base_url}/api/approvals"))
+            .header("X-Tapehelm-Token", &token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(p) = lv["approvals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["status"] == "pending")
+        {
+            let pid = p["id"].as_str().unwrap().to_owned();
+            let rr = client
+                .post(format!("{base_url}/api/approvals/{pid}/reject"))
+                .header("X-Tapehelm-Token", &token)
+                .json(&json!({ "reason": "wrong strike", "decided_by": "console_ui" }))
+                .send()
+                .await
+                .unwrap();
+            assert!(rr.status().is_success());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let rej_out = rej_task.await.unwrap();
+    assert_eq!(rej_out.status.code(), Some(2));
+    let rv: Value = serde_json::from_slice(&rej_out.stdout).unwrap();
+    assert_eq!(rv["rule"], "HUMAN_REJECTED");
+    assert_eq!(rv["real_kite_spawns"], 0);
+
+    let _ = console.kill();
+    let _ = console.wait();
+}
+#[test]
+fn phase3_init_wires_dual_antigravity_dirs_and_passes_guard_test() {
+    let bin = tapehelm_bin();
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(fake_home.join(".gemini").join("config")).unwrap();
+    std::fs::create_dir_all(fake_home.join(".gemini").join("antigravity")).unwrap();
+
+    let out = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .args([
+            "init",
+            "--client",
+            "auto",
+            "--no-path-edit",
+            "--home",
+            fake_home.to_str().unwrap(),
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "init failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["status"], "PROTECTED");
+    assert_eq!(v["mode"], "paper");
+    assert_eq!(v["guard_test_passed"], true);
+    assert!(fake_home.join(".gemini").join("config").join("mcp_config.json").is_file());
+    assert!(fake_home.join(".gemini").join("antigravity").join("mcp_config.json").is_file());
+}
+
+#[test]
+fn phase3_shield_on_shim_no_recursion_and_shield_off() {
+    let bin = tapehelm_bin();
+    let mk = mock_kite_bin();
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path();
+    let no_console = tmp.path().join("no_console_shield.json");
+
+    // 1. Enable shield with --no-path-edit (isolated temp home, zero registry/profile edits).
+    let on = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .args([
+            "shield",
+            "on",
+            "--kite-bin",
+            mk.to_str().unwrap(),
+            "--no-path-edit",
+            "--home",
+            fake_home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        on.status.success(),
+        "shield on failed: stderr={}",
+        String::from_utf8_lossy(&on.stderr)
+    );
+    let on_val: Value = serde_json::from_slice(&on.stdout).unwrap();
+    assert_eq!(on_val["enabled"], true);
+    let shim_path = PathBuf::from(on_val["shim_path"].as_str().unwrap());
+    assert!(shim_path.is_file());
+
+    // 2. `shield status --json` reports enabled + real_kite_exists.
+    let st = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .args(["shield", "status", "--home", fake_home.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    let st_val: Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(st_val["enabled"], true);
+    assert_eq!(st_val["real_kite_exists"], true);
+    assert_eq!(st_val["active_mode"], "paper");
+
+    // 3. Invoke generated shim with `--confirm` -> intercepted in paper mode (zero recursion, exit 0).
+    let mut shim_cmd = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", shim_path.to_str().unwrap()]);
+        c
+    } else {
+        Command::new(&shim_path)
+    };
+    let shim_out = shim_cmd
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .env("TAPEHELM_CONSOLE_FILE", &no_console)
+        .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+        .args([
+            "orders",
+            "place",
+            "--symbol",
+            "INFY",
+            "--exchange",
+            "NSE",
+            "--side",
+            "BUY",
+            "--qty",
+            "10",
+            "--order-type",
+            "MARKET",
+            "--market-protection",
+            "-1",
+            "--confirm",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        shim_out.status.code(),
+        Some(0),
+        "shim failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&shim_out.stdout),
+        String::from_utf8_lossy(&shim_out.stderr)
+    );
+    let sv: Value = serde_json::from_slice(&shim_out.stdout).unwrap();
+    assert_eq!(sv["paper"], true);
+    assert_eq!(sv["intercepted_by"], "tapehelm");
+    assert_eq!(sv["live_confirm_blocked"], true);
+
+    // 4. Recursion guard: TAPEHELM_SHIELD_DEPTH=1 fails closed immediately with SHIELD_RECURSION_BLOCKED.
+    let rec = Command::new(&bin)
+        .env("TAPEHELM_SHIELD_DEPTH", "1")
+        .args(["kite", "doctor"])
+        .output()
+        .unwrap();
+    assert_eq!(rec.status.code(), Some(2));
+    let rv: Value = serde_json::from_slice(&rec.stdout).unwrap();
+    assert_eq!(rv["rule"], "SHIELD_RECURSION_BLOCKED");
+
+    // 5. `shield off --no-path-edit` removes shim & shield.json cleanly.
+    let off = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .args(["shield", "off", "--no-path-edit", "--home", fake_home.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(off.status.success());
+    let off_val: Value = serde_json::from_slice(&off.stdout).unwrap();
+    assert_eq!(off_val["enabled"], false);
+    assert_eq!(off_val["shim_removed"], true);
+    assert!(!shim_path.exists());
 }

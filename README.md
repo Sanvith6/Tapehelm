@@ -26,18 +26,18 @@
 
 Tapehelm solves two concrete local problems for Indian traders and AI coding agents:
 
-1. **Local AI-Agent Safety Guardrail & L2 Paper Sandbox for `kite-cli`:** Blocks accidental live `kite --confirm` mutations, `kite auth logout`, and `config.json` credential reads while simulating orders against 5-level NSE depth and post-April 2026 Indian statutory charges.
+1. **Deterministic Safety Firewall, Two-Key Human Approval Gate & L2 Paper Sandbox for `kite-cli`:** Blocks accidental live `kite --confirm` mutations across all 6 official write families, `kite auth login`/`logout`, and `config.json` credential reads; simulates orders in `paper` mode by default against 5-level NSE depth and post-April 2026 Indian statutory charges, or requires an out-of-band 4-character human sign-off (`tapehelm mode approve`) before any single live command executes.
 2. **100% Local, Zero-Upload Indian Tradebook Auditor:** Parses Zerodha Console, Dhan, Fyers, and Upstox CSVs locally to measure statutory-fee drag, behavioral tilt, and counterfactual daily-loss-cap savings without uploading trade history anywhere.
 
-Prompt-only `SKILL.md` rules are an honor system that context compaction, bad tool calls, or prompt injection can silently ignore; Tapehelm enforces deterministic `PreToolUse` hooks, a `PATH`-shimmed `agent shell`, and a fail-closed `READ_ONLY`/`PAPER_ONLY` local MCP server before a command ever executes.
+Prompt-only `SKILL.md` rules are an honor system that context compaction, bad tool calls, or prompt injection can silently ignore; Tapehelm enforces deterministic `PreToolUse` hooks, a reversible `tapehelm shield` `PATH` shim, anti-self-approval guards, and a fail-closed `READ_ONLY`/`PAPER_ONLY` local MCP server before a command ever executes.
 
 <img src="docs/assets/paper-sandbox.png" alt="Tapehelm Paper Sandbox — 5-level L2 depth, live VWAP chart, paper order ticket, and virtual portfolio" width="100%" />
 
 ```mermaid
 flowchart LR
-  A["AI Agent (Antigravity / Claude / Cursor / Codex)"] --> B["PreToolUse Hook / agent shell / Console-Attached MCP"]
-  B --> C["Tapehelm (5-Level L2 + Risk Kernel)"]
-  C --> D["Read-Only kite-cli"]
+  A["AI Agent / Terminal"] --> B["PreToolUse Hook / tapehelm shield"]
+  B --> C["Tapehelm (Paper L2 default OR Two-Key Human Approval Gate)"]
+  C --> D["Read-Only / Approved kite-cli"]
   D --> E["Zerodha"]
 ```
 
@@ -47,10 +47,10 @@ flowchart LR
 
 ### Option A: Verified Release Binary + SLSA Provenance (Recommended)
 
-Download the archive and `SHA256SUMS.txt` for your platform from [GitHub Releases (`v0.3.3`)](https://github.com/Sanvith6/Tapehelm/releases/tag/v0.3.3) (`linux-x86_64`, `macos-arm64`, `macos-x86_64`, `windows-x86_64`), then verify GitHub build provenance before unpacking:
+Download the archive and `SHA256SUMS.txt` for your platform from [GitHub Releases (`v0.4.0`)](https://github.com/Sanvith6/Tapehelm/releases/tag/v0.4.0) (`linux-x86_64`, `macos-arm64`, `macos-x86_64`, `windows-x86_64`), then verify GitHub build provenance before unpacking:
 
 ```sh
-gh attestation verify tapehelm-v0.3.3-<platform>.tar.gz \
+gh attestation verify tapehelm-v0.4.0-<platform>.tar.gz \
   --repo Sanvith6/Tapehelm \
   --signer-workflow Sanvith6/Tapehelm/.github/workflows/release.yml
 ```
@@ -58,7 +58,7 @@ gh attestation verify tapehelm-v0.3.3-<platform>.tar.gz \
 ### Option B: One-Line Installer (SHA-256 Verified, HTTPS-Only)
 
 ```sh
-# macOS / Linux
+# macOS / Linux (strict POSIX /bin/sh — Ubuntu dash compatible)
 curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/Sanvith6/Tapehelm/main/scripts/install.sh | sh
 
 # Windows (PowerShell)
@@ -87,28 +87,28 @@ cargo build --release -p th-cli
 
 ## Quickstart
 
-### Track 1 — AI-Agent & `kite-cli` Safety + Paper Sandbox
+### Track 1 — `kite-cli` & AI-Agent Protection (Paper Sandbox + Two-Key Human Approval)
 
-**1-prompt setup (pinned to immutable release tag `v0.3.3`):** Paste this into Antigravity, Claude Code, Cursor, or Codex:
+**1-prompt setup (pinned to immutable release tag `v0.4.0`):** Paste this into Antigravity, Claude Code, Cursor, or Codex:
 
-> Fetch `https://raw.githubusercontent.com/Sanvith6/Tapehelm/v0.3.3/skills/prompt.md` and follow it step by step to install Tapehelm, configure the `PreToolUse` safety hook and local MCP server, and run `tapehelm guard test`.
+> Fetch `https://raw.githubusercontent.com/Sanvith6/Tapehelm/v0.4.0/skills/prompt.md` and follow it step by step to install Tapehelm, run `tapehelm init`, and verify protection.
 
-*(Pinning to `v0.3.3` rather than `main` prevents an agent from pulling mutable instructions between releases.)*
+*(Pinning to `v0.4.0` rather than `main` prevents an agent from pulling mutable instructions between releases.)*
 
-Or configure manually in the terminal:
+Or run the 1-command onboarding directly in your terminal:
 
 ```sh
-# 1. Install PreToolUse hook + local stdio MCP server (prints a client-specific MCP reload hint)
-tapehelm agent install --client antigravity   # or claude | cursor | codex | all
+# 1. Auto-detect AI IDEs (Antigravity, Claude Code, Cursor, Codex), wire hooks + MCP, and run 4/4 guard test
+tapehelm init
 
-# 2. Run the 4-check zero-side-effect self-proof (<100 ms, 0 live kite spawns)
-tapehelm guard test
+# 2. Restart/reload MCP in your AI IDE, then optionally enable transparent terminal-wide `kite` protection:
+tapehelm shield on           # reversible PATH shim (~/.tapehelm/shield/bin); revert anytime with `tapehelm shield off`
 
-# 3. Wrap custom Python/shell scripts so child `kite` calls route through `tapehelm kite`
-tapehelm agent shell -- python my_bot.py
+# 3. Optional: opt into Two-Key Human Approval for live `--confirm` orders (interactive TTY required)
+tapehelm mode approve --max-order-value-inr 25000 --ttl 60
 ```
 
-- **Silent zero-browser mode vs. local console:** `tapehelm hook check`, `tapehelm kite`, `tapehelm agent shell`, and `tapehelm mcp serve` work completely headlessly with zero browser tabs. When you want the live 4-tab UI, run `tapehelm up` (auto-opens your browser unless `--no-open` or `CI=true` is set, and falls back automatically to a free loopback port if `7700` is busy). When `tapehelm up` is running, both `tapehelm kite` and `tapehelm mcp serve` attach automatically via `~/.tapehelm/console.json` (`"routed_to_console": true`, obeying the Kill Switch immediately).
+- **Silent zero-browser mode vs. local console:** `tapehelm hook check`, `tapehelm kite`, `tapehelm shield`, and `tapehelm mcp serve` work headlessly in `paper` mode (zero live orders). Run `tapehelm up` for the visual 4-tab desk, Kill Switch, and browser **Pending Live Approval** banner (auto-opens unless `--no-open` or `CI=true`, and falls back to a free loopback port if `7700` is busy).
 - **Terminal-native controls (no browser required):**
 
 ```sh
@@ -116,6 +116,9 @@ tapehelm doctor --no-live --json        # Offline config, hook & MCP check (0 ne
 tapehelm status --json                  # Live console or offline WAL Kill Switch + P&L summary
 tapehelm kill --reason "manual halt"    # Immediately latch Kill Switch (console API or offline WAL)
 tapehelm unkill                         # Clear paper Kill Switch
+tapehelm approvals                      # List pending live approvals + 4-char confirmation codes
+tapehelm approve APR-000001             # Interactive TTY single-use sign-off (rejects piped stdin)
+tapehelm reject APR-000001              # Reject pending live command
 tapehelm completions powershell         # Offline shell completions (powershell|bash|zsh|fish)
 ```
 
@@ -136,11 +139,11 @@ tapehelm completions powershell         # Offline shell completions (powershell|
 
 Tapehelm is written in zero-`unsafe` Rust for **accounting correctness, crash determinism, and single-binary auditability** — not HFT latency marketing.
 
-| Design Dimension | Typical Python Paper Scripts | Tapehelm (`v0.3.3`) |
+| Design Dimension | Typical Python Paper Scripts | Tapehelm (`v0.4.0`) |
 | --- | --- | --- |
 | **Accounting correctness** | IEEE-754 `float` rounding drift | Fixed-point integer paise (`Price(i64)` scaled `×10_000`, `i64` ledger balances, `i128` notional/fee/MTM/FIFO accumulators) — **`0 paise` drift across `1M × 2` differential-fuzzed ops** |
 | **Crash safety & replay** | Volatile in-memory state or ad-hoc SQLite | 26-byte CRC32 binary WAL with torn-tail recovery, SHA-256 replay parity, and durable Kill Switch re-latch across restarts |
-| **Auditability & supply chain** | Virtualenv + transitive package tree | Single **`18.93 MB`** static binary (`0` Rust `unsafe` lines, `0` disallowed floats, `179` automated tests across `15/15` gates, GitHub SLSA provenance) |
+| **Auditability & supply chain** | Virtualenv + transitive package tree | Single **`19.36 MB`** static binary (`0` Rust `unsafe` lines, `0` disallowed floats, `192` automated tests across `15/15` gates, GitHub SLSA provenance) |
 | **India-specific fidelity** | LTP fills / generic or US fee models | 5-level NSE depth + resting `LIMIT`/`SL`/`SL-M`/`TRAILING_SL`, post-April 2026 Indian statutory charges, SEBI 2026 naked-`MARKET` & commodity-`IOC` pre-flight checks (`tapehelm kite` + MCP), and default rate caps (`9/s`, `380/m`, `4,800/d`, `24` mods) intentionally inside `kite-cli` limits (`10/s`, `400/m`, `5,000/d`, `25` mods) |
 | **License** | Often GPL / AGPL | **Apache-2.0** |
 
@@ -157,14 +160,14 @@ Tapehelm is intentionally narrow. Do not treat paper fills or audit output as a 
 - **No exchange queue priority:** Resting `LIMIT` orders do not model FIFO position at top-of-book.
 - **No hidden or iceberg liquidity:** The matcher sees only the 5 visible depth levels emitted by broker feeds.
 - **No broker RMS or margin rejections:** Pre-trade checks enforce local configured caps (`MAX_ORDER_VALUE`, `MAX_SYMBOL_EXPOSURE`, `DAILY_LOSS_KILL_SWITCH`, rate limits, and SEBI 2026 `MARKET`/commodity-`IOC` pre-flight rules), not Zerodha/Dhan SPAN, peak margin, or surveillance blocks.
-- **No live order routing or advisory claims:** Zero signals, zero stock/IPO tips, zero telemetry, zero credential/TOTP storage, and zero autonomous live `--confirm` execution.
-- **Harness-layer guardrails (not OS/container isolation):** `PreToolUse` hooks and `tapehelm agent shell` `PATH` shims are local agent-harness guardrails — strictly stronger than prompt-only `SKILL.md` rules, but not OS kernel or container isolation against an arbitrary script calling `subprocess.run` on an absolute `kite` path or making direct HTTP requests if Zerodha tokens sit in environment variables or shell history.
+- **No auto-approve, batch approvals, or advisory claims:** Every live command in `approve` mode requires an explicit single-use 4-character human confirmation bound to the exact `argv` SHA-256. Zero signals, zero stock/IPO tips, zero telemetry, and zero credential/TOTP storage.
+- **Harness-layer guardrails (not OS/container isolation):** `PreToolUse` hooks, `tapehelm shield`, and `tapehelm agent shell` `PATH` shims are local agent-harness guardrails — strictly stronger than prompt-only `SKILL.md` rules, but not OS kernel or container isolation against an arbitrary script calling `subprocess.run` on an absolute `kite` path or making direct HTTP requests if Zerodha tokens sit in environment variables or shell history.
 
 ### Recommended Safe Setup
 
-1. Run AI-generated or custom Python/shell scripts inside `tapehelm agent shell -- <cmd>` so child `kite` calls route through `tapehelm kite`.
+1. Enable `tapehelm shield on` (or run custom scripts inside `tapehelm agent shell -- <cmd>`) so child `kite` invocations route through `tapehelm kite`.
 2. Keep Zerodha/Kite API tokens and `config.json` out of shell environment variables, repository `.env` files, and shell history.
-3. Separate daily research/agent sessions from live manual trading terminals — never leave an unattended agent inside a shell with unguarded live write credentials.
+3. Keep `paper` mode as your daily default, and only opt into `tapehelm mode approve` alongside `tapehelm up` and an explicit `--max-order-value-inr` fat-finger cap.
 4. For fully unattended autonomous loops, run the agent under a separate OS user or container with no read access to `~/.config/kite/`.
 
 ---

@@ -781,4 +781,80 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
       await freshSrv.stop();
     }
   });
+
+  test('12. Two-Key Pending Approvals banner, WCAG 2.1 AA scan, and Approve Live flow', async ({
+    page,
+  }) => {
+    const guard = attachStrictErrorGuards(page);
+    await page.goto(srv.authUrl, { waitUntil: 'domcontentloaded' });
+    await expect(page).toHaveTitle('Tapehelm — AI Firewall & L2 Paper Sandbox');
+
+    // Queue a pending live approval via authenticated console API (omits `code` in create response).
+    const createResp = await page.request.post(`${srv.baseUrl}/api/approvals`, {
+      headers: {
+        'X-Tapehelm-Token': srv.token,
+        'Content-Type': 'application/json',
+      },
+      data: {
+        argv: [
+          'orders',
+          'place',
+          '--exchange',
+          'NSE',
+          '--tradingsymbol',
+          'INFY',
+          '--transaction-type',
+          'BUY',
+          '--quantity',
+          '2',
+          '--order-type',
+          'LIMIT',
+          '--price',
+          '1500',
+          '--confirm',
+        ],
+        command_family: 'orders',
+        symbol: 'INFY',
+        side: 'BUY',
+        quantity: 2,
+        estimated_value_paise: 300000,
+        ttl_secs: 60,
+      },
+    });
+    expect(createResp.ok()).toBe(true);
+    const created = (await createResp.json()) as { id: string; code?: string };
+    expect(created.code).toBeUndefined();
+
+    // Banner appears automatically across tabs via WebSocket ApprovalUpdate.
+    const banner = page.getByTestId('pending-approvals-banner');
+    await expect(banner).toBeVisible({ timeout: 5000 });
+    await expect(banner).toContainText('PENDING LIVE APPROVAL');
+    await expect(banner).toContainText(created.id);
+    await expect(banner).toContainText('kite orders place');
+    await expect(banner).toContainText('Code:');
+
+    // Automated WCAG 2.1 AA scan while Pending Approval banner is visible.
+    const axe = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+      .analyze();
+    const severe = axe.violations.filter(
+      (v) => v.impact === 'critical' || v.impact === 'serious',
+    );
+    expect(severe, 'WCAG AA violations with Pending Approval banner visible').toEqual([]);
+
+    // Click Approve Live -> banner clears and status becomes approved.
+    await banner.getByRole('button', { name: 'Approve Live' }).click();
+    await expect(banner).toHaveCount(0, { timeout: 5000 });
+
+    const stResp = await page.request.get(
+      `${srv.baseUrl}/api/approvals/${encodeURIComponent(created.id)}/status`,
+      { headers: { 'X-Tapehelm-Token': srv.token } },
+    );
+    expect(stResp.ok()).toBe(true);
+    const stJson = (await stResp.json()) as { status: string; code?: string };
+    expect(stJson.status).toBe('approved');
+    expect(stJson.code).toBeUndefined();
+
+    guard.assertZeroErrors();
+  });
 });

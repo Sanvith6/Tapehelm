@@ -1,6 +1,6 @@
 # Tapehelm — Advanced Workflows & Power-User Reference
 
-This guide covers power-user and infrastructure workflows that live outside the core front-door quickstarts in [`README.md`](../README.md). Every command and flag below matches `tapehelm v0.3.3`.
+This guide covers power-user and infrastructure workflows that live outside the core front-door quickstarts in [`README.md`](../README.md). Every command and flag below matches `tapehelm v0.4.0`.
 
 ---
 

@@ -958,13 +958,21 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
         let hooks_formatted =
             serde_json::to_string_pretty(&updated_hooks).map_err(|e| e.to_string())?;
 
-        // Antigravity Desktop loads MCP servers reliably from global `~/.gemini/config/mcp_config.json`.
-        // Also write workspace `.agents/mcp_config.json` only when `--workspace-mcp` is passed.
+        // Antigravity Desktop loads MCP servers from `~/.gemini/config/mcp_config.json` (Windows/macOS)
+        // and on Linux/newer builds may also use `~/.gemini/antigravity/mcp_config.json`.
+        // Sync both when `~/.gemini/antigravity` exists so restarting Antigravity works on first try.
         let mut mcp_targets = vec![global_ag_dir.join("mcp_config.json")];
+        let alt_ag_dir = home.join(".gemini").join("antigravity");
+        if alt_ag_dir.is_dir() {
+            let alt_mcp = alt_ag_dir.join("mcp_config.json");
+            if !mcp_targets.contains(&alt_mcp) {
+                mcp_targets.push(alt_mcp);
+            }
+        }
         if workspace_mcp {
             if let Some(ref ws_dir) = ws_ag_dir {
                 let ws_mcp = ws_dir.join("mcp_config.json");
-                if ws_mcp != mcp_targets[0] {
+                if !mcp_targets.contains(&ws_mcp) {
                     mcp_targets.push(ws_mcp);
                 }
             }
@@ -990,6 +998,15 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
             std::fs::create_dir_all(&hooks_dir).map_err(|e| e.to_string())?;
             std::fs::write(&hooks_path, format!("{hooks_formatted}\n"))
                 .map_err(|e| format!("failed to write {}: {e}", hooks_path.display()))?;
+            if use_global_hooks && alt_ag_dir.is_dir() {
+                let alt_hooks_path = alt_ag_dir.join("hooks.json");
+                let existing_alt_hooks = std::fs::read_to_string(&alt_hooks_path).unwrap_or_default();
+                if let Ok(updated_alt) = merge_antigravity_hooks(&existing_alt_hooks, &exe_path, uninstall) {
+                    if let Ok(fmt_alt) = serde_json::to_string_pretty(&updated_alt) {
+                        let _ = std::fs::write(&alt_hooks_path, format!("{fmt_alt}\n"));
+                    }
+                }
+            }
             if uninstall {
                 println!("removed Tapehelm Antigravity hook from {}", hooks_path.display());
             } else {
@@ -1244,6 +1261,23 @@ pub fn merge_cursor_hooks(existing_json: &str, uninstall: bool) -> Result<Value,
 
 /// Entrypoint for `tapehelm kite <ARGS...>` transparent sandbox proxy.
 pub fn cmd_kite_proxy(args: &[String]) -> ExitCode {
+    // Hard recursion guard: prevents fork loops if a PATH shim ever re-invokes `tapehelm kite`.
+    if std::env::var("TAPEHELM_SHIELD_DEPTH")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty() && v.trim() != "0")
+    {
+        let out = json!({
+            "paper": false,
+            "intercepted_by": "tapehelm",
+            "verdict": "BLOCKED",
+            "rule": "SHIELD_RECURSION_BLOCKED",
+            "reason": "Detected recursive tapehelm kite invocation via PATH shim; aborting to prevent fork loop.",
+            "real_kite_spawns": 0
+        });
+        println!("{out}");
+        return ExitCode::from(2);
+    }
+
     if args.is_empty() {
         eprintln!("error: missing kite subcommand (try `tapehelm kite doctor`)");
         return ExitCode::from(2);
@@ -1262,6 +1296,7 @@ pub fn cmd_kite_proxy(args: &[String]) -> ExitCode {
     let bin = kite.bin_path().clone();
     match Command::new(&bin)
         .args(args)
+        .env("TAPEHELM_SHIELD_DEPTH", "1")
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -1285,15 +1320,449 @@ pub fn cmd_kite_proxy(args: &[String]) -> ExitCode {
     }
 }
 
-/// Intercepts any mutating `kite` command OR any `--confirm` flag and executes strictly
-/// against Tapehelm's local RiskKernel + L2 paper matcher + WAL (NEVER spawns real `kite`).
+/// Intercepts any mutating `kite` command OR any `--confirm` flag.
+/// - In `GuardMode::Paper` (default): executes strictly against Tapehelm's local RiskKernel + L2 paper matcher + WAL (0 live spawns).
+/// - In `GuardMode::Approve`: runs pre-queue SEBI/Kill-Switch/fat-finger checks, queues a single-use Two-Key Human Approval
+///   on the running console, waits for human sign-off, atomically claims the approval, and ONLY then spawns real `kite`.
 fn handle_intercepted_kite_write(args: &[String]) -> ExitCode {
+    let guard_cfg = th_risk::load_guard_mode();
+    if guard_cfg.mode == th_risk::GuardMode::Approve {
+        return handle_approve_mode_kite_write(args, &guard_cfg);
+    }
     let wh_dir = Warehouse::default_path();
     let _ = std::fs::create_dir_all(&wh_dir);
     let wal_path = wh_dir.join("kite_proxy.wal");
     let out = simulate_intercepted_kite_write_with_wal(args, Some(&wal_path), true);
     println!("{out}");
     ExitCode::SUCCESS
+}
+
+fn emit_approve_blocked(rule: &str, reason: &str, id: Option<&str>) -> ExitCode {
+    let mut obj = Map::new();
+    obj.insert("paper".to_owned(), Value::Bool(false));
+    obj.insert("intercepted_by".to_owned(), Value::String("tapehelm".to_owned()));
+    obj.insert("verdict".to_owned(), Value::String("BLOCKED".to_owned()));
+    obj.insert("rule".to_owned(), Value::String(rule.to_owned()));
+    obj.insert("reason".to_owned(), Value::String(reason.to_owned()));
+    obj.insert("real_kite_spawns".to_owned(), Value::Number(0.into()));
+    if let Some(aid) = id {
+        obj.insert("approval_id".to_owned(), Value::String(aid.to_owned()));
+    }
+    println!("{}", Value::Object(obj));
+    ExitCode::from(2)
+}
+
+fn lookup_console_quote_paise(paper: &Value, symbol: &str, exchange: &str) -> Option<i64> {
+    let sym_upper = symbol.trim().to_ascii_uppercase();
+    let exch_upper = exchange.trim().to_ascii_uppercase();
+    let mut target_token: Option<u64> = paper
+        .get("symbol_tokens")
+        .and_then(Value::as_object)
+        .and_then(|m| {
+            m.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&sym_upper))
+                .and_then(|(_, v)| v.as_u64())
+        });
+    if target_token.is_none() {
+        target_token = paper
+            .get("token_to_symbol")
+            .and_then(Value::as_object)
+            .and_then(|m| {
+                m.iter()
+                    .find(|(_, meta)| {
+                        let s = meta.get("symbol").and_then(Value::as_str).unwrap_or("");
+                        let e = meta.get("exchange").and_then(Value::as_str).unwrap_or("");
+                        s.eq_ignore_ascii_case(&sym_upper) && e.eq_ignore_ascii_case(&exch_upper)
+                    })
+                    .and_then(|(tok_str, _)| tok_str.parse::<u64>().ok())
+            });
+    }
+    let ticks = paper.get("ticks").and_then(Value::as_array)?;
+    let tick = if let Some(tok) = target_token {
+        ticks
+            .iter()
+            .find(|t| t.get("instrument_token").and_then(Value::as_u64) == Some(tok))
+    } else {
+        None
+    }?;
+    let ltp_e4 = tick.get("last_price").and_then(Value::as_i64)?;
+    if ltp_e4 <= 0 {
+        return None;
+    }
+    Some(ltp_e4.saturating_add(50) / 100)
+}
+
+fn handle_approve_mode_kite_write(
+    args: &[String],
+    guard_cfg: &th_risk::GuardModeConfig,
+) -> ExitCode {
+    // Parse flags & positionals without mutating `args` (exact `args` will be hashed & executed).
+    let mut flags: Map<String, Value> = Map::new();
+    let mut pos: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        let low = tok.to_ascii_lowercase();
+        if low == "--confirm" || low.starts_with("--confirm=") || matches!(low.as_str(), "--json" | "--dry-run" | "--no-color") {
+            i += 1;
+            continue;
+        }
+        if tok.starts_with("--") {
+            let key = low.trim_start_matches("--");
+            if let Some((k, v)) = key.split_once('=') {
+                flags.insert(k.to_owned(), Value::String(v.to_owned()));
+                i += 1;
+            } else if let Some(val) = args.get(i + 1) {
+                flags.insert(key.to_owned(), Value::String(val.clone()));
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        pos.push(low);
+        i += 1;
+    }
+
+    let first = pos.first().map(String::as_str).unwrap_or("other");
+    let second = pos.get(1).map(String::as_str).unwrap_or("");
+    let command_family = first.to_owned();
+
+    // Never allow `kite auth logout` even in Approve mode.
+    if first == "auth" && second == "logout" {
+        return emit_approve_blocked(
+            "AUTH_LOGOUT_BLOCKED",
+            "Blocked `kite auth logout`: user must sign out manually in their own terminal.",
+            None,
+        );
+    }
+
+    let symbol_opt = flags
+        .get("tradingsymbol")
+        .or_else(|| flags.get("symbol"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+    let exchange = flags
+        .get("exchange")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_else(|| "NSE".to_owned());
+    let side_opt = flags
+        .get("transaction-type")
+        .or_else(|| flags.get("side"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+    let qty_opt = flags
+        .get("quantity")
+        .or_else(|| flags.get("qty"))
+        .and_then(Value::as_str)
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&q| q > 0);
+    let order_type = flags
+        .get("order-type")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_else(|| {
+            if flags.contains_key("price") {
+                "LIMIT".to_owned()
+            } else {
+                "MARKET".to_owned()
+            }
+        });
+    let validity = flags
+        .get("validity")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_uppercase());
+    let market_protection = flags
+        .get("market-protection")
+        .and_then(Value::as_str)
+        .and_then(parse_market_protection);
+
+    // 1. Pre-Queue SEBI 2026 checks (BEFORE contacting /api/approvals).
+    if first == "orders" && second == "place" {
+        if let Some(GuardDecision::Block { rule, reason }) = th_risk::check_sebi_algo_preflight(
+            true,
+            &exchange,
+            &order_type,
+            validity.as_deref(),
+            market_protection,
+        ) {
+            return emit_approve_blocked(rule, &reason, None);
+        }
+    }
+
+    // 2. Console availability check (fail-closed if no console is running).
+    let Some((base_url, token)) = resolve_telemetry_target(None) else {
+        return emit_approve_blocked(
+            "APPROVAL_CONSOLE_OFFLINE",
+            "Two-Key Approval requires 'tapehelm up' for Kill Switch, WAL audit, and out-of-band confirmation. No live order was sent.",
+            None,
+        );
+    };
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_millis(500))
+        .timeout(Duration::from_millis(3_000))
+        .build()
+    else {
+        return emit_approve_blocked(
+            "APPROVAL_CONSOLE_OFFLINE",
+            "Failed to initialize local HTTP client for console approval.",
+            None,
+        );
+    };
+
+    let paper_val = match client
+        .get(format!("{base_url}/api/paper"))
+        .header("X-Tapehelm-Token", &token)
+        .send()
+    {
+        Ok(r) if r.status().is_success() => match r.json::<Value>() {
+            Ok(v) => v,
+            Err(_) => {
+                return emit_approve_blocked(
+                    "APPROVAL_CONSOLE_OFFLINE",
+                    "Two-Key Approval requires 'tapehelm up' for Kill Switch, WAL audit, and out-of-band confirmation. No live order was sent.",
+                    None,
+                );
+            }
+        },
+        _ => {
+            return emit_approve_blocked(
+                "APPROVAL_CONSOLE_OFFLINE",
+                "Two-Key Approval requires 'tapehelm up' for Kill Switch, WAL audit, and out-of-band confirmation. No live order was sent.",
+                None,
+            );
+        }
+    };
+
+    // 3. Kill Switch pre-check BEFORE queueing.
+    if paper_val
+        .get("kill_switch_tripped")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return emit_approve_blocked(
+            "KILL_SWITCH_LATCHED",
+            "Console Kill Switch is latched. No live approval queued and no order sent.",
+            None,
+        );
+    }
+
+    // 4. Fat-Finger Cap (strict integer paise — zero floats).
+    let is_order_mutation = matches!(
+        (first, second),
+        ("orders", "place" | "modify") | ("gtt", "place" | "create" | "modify")
+    );
+    let cli_price_paise = flags
+        .get("price")
+        .or_else(|| flags.get("trigger-price"))
+        .and_then(Value::as_str)
+        .and_then(|s| th_core::Price::from_decimal_str(s).ok())
+        .map(|p| p.raw().saturating_add(50) / 100)
+        .filter(|&p| p > 0);
+    let effective_price_paise = cli_price_paise.or_else(|| {
+        symbol_opt
+            .as_deref()
+            .and_then(|sym| lookup_console_quote_paise(&paper_val, sym, &exchange))
+    });
+    let estimated_value_paise = match (qty_opt, effective_price_paise) {
+        (Some(q), Some(px_paise)) => i128::from(q)
+            .checked_mul(i128::from(px_paise))
+            .and_then(|v| i64::try_from(v).ok()),
+        _ => None,
+    };
+
+    if let Some(cap_paise) = guard_cfg.max_order_value_paise {
+        if is_order_mutation {
+            let Some(est_paise) = estimated_value_paise else {
+                return emit_approve_blocked(
+                    "ORDER_VALUE_UNKNOWN_BLOCKED",
+                    "Fat-finger cap is active, but order quantity/price could not be determined. Pass --price or stream live L2 quotes first.",
+                    None,
+                );
+            };
+            if i128::from(est_paise) > i128::from(cap_paise) {
+                return emit_approve_blocked(
+                    "MAX_ORDER_VALUE_EXCEEDED",
+                    &format!(
+                        "Estimated order value ({} paise) exceeds max_order_value_paise ({} paise).",
+                        est_paise, cap_paise
+                    ),
+                    None,
+                );
+            }
+        }
+    }
+
+    // 5. Queue pending approval on console (`POST /api/approvals` omits `code`).
+    let payload_sha256 = th_server::canonical_argv_sha256(args);
+    let create_body = json!({
+        "argv": args,
+        "command_family": command_family,
+        "symbol": symbol_opt,
+        "side": side_opt,
+        "quantity": qty_opt,
+        "estimated_value_paise": estimated_value_paise,
+        "ttl_secs": guard_cfg.approval_ttl_secs
+    });
+    let create_resp = match client
+        .post(format!("{base_url}/api/approvals"))
+        .header("X-Tapehelm-Token", &token)
+        .json(&create_body)
+        .send()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return emit_approve_blocked(
+                "APPROVAL_CONSOLE_OFFLINE",
+                &format!("Failed to queue approval on console: {e}"),
+                None,
+            );
+        }
+    };
+    let create_status = create_resp.status();
+    let create_val: Value = create_resp.json().unwrap_or_else(|_| json!({}));
+    if !create_status.is_success() {
+        let err_code = create_val
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("APPROVAL_QUEUE_FAILED");
+        let err_msg = create_val
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Console rejected approval queue request.");
+        return emit_approve_blocked(err_code, err_msg, None);
+    }
+
+    let approval_id = create_val
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let expires_at_ms = create_val
+        .get("expires_at_epoch_ms")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if approval_id.is_empty() {
+        return emit_approve_blocked(
+            "APPROVAL_QUEUE_FAILED",
+            "Console returned empty approval ID.",
+            None,
+        );
+    }
+
+    eprintln!(
+        "[Tapehelm] Pending human approval {approval_id} (expires in {}s). Approve in browser ({base_url}) or interactive terminal: tapehelm approve {approval_id}",
+        guard_cfg.approval_ttl_secs
+    );
+
+    // 6. Poll `GET /api/approvals/:id/status` until Approved / Rejected / Expired.
+    let status_url = format!("{base_url}/api/approvals/{approval_id}/status");
+    loop {
+        let now_ms = th_risk::guard_mode::now_epoch_ms();
+        if expires_at_ms > 0 && now_ms > expires_at_ms.saturating_add(2_000) {
+            return emit_approve_blocked(
+                "APPROVAL_EXPIRED",
+                "Approval TTL expired before human confirmation.",
+                Some(&approval_id),
+            );
+        }
+        if let Ok(resp) = client
+            .get(&status_url)
+            .header("X-Tapehelm-Token", &token)
+            .send()
+        {
+            if let Ok(sv) = resp.json::<Value>() {
+                match sv.get("status").and_then(Value::as_str) {
+                    Some("approved") => break,
+                    Some("rejected") => {
+                        let rsn = sv
+                            .get("reject_reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Human operator rejected the approval request.");
+                        return emit_approve_blocked("HUMAN_REJECTED", rsn, Some(&approval_id));
+                    }
+                    Some("expired") => {
+                        return emit_approve_blocked(
+                            "APPROVAL_EXPIRED",
+                            "Approval TTL expired before human confirmation.",
+                            Some(&approval_id),
+                        );
+                    }
+                    Some("pending") => {}
+                    Some(other) => {
+                        return emit_approve_blocked(
+                            "APPROVAL_INVALID_STATE",
+                            &format!("Unexpected approval status '{other}'."),
+                            Some(&approval_id),
+                        );
+                    }
+                    None => {}
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // 7. Atomic single-use claim verifying canonical SHA-256 + active Kill Switch.
+    let claim_resp = match client
+        .post(format!("{base_url}/api/approvals/{approval_id}/claim"))
+        .header("X-Tapehelm-Token", &token)
+        .json(&json!({ "payload_sha256": payload_sha256 }))
+        .send()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return emit_approve_blocked(
+                "APPROVAL_CLAIM_FAILED",
+                &format!("Failed to claim approval before execution: {e}"),
+                Some(&approval_id),
+            );
+        }
+    };
+    if !claim_resp.status().is_success() {
+        let cv: Value = claim_resp.json().unwrap_or_else(|_| json!({}));
+        let err_code = cv
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("APPROVAL_CLAIM_FAILED");
+        let err_msg = cv
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Approval claim failed.");
+        return emit_approve_blocked(err_code, err_msg, Some(&approval_id));
+    }
+
+    // 8. ONLY after atomic claim succeeds: spawn real `kite` directly via tokenized `args` (zero shell).
+    let kite = KiteAdapter::from_env(ExecutionMode::ReadOnly);
+    let bin = kite.bin_path().clone();
+    let (success, exit_code) = match Command::new(&bin)
+        .args(args)
+        .env("TAPEHELM_SHIELD_DEPTH", "1")
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+    {
+        Ok(st) => {
+            let code = st.code().unwrap_or(1);
+            (st.success(), code)
+        }
+        Err(err) => {
+            eprintln!("error: failed to execute kite binary '{}': {err}", bin.display());
+            (false, 1)
+        }
+    };
+
+    let _ = client
+        .post(format!("{base_url}/api/approvals/{approval_id}/complete"))
+        .header("X-Tapehelm-Token", &token)
+        .json(&json!({ "success": success, "exit_code": exit_code }))
+        .send();
+
+    u8::try_from(exit_code).map_or_else(|_| ExitCode::from(1), ExitCode::from)
 }
 
 /// Core reusable in-process paper L2 interception helper (zero real `kite` spawns).

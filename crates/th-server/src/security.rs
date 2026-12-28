@@ -134,7 +134,8 @@ pub fn check_daemon_host_and_origin(
     Ok(())
 }
 
-/// Extracts and validates the session token from `Authorization: Bearer <token>` or `?token=<token>`.
+/// Extracts and validates the session token from `Authorization: Bearer <token>`,
+/// `X-Tapehelm-Token: <token>`, or `?token=<token>`.
 #[must_use]
 pub fn is_authorized(headers: &HeaderMap, query: Option<&str>, expected_token: &str) -> bool {
     if let Some(auth) = headers
@@ -145,6 +146,15 @@ pub fn is_authorized(headers: &HeaderMap, query: Option<&str>, expected_token: &
             if constant_time_eq(supplied.as_bytes(), expected_token.as_bytes()) {
                 return true;
             }
+        }
+    }
+    if let Some(xtok) = headers
+        .get("x-tapehelm-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        if constant_time_eq(xtok.as_bytes(), expected_token.as_bytes()) {
+            return true;
         }
     }
     if let Some(q) = query {

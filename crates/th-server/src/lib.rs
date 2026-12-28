@@ -1,10 +1,16 @@
 //! `th-server`: Localhost-only authenticated Axum server embedding the Tapehelm console
 //! and headless AEAD RPC router for split VPS/desktop operation.
 
+pub mod approvals;
 pub mod routes;
 pub mod rpc;
 pub mod security;
 pub mod state;
+
+pub use approvals::{
+    canonical_argv_sha256, ApprovalError, ApprovalQueue, ApprovalStatus, PendingApproval,
+    QueueApprovalParams,
+};
 
 pub use routes::{build_router, build_router_with_compat};
 pub use rpc::{

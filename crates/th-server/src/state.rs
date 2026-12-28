@@ -311,6 +311,8 @@ pub struct EngineState {
     pub recent_fills: VecDeque<PaperFillRecord>,
     /// Bounded recent risk verdicts (newest first).
     pub risk_feed: VecDeque<RiskFeedEvent>,
+    /// Bounded two-key human approval queue for `GuardMode::Approve`.
+    pub approvals: crate::approvals::ApprovalQueue,
     /// Bounded nanosecond dispatch latency ring buffer.
     pub latencies_ns: VecDeque<u64>,
     /// Cached option-chain GEX report.
@@ -419,6 +421,7 @@ impl EngineState {
             cancelled_orders: VecDeque::new(),
             recent_fills: VecDeque::new(),
             risk_feed: VecDeque::new(),
+            approvals: crate::approvals::ApprovalQueue::new(),
             latencies_ns: VecDeque::new(),
             cached_gex: None,
             cached_audit: None,
@@ -1126,6 +1129,20 @@ impl EngineState {
             "note": clean_note,
             "latency_ns": latency_ns
         }))
+    }
+
+    /// Appends a durable WAL `SessionMarker` for a two-key approval lifecycle transition.
+    pub fn record_approval_wal_marker(
+        &mut self,
+        transition: &str,
+        id: &str,
+        detail: &str,
+    ) {
+        let ts_ns = self.clock.now_ns();
+        let clean_detail = sanitize_latch_reason(detail);
+        let note = format!("APPROVAL:{transition}|id={id}|detail={clean_detail}");
+        let _ = self.wal.append_at(ts_ns, &Event::SessionMarker { note });
+        let _ = self.wal.flush_and_sync();
     }
 
     /// Computes and caches the option-chain GEX report for `self.underlying`.

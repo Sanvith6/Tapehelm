@@ -1,5 +1,5 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 
 REPO="${TAPEHELM_REPO:-Sanvith6/Tapehelm}"
 VERSION="${TAPEHELM_VERSION:-latest}"
@@ -18,14 +18,18 @@ case "${OS}:${ARCH}" in
     ;;
 esac
 
-if [[ "${VERSION}" == "latest" ]]; then
-  TAG="$(curl --proto '=https' --tlsv1.2 -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)"
+if [ "${VERSION}" = "latest" ]; then
+  RELEASE_JSON="$(curl --proto '=https' --tlsv1.2 -fsSL "https://api.github.com/repos/${REPO}/releases/latest")" || {
+    echo "error: failed to fetch latest release metadata for ${REPO}" >&2
+    exit 1
+  }
+  TAG="$(printf '%s\n' "${RELEASE_JSON}" | sed -n 's/.*"tag_name" *: *"\([^"]*\)".*/\1/p' | head -n 1)"
 else
   TAG="${VERSION}"
 fi
 
-if [[ -z "${TAG}" ]]; then
-  echo "error: failed to resolve release tag for ${REPO}" >&2
+if [ -z "${TAG}" ] || [ "${TAG}" = "latest" ]; then
+  echo "error: failed to resolve release tag for ${REPO} (got '${TAG}')" >&2
   exit 1
 fi
 
@@ -38,8 +42,8 @@ echo "Downloading ${ARCHIVE} from ${REPO}..."
 curl --proto '=https' --tlsv1.2 -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
 curl --proto '=https' --tlsv1.2 -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
 
-EXPECTED_SHA="$(grep " ${ARCHIVE}\$" "${TMP_DIR}/SHA256SUMS.txt" | awk '{print $1}')"
-if [[ -z "${EXPECTED_SHA}" ]]; then
+EXPECTED_SHA="$(grep " ${ARCHIVE}\$" "${TMP_DIR}/SHA256SUMS.txt" | awk '{print $1}' | head -n 1)"
+if [ -z "${EXPECTED_SHA}" ]; then
   echo "error: checksum entry not found for ${ARCHIVE}" >&2
   exit 1
 fi
@@ -53,7 +57,7 @@ else
   exit 1
 fi
 
-if [[ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]]; then
+if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
   echo "error: SHA256 mismatch! expected=${EXPECTED_SHA} actual=${ACTUAL_SHA}" >&2
   exit 1
 fi
@@ -63,4 +67,11 @@ tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
 install -m 0755 "${TMP_DIR}/tapehelm-${TAG}-${TARGET}/tapehelm" "${INSTALL_DIR}/tapehelm"
 
 echo "Installed ${INSTALL_DIR}/tapehelm"
+case ":${PATH}:" in
+  *":${INSTALL_DIR}:"*) ;;
+  *)
+    echo "Add ${INSTALL_DIR} to your PATH (for Ubuntu/Debian login shells, add to ~/.profile and ~/.bashrc):"
+    echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+    ;;
+esac
 "${INSTALL_DIR}/tapehelm" --help | head -n 1 || true

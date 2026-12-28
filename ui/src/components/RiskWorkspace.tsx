@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
-import type { RiskFeedResponse } from '../types';
+import type { PendingApprovalItem, RiskFeedResponse } from '../types';
 import { formatKillSwitchBanner, formatLatencyNs, groupIndianInteger } from './Formatters';
 import {
   IconCheck,
@@ -13,6 +13,10 @@ import {
 interface RiskWorkspaceProps {
   risk: RiskFeedResponse | null;
   mode: string;
+  approvals: PendingApprovalItem[];
+  decidingApprovalId: string | null;
+  onApprovePending: (id: string, code: string) => Promise<void>;
+  onRejectPending: (id: string) => Promise<void>;
   onTriggerKillSwitch: () => Promise<void>;
   onFireTestOrder: () => Promise<void>;
 }
@@ -60,6 +64,10 @@ function sourceBadgeMeta(raw?: string): { label: string; className: string } {
 export function RiskWorkspace({
   risk,
   mode,
+  approvals,
+  decidingApprovalId,
+  onApprovePending,
+  onRejectPending,
   onTriggerKillSwitch,
   onFireTestOrder,
 }: RiskWorkspaceProps) {
@@ -163,6 +171,88 @@ export function RiskWorkspace({
 
   return (
     <div id="panel-risk" role="tabpanel" aria-labelledby="tab-risk" className="flex flex-col gap-3">
+      {approvals.length > 0 && (
+        <div className="th-panel p-4 flex flex-col gap-2.5" data-testid="risk-approvals-panel">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-[13px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+              Two-Key Live Approvals ({approvals.filter((a) => a.status === 'pending').length} pending)
+            </div>
+            <span className="text-[11px] font-mono" style={{ color: 'var(--text-muted)' }}>
+              Single-use SHA-256 bound
+            </span>
+          </div>
+          <div className="flex flex-col gap-2">
+            {approvals.slice(0, 10).map((item) => {
+              const isPending = item.status === 'pending';
+              const busy = decidingApprovalId === item.id;
+              return (
+                <div
+                  key={item.id}
+                  className="p-2.5 rounded border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+                  style={{
+                    borderColor: isPending ? 'var(--ask-border)' : 'var(--border-subtle)',
+                    background: 'var(--bg-elevated)',
+                  }}
+                >
+                  <div className="flex flex-col gap-0.5 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                      <span className="font-mono font-semibold" style={{ color: 'var(--text-primary)' }}>
+                        {item.id}
+                      </span>
+                      <span className="th-badge th-badge-mono">{item.command_family}</span>
+                      <span className="th-badge">{item.status.toUpperCase()}</span>
+                      {isPending && item.code && (
+                        <span className="font-mono" style={{ color: 'var(--text-primary)' }}>
+                          Code: {item.code}
+                        </span>
+                      )}
+                      {isPending && (
+                        <span className="font-mono" style={{ color: 'var(--text-muted)' }}>
+                          {item.remaining_ttl_secs}s left
+                        </span>
+                      )}
+                    </div>
+                    <code className="text-[11px] font-mono break-all" style={{ color: 'var(--text-secondary)' }}>
+                      kite {item.argv.join(' ')}
+                    </code>
+                  </div>
+                  {isPending && (
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={busy || !item.code}
+                        onClick={() => item.code && void onApprovePending(item.id, item.code)}
+                        className="th-btn text-[11px] font-semibold"
+                        style={{
+                          background: 'var(--bid-fill)',
+                          borderColor: 'var(--bid-border)',
+                          color: 'var(--bid-fg)',
+                        }}
+                      >
+                        Approve Live
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void onRejectPending(item.id)}
+                        className="th-btn text-[11px] font-semibold"
+                        style={{
+                          background: 'var(--ask-fill)',
+                          borderColor: 'var(--ask-border)',
+                          color: 'var(--ask-fg)',
+                        }}
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Firewall Status Banner + Latency KPI Cards */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
         <div
