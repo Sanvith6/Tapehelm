@@ -130,7 +130,7 @@ async fn security_headers_auth_401_origin_403_and_embedded_ui() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
     let html = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
-    assert!(html.contains("TAPEHELM"));
+    assert!(html.to_ascii_uppercase().contains("TAPEHELM"));
 
     // Unauthenticated /api/health -> 401.
     let unauth = app

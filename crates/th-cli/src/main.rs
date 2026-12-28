@@ -182,8 +182,8 @@ fn print_usage() {
            tapehelm daemon [--bind 127.0.0.1:7700] [--broker kite|dhan] [--mode paper-only|read-only] [--tls-cert <pem> --tls-key <pem>] [--allow-insecure-http] [--compat openalgo-v1] [--compat-apikey <key>] [--demo-replay] [--wal <path>]\n\
            tapehelm connect --remote <url> --token <hex> [--port 7701] [--mirror-wal <path>] [--read-only]\n\
            tapehelm watch [--config <path>] [--broker kite|dhan] [--max-daily-loss <inr>] [--max-qty-jump <pct>] [--poll-secs <n>] [--webhook <https-url>] [--flip-alert <UNDERLYING>] [--wal <path>] [--once] [--json]\n\
-           tapehelm hook check [--command <CMD>] [--console-url <URL>]\n\
-           tapehelm agent install [--target claude|cursor|all] [--dry-run] [--uninstall]\n\
+           tapehelm hook check [--command <CMD>] [--console-url <URL>] [--format <auto|claude|cursor|antigravity>] [--claude-hook]\n\
+           tapehelm agent install [--client claude|cursor|codex|antigravity|all] [--global] [--dry-run] [--uninstall]\n\
            tapehelm kite <ARGS...>\n\
            tapehelm guard test [--json] | --exec -- <CMD...>\n\
            tapehelm completions <bash|zsh|fish|powershell>\n\
@@ -253,11 +253,12 @@ fn print_subcommand_usage(sub: &str) -> bool {
              Runs the fail-closed stdio JSON-RPC 2.0 MCP server or prints client config snippets.\n"
         }
         "hook" => {
-            "Usage: tapehelm hook check [--command <CMD>] [--console-url <URL>]\n\
-             PreToolUse safety hook blocking direct live kite mutations, --confirm, and credential reads (exit 2).\n"
+            "Usage: tapehelm hook check [--command <CMD>] [--console-url <URL>] [--format <auto|claude|cursor|antigravity>] [--claude-hook]\n\
+             PreToolUse safety hook blocking direct live kite mutations, --confirm, and credential reads.\n\
+             Direct CLI/Cursor/Codex exits 2 on block; --format antigravity always exits 0 with {\"decision\":\"allow\"|\"deny\"} JSON.\n"
         }
         "agent" => {
-            "Usage: tapehelm agent install [--target claude|cursor|all] [--dry-run] [--uninstall] [--home <DIR>]\n\
+            "Usage: tapehelm agent install [--client|--target claude|cursor|codex|antigravity|all] [--global] [--workspace <DIR>] [--dry-run] [--uninstall] [--home <DIR>]\n\
              Safely merges Tapehelm's PreToolUse hook and SKILL.md without clobbering existing settings.\n"
         }
         "kite" => {
@@ -910,9 +911,13 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
             println!("{s}");
             Ok(())
         }
-        Some("serve") => {
+        None | Some("serve") => {
             let mut mode = ExecutionMode::PaperOnly;
-            let mut i = 1;
+            let mut i = if args.first().map(String::as_str) == Some("serve") {
+                1
+            } else {
+                0
+            };
             while i < args.len() {
                 match args[i].as_str() {
                     "--mode" => {
@@ -943,7 +948,6 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
                 .map_err(|e| e.to_string())
         }
         Some(other) => Err(format!("unknown mcp subcommand '{other}'")),
-        None => Err("expected `mcp serve` or `mcp config`".to_owned()),
     }
 }
 
