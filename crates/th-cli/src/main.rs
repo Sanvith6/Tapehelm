@@ -149,7 +149,10 @@ fn main() -> ExitCode {
         "connect" => cmd_connect(rest),
         "watch" => cmd_watch(rest),
         "init" => cmd_init(rest),
-        "agent" => agent::cmd_agent(rest),
+        "status" => cmd_status(rest),
+        "kill" => cmd_kill(rest),
+        "unkill" => cmd_unkill(rest),
+        "agent" => return agent::cmd_agent_exit(rest),
         "completions" => cmd_completions(rest),
         "mcp" => cmd_mcp(rest),
         other => {
@@ -173,17 +176,21 @@ fn print_usage() {
          Usage:\n\
            tapehelm --version | -V | version\n\
            tapehelm init [--out <path>] [--defaults] [--force]\n\
-           tapehelm doctor [--broker kite|dhan] [--json]\n\
+           tapehelm status [--wal <path>] [--json]\n\
+           tapehelm kill [--reason <text>] [--wal <path>] [--json]\n\
+           tapehelm unkill [--wal <path>] [--json]\n\
+           tapehelm doctor [--broker kite|dhan] [--no-live] [--json]\n\
            tapehelm audit [--config <path>] [--csv <path>]... [--max-daily-loss <inr>] [--max-trades-per-day <n>] [--cutoff-hhmm <HH:MM>] [--json]\n\
            tapehelm replay [--chaos <expiry-gamma-spike|rate-limit-429-storm|ws-blackout-partial-race|all> | --parquet <file-or-dir>] [--ticks <n>] [--seed <u64>] [--max-daily-loss <inr>] [--json]\n\
            tapehelm record --symbols <EXCHANGE:SYMBOL,...> [--broker kite|dhan] [--max-ticks <N>] [--out-dir <path>] [--wal <path>]\n\
            tapehelm archive --underlying <NIFTY|BANKNIFTY|SENSEX|BANKEX> [--expiry <YYYY-MM-DD>] [--strikes <N>] [--candles-token <T> --from <ts> --to <ts>] [--out-dir <path>]\n\
-           tapehelm up [--config <path>] [--port <7700>] [--broker kite|dhan] [--mode paper-only|read-only] [--symbols <EXCH:SYM,...>] [--underlying <NIFTY>] [--max-daily-loss <inr>] [--csv <path>] [--demo-replay] [--compat openalgo-v1] [--compat-apikey <key>] [--wal <path>]\n\
+           tapehelm up [--config <path>] [--port <7700>] [--broker kite|dhan] [--mode paper-only|read-only] [--symbols <EXCH:SYM,...>] [--underlying <NIFTY>] [--max-daily-loss <inr>] [--csv <path>] [--demo-replay|--mock] [--no-open] [--compat openalgo-v1] [--compat-apikey <key>] [--wal <path>]\n\
            tapehelm daemon [--bind 127.0.0.1:7700] [--broker kite|dhan] [--mode paper-only|read-only] [--tls-cert <pem> --tls-key <pem>] [--allow-insecure-http] [--compat openalgo-v1] [--compat-apikey <key>] [--demo-replay] [--wal <path>]\n\
            tapehelm connect --remote <url> --token <hex> [--port 7701] [--mirror-wal <path>] [--read-only]\n\
            tapehelm watch [--config <path>] [--broker kite|dhan] [--max-daily-loss <inr>] [--max-qty-jump <pct>] [--poll-secs <n>] [--webhook <https-url>] [--flip-alert <UNDERLYING>] [--wal <path>] [--once] [--json]\n\
            tapehelm hook check [--command <CMD>] [--console-url <URL>] [--format <auto|claude|cursor|antigravity>] [--claude-hook]\n\
            tapehelm agent install [--client claude|cursor|codex|antigravity|all] [--global] [--workspace-mcp] [--dry-run] [--uninstall]\n\
+           tapehelm agent shell [-- <CMD...>]\n\
            tapehelm kite <ARGS...>\n\
            tapehelm guard test [--json] | --exec -- <CMD...>\n\
            tapehelm completions <bash|zsh|fish|powershell>\n\
@@ -203,6 +210,19 @@ fn print_subcommand_usage(sub: &str) -> bool {
                --out <path>   Destination path (default: ./tapehelm.toml)\n\
                --defaults     Write default values non-interactively\n\
                --force        Overwrite an existing file\n"
+        }
+        "status" => {
+            "Usage: tapehelm status [--wal <path>] [--json]\n\
+             Prints live console URL, Kill Switch state, open paper positions, P&L, and firewall verdict counts\n\
+             (falls back cleanly to offline WAL Kill Switch inspection if no console is running).\n"
+        }
+        "kill" => {
+            "Usage: tapehelm kill [--reason <text>] [--wal <path>] [--json]\n\
+             Immediately latches the Kill Switch via the running console API (or persists directly to local WAL when offline).\n"
+        }
+        "unkill" => {
+            "Usage: tapehelm unkill [--wal <path>] [--json]\n\
+             Clears/resets the paper Kill Switch via the running console API (or appends a paper reset marker to local WAL when offline).\n"
         }
         "doctor" => {
             "Usage: tapehelm doctor [--config <path>] [--broker kite|dhan] [--no-live] [--json]\n\
@@ -230,8 +250,9 @@ fn print_subcommand_usage(sub: &str) -> bool {
              Archives option-chain OI + Greeks/GEX and optional candles to Zstd Parquet.\n"
         }
         "up" => {
-            "Usage: tapehelm up [--config <path>] [--port <7700>] [--broker kite|dhan] [--mode paper-only|read-only] [--symbols <EXCH:SYM,...>] [--underlying <NIFTY>] [--max-daily-loss <inr>] [--csv <path>] [--demo-replay|--mock] [--compat openalgo-v1] [--compat-apikey <key>] [--wal <path>]\n\
+            "Usage: tapehelm up [--config <path>] [--port <7700>] [--broker kite|dhan] [--mode paper-only|read-only] [--symbols <EXCH:SYM,...>] [--underlying <NIFTY>] [--max-daily-loss <inr>] [--csv <path>] [--demo-replay|--mock] [--no-open] [--compat openalgo-v1] [--compat-apikey <key>] [--wal <path>]\n\
              Starts the localhost-only authenticated Tapehelm console (embedded obsidian UI).\n\
+             Automatically opens the browser (unless --no-open or CI/non-interactive) and falls back to a free loopback port if 7700 is busy.\n\
              Config precedence: CLI flags > env vars > tapehelm.toml > safe defaults (PAPER_ONLY, 127.0.0.1).\n"
         }
         "daemon" => {
@@ -259,8 +280,10 @@ fn print_subcommand_usage(sub: &str) -> bool {
              Direct CLI/Cursor/Codex exits 2 on block; --format antigravity always exits 0 with {\"decision\":\"allow\"|\"deny\"} JSON.\n"
         }
         "agent" => {
-            "Usage: tapehelm agent install [--client|--target claude|cursor|codex|antigravity|all] [--global] [--workspace-mcp] [--workspace <DIR>] [--dry-run] [--uninstall] [--home <DIR>]\n\
-             Safely merges Tapehelm's PreToolUse hook and SKILL.md without clobbering existing settings.\n"
+            "Usage:\n\
+               tapehelm agent install [--client|--target claude|cursor|codex|antigravity|all] [--global] [--workspace-mcp] [--workspace <DIR>] [--dry-run] [--uninstall] [--home <DIR>]\n\
+               tapehelm agent shell [-- <CMD...>]\n\
+             Installs PreToolUse safety hooks + MCP config, or launches a PATH-shimmed shell/command routing all `kite` invocations through `tapehelm kite`.\n"
         }
         "kite" => {
             "Usage: tapehelm kite <ARGS...>\n\
@@ -412,20 +435,415 @@ fn cmd_completions(args: &[String]) -> Result<(), String> {
         .ok_or_else(|| "expected shell: bash|zsh|fish|powershell".to_owned())?;
     let script = match shell.as_str() {
         "bash" => {
-            "_tapehelm_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n  COMPREPLY=( $(compgen -W \"version init doctor audit replay record archive up daemon connect watch mcp completions --config --help --version --broker --mode --max-daily-loss --webhook --once --json\" -- \"$cur\") )\n}\ncomplete -F _tapehelm_completions tapehelm"
+            "_tapehelm_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n  COMPREPLY=( $(compgen -W \"version init status kill unkill doctor audit replay record archive up daemon connect watch agent hook guard kite mcp completions --config --help --version --broker --mode --max-daily-loss --webhook --once --no-live --mock --no-open --reason --json\" -- \"$cur\") )\n}\ncomplete -F _tapehelm_completions tapehelm"
         }
         "zsh" => {
-            "#compdef tapehelm\n_tapehelm() {\n  local -a cmds\n  cmds=(version init doctor audit replay record archive up daemon connect watch mcp completions)\n  _describe 'command' cmds\n}\ncompdef _tapehelm tapehelm"
+            "#compdef tapehelm\n_tapehelm() {\n  local -a cmds\n  cmds=(version init status kill unkill doctor audit replay record archive up daemon connect watch agent hook guard kite mcp completions)\n  _describe 'command' cmds\n}\ncompdef _tapehelm tapehelm"
         }
         "fish" => {
-            "complete -c tapehelm -f -a \"version init doctor audit replay record archive up daemon connect watch mcp completions\"\ncomplete -c tapehelm -l config -d 'Config file path'\ncomplete -c tapehelm -l max-daily-loss -d 'Daily loss cap in INR'\ncomplete -c tapehelm -l webhook -d 'HTTPS alert webhook URL'\ncomplete -c tapehelm -l once -d 'Run single watch poll'\ncomplete -c tapehelm -l json -d 'JSON output'"
+            "complete -c tapehelm -f -a \"version init status kill unkill doctor audit replay record archive up daemon connect watch agent hook guard kite mcp completions\"\ncomplete -c tapehelm -l config -d 'Config file path'\ncomplete -c tapehelm -l max-daily-loss -d 'Daily loss cap in INR'\ncomplete -c tapehelm -l webhook -d 'HTTPS alert webhook URL'\ncomplete -c tapehelm -l once -d 'Run single watch poll'\ncomplete -c tapehelm -l no-live -d 'Offline doctor check only'\ncomplete -c tapehelm -l mock -d 'Run offline demo replay'\ncomplete -c tapehelm -l no-open -d 'Do not auto-open browser'\ncomplete -c tapehelm -l json -d 'JSON output'"
         }
         "powershell" | "pwsh" => {
-            "Register-ArgumentCompleter -Native -CommandName tapehelm -ScriptBlock {\n  param($wordToComplete)\n  @('version','init','doctor','audit','replay','record','archive','up','daemon','connect','watch','mcp','completions','--config','--broker','--mode','--max-daily-loss','--webhook','--once','--json','--help') | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n}"
+            "Register-ArgumentCompleter -Native -CommandName tapehelm -ScriptBlock {\n  param($wordToComplete)\n  @('version','init','status','kill','unkill','doctor','audit','replay','record','archive','up','daemon','connect','watch','agent','hook','guard','kite','mcp','completions','--config','--broker','--mode','--max-daily-loss','--webhook','--once','--no-live','--mock','--no-open','--reason','--json','--help') | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n}"
         }
         other => return Err(format!("unsupported shell '{other}' (use bash|zsh|fish|powershell)")),
     };
     println!("{script}");
+    Ok(())
+}
+
+fn fmt_paise_inr(paise: i64) -> String {
+    let neg = paise < 0;
+    let abs = i128::from(paise).unsigned_abs();
+    let sign = if neg { "-" } else { "" };
+    format!("{sign}INR {}.{:02}", abs / 100, abs % 100)
+}
+
+fn build_local_console_client() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_millis(350))
+        .timeout(Duration::from_millis(1_500))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+fn inspect_offline_wal_kill_switch(wal_path: &std::path::Path) -> (bool, Option<String>, u64) {
+    if !wal_path.is_file() {
+        return (false, None, 0);
+    }
+    let Ok(replayed) = th_wal::replay_from_path(wal_path) else {
+        return (false, None, 0);
+    };
+    let mut tripped = false;
+    let mut reason: Option<String> = None;
+    let frames = replayed.records.len() as u64;
+    for rec in replayed.records {
+        if let th_core::Event::SessionMarker { note } = rec.event {
+            match th_server::parse_kill_switch_marker(&note) {
+                Some(th_server::KillSwitchMarkerEvent::Latched { reason: r, .. }) => {
+                    tripped = true;
+                    reason = Some(r);
+                }
+                Some(th_server::KillSwitchMarkerEvent::Reset) => {
+                    tripped = false;
+                    reason = None;
+                }
+                None => {}
+            }
+        }
+    }
+    (tripped, reason, frames)
+}
+
+fn cmd_status(args: &[String]) -> Result<(), String> {
+    let mut json_mode = false;
+    let mut wal_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json_mode = true,
+            "--wal" => {
+                wal_path = Some(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "missing path after --wal".to_owned())?,
+                ));
+                i += 1;
+            }
+            other => return Err(format!("unknown status flag '{other}'")),
+        }
+        i += 1;
+    }
+
+    if let Some((base_url, token)) = agent::resolve_telemetry_target(None) {
+        if let Ok(client) = build_local_console_client() {
+            let paper_opt = client
+                .get(format!("{base_url}/api/paper"))
+                .header("Authorization", format!("Bearer {token}"))
+                .send()
+                .ok()
+                .filter(|r| r.status().is_success())
+                .and_then(|r| r.json::<serde_json::Value>().ok());
+            let risk_opt = client
+                .get(format!("{base_url}/api/risk/feed"))
+                .header("Authorization", format!("Bearer {token}"))
+                .send()
+                .ok()
+                .filter(|r| r.status().is_success())
+                .and_then(|r| r.json::<serde_json::Value>().ok());
+
+            if let (Some(paper), Some(risk)) = (paper_opt, risk_opt) {
+                let tripped = paper
+                    .get("kill_switch_tripped")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let ks_reason = paper
+                    .get("kill_switch_reason")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                let positions = paper
+                    .get("positions")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let open_orders_count = paper
+                    .get("open_orders")
+                    .and_then(serde_json::Value::as_array)
+                    .map_or(0, Vec::len);
+                let realized_paise = paper
+                    .get("realized_pnl_paise")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0);
+                let unrealized_paise = paper
+                    .get("unrealized_mtm_paise")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0);
+                let equity_paise = paper
+                    .get("equity_paise")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0);
+                let events = risk
+                    .get("events")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let allowed_cnt = events
+                    .iter()
+                    .filter(|e| e.get("verdict").and_then(serde_json::Value::as_str) == Some("ALLOWED"))
+                    .count();
+                let blocked_cnt = events
+                    .iter()
+                    .filter(|e| e.get("verdict").and_then(serde_json::Value::as_str) == Some("BLOCKED"))
+                    .count();
+
+                let payload = json!({
+                    "online": true,
+                    "console_url": base_url,
+                    "kill_switch": if tripped { "LATCHED" } else { "ACTIVE" },
+                    "kill_switch_tripped": tripped,
+                    "kill_switch_reason": ks_reason,
+                    "open_positions": positions.len(),
+                    "positions": positions,
+                    "open_orders": open_orders_count,
+                    "realized_pnl_paise": realized_paise,
+                    "unrealized_mtm_paise": unrealized_paise,
+                    "equity_paise": equity_paise,
+                    "verdicts": {
+                        "allowed": allowed_cnt,
+                        "blocked": blocked_cnt,
+                        "total": events.len()
+                    }
+                });
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    let ks_label = if tripped {
+                        match ks_reason.as_deref() {
+                            Some(r) => format!("LATCHED ({r})"),
+                            None => "LATCHED".to_owned(),
+                        }
+                    } else {
+                        "ACTIVE".to_owned()
+                    };
+                    println!("Console:     {base_url} (online)");
+                    println!("Kill Switch: {ks_label}");
+                    println!(
+                        "Paper Book:  {} open position(s), {} resting order(s)",
+                        positions.len(),
+                        open_orders_count
+                    );
+                    println!(
+                        "P&L / Eq:    Realized {} | Unrealized {} | Equity {}",
+                        fmt_paise_inr(realized_paise),
+                        fmt_paise_inr(unrealized_paise),
+                        fmt_paise_inr(equity_paise)
+                    );
+                    println!(
+                        "Firewall:    {} verdicts ({} allowed, {} blocked)",
+                        events.len(),
+                        allowed_cnt,
+                        blocked_cnt
+                    );
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    let wal_file =
+        wal_path.unwrap_or_else(|| Warehouse::default_path().join("live_console.wal"));
+    let (tripped, ks_reason, frames) = inspect_offline_wal_kill_switch(&wal_file);
+    let payload = json!({
+        "online": false,
+        "console_url": serde_json::Value::Null,
+        "kill_switch": if tripped { "LATCHED" } else { "ACTIVE" },
+        "kill_switch_tripped": tripped,
+        "kill_switch_reason": ks_reason,
+        "wal_path": wal_file.display().to_string(),
+        "wal_frames": frames
+    });
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+        );
+    } else {
+        let ks_label = if tripped {
+            match ks_reason.as_deref() {
+                Some(r) => format!("LATCHED ({r})"),
+                None => "LATCHED".to_owned(),
+            }
+        } else {
+            "ACTIVE".to_owned()
+        };
+        println!("Console:     offline (run `tapehelm up` to start)");
+        println!("Kill Switch: {ks_label} (WAL: {}, {frames} frames)", wal_file.display());
+    }
+    Ok(())
+}
+
+fn cmd_kill(args: &[String]) -> Result<(), String> {
+    let mut reason = String::from("CLI manual kill switch");
+    let mut wal_path: Option<PathBuf> = None;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--reason" => {
+                reason = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing text after --reason".to_owned())?
+                    .clone();
+                i += 1;
+            }
+            "--wal" => {
+                wal_path = Some(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "missing path after --wal".to_owned())?,
+                ));
+                i += 1;
+            }
+            "--json" => json_mode = true,
+            other => return Err(format!("unknown kill flag '{other}'")),
+        }
+        i += 1;
+    }
+
+    let clean_reason = th_server::sanitize_latch_reason(&reason);
+    if let Some((base_url, token)) = agent::resolve_telemetry_target(None) {
+        if let Ok(client) = build_local_console_client() {
+            if let Ok(resp) = client
+                .post(format!("{base_url}/api/risk/kill-switch"))
+                .header("Authorization", format!("Bearer {token}"))
+                .json(&json!({ "reason": clean_reason }))
+                .send()
+            {
+                if resp.status().is_success() {
+                    let payload = json!({
+                        "ok": true,
+                        "routed_to_console": true,
+                        "console_url": base_url,
+                        "kill_switch": "LATCHED",
+                        "kill_switch_tripped": true,
+                        "reason": clean_reason
+                    });
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                        );
+                    } else {
+                        println!("Kill Switch LATCHED on {base_url} (reason: {clean_reason})");
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    let wal_file =
+        wal_path.unwrap_or_else(|| Warehouse::default_path().join("live_console.wal"));
+    if let Some(parent) = wal_file.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let (mut wal, _) = WalWriter::open_or_recover_with_policy(&wal_file, SyncPolicy::AlwaysFsync)
+        .map_err(|e| e.to_string())?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0_i64, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    let marker = th_server::format_kill_switch_latched_marker(&clean_reason, now_ms);
+    let now_ns = u64::try_from(now_ms.max(0)).unwrap_or(0).saturating_mul(1_000_000);
+    wal.append_at(now_ns, &th_core::Event::SessionMarker { note: marker })
+        .map_err(|e| e.to_string())?;
+    wal.flush_and_sync().map_err(|e| e.to_string())?;
+
+    let payload = json!({
+        "ok": true,
+        "routed_to_console": false,
+        "kill_switch": "LATCHED",
+        "kill_switch_tripped": true,
+        "reason": clean_reason,
+        "wal_path": wal_file.display().to_string()
+    });
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Kill Switch LATCHED in offline WAL {} (reason: {clean_reason})",
+            wal_file.display()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_unkill(args: &[String]) -> Result<(), String> {
+    let mut wal_path: Option<PathBuf> = None;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--wal" => {
+                wal_path = Some(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| "missing path after --wal".to_owned())?,
+                ));
+                i += 1;
+            }
+            "--json" => json_mode = true,
+            other => return Err(format!("unknown unkill flag '{other}'")),
+        }
+        i += 1;
+    }
+
+    if let Some((base_url, token)) = agent::resolve_telemetry_target(None) {
+        if let Ok(client) = build_local_console_client() {
+            if let Ok(resp) = client
+                .post(format!("{base_url}/api/risk/kill-switch/reset"))
+                .header("Authorization", format!("Bearer {token}"))
+                .json(&json!({}))
+                .send()
+            {
+                if resp.status().is_success() {
+                    let payload = json!({
+                        "ok": true,
+                        "routed_to_console": true,
+                        "console_url": base_url,
+                        "kill_switch": "ACTIVE",
+                        "kill_switch_tripped": false
+                    });
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                        );
+                    } else {
+                        println!("Kill Switch DISARMED on {base_url}");
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    let wal_file =
+        wal_path.unwrap_or_else(|| Warehouse::default_path().join("live_console.wal"));
+    if let Some(parent) = wal_file.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let (mut wal, _) = WalWriter::open_or_recover_with_policy(&wal_file, SyncPolicy::AlwaysFsync)
+        .map_err(|e| e.to_string())?;
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0_u64, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    wal.append_at(
+        now_ns,
+        &th_core::Event::SessionMarker {
+            note: th_server::KILL_SWITCH_RESET_PAPER_MARKER.to_owned(),
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    wal.flush_and_sync().map_err(|e| e.to_string())?;
+
+    let payload = json!({
+        "ok": true,
+        "routed_to_console": false,
+        "kill_switch": "ACTIVE",
+        "kill_switch_tripped": false,
+        "wal_path": wal_file.display().to_string()
+    });
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("Kill Switch DISARMED in offline WAL {}", wal_file.display());
+    }
     Ok(())
 }
 
@@ -1280,11 +1698,12 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
     }
 
     // Precedence: CLI flags > env vars > tapehelm.toml > safe defaults.
-    let mut port: u16 = std::env::var("TAPEHELM_PORT")
+    let env_port = std::env::var("TAPEHELM_PORT")
         .ok()
-        .and_then(|v| v.parse::<u16>().ok())
-        .or(file_cfg.port)
-        .unwrap_or(7700);
+        .and_then(|v| v.parse::<u16>().ok());
+    let mut port_explicit = env_port.is_some() || file_cfg.port.is_some();
+    let mut port: u16 = env_port.or(file_cfg.port).unwrap_or(7700);
+    let mut no_open = false;
     let mut broker = std::env::var("TAPEHELM_BROKER")
         .ok()
         .filter(|s| !s.is_empty())
@@ -1329,8 +1748,10 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
                     .get(i + 1)
                     .ok_or_else(|| "missing port after --port".to_owned())?;
                 port = val.parse().map_err(|_| format!("invalid --port '{val}'"))?;
+                port_explicit = true;
                 i += 1;
             }
+            "--no-open" => no_open = true,
             "--broker" => {
                 broker = rest
                     .get(i + 1)
@@ -1533,9 +1954,19 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     rt.block_on(async move {
-        let listener = bind_localhost(port).await.map_err(|e| e.to_string())?;
+        let (listener, fell_back_from) = match bind_localhost(port).await {
+            Ok(l) => (l, None),
+            Err(_) if !port_explicit && port != 0 => {
+                let l = bind_localhost(0).await.map_err(|e| e.to_string())?;
+                (l, Some(port))
+            }
+            Err(e) => return Err(e.to_string()),
+        };
         let local_port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let console_base_url = format!("http://127.0.0.1:{local_port}");
+        if let Some(busy_port) = fell_back_from {
+            println!("Port {busy_port} busy — bound to {console_base_url}");
+        }
         let _console_guard = match agent::ConsoleDiscoveryGuard::write(&console_base_url, &token) {
             Ok(g) => Some(g),
             Err(e) => {
@@ -1543,8 +1974,12 @@ fn cmd_up(args: &[String]) -> Result<(), String> {
                 None
             }
         };
-        println!("TAPEHELM console listening on {console_base_url}/#token={token}");
+        let launch_url = format!("{console_base_url}/#token={token}");
+        println!("TAPEHELM console listening on {launch_url}");
         let _ = std::io::Write::flush(&mut std::io::stdout());
+        if should_auto_open_browser(port, no_open) {
+            open_url_in_browser(&launch_url);
+        }
 
         let stop_stream_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (kite_shutdown_tx, kite_shutdown_rx) = tokio::sync::watch::channel(false);
@@ -1885,6 +2320,52 @@ async fn run_kite_stream_supervisor(
             }
         }
     }
+}
+
+fn should_auto_open_browser(requested_port: u16, no_open: bool) -> bool {
+    use std::io::IsTerminal;
+    if no_open || requested_port == 0 {
+        return false;
+    }
+    if std::env::var("CI")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty() && v.trim() != "0" && !v.eq_ignore_ascii_case("false"))
+    {
+        return false;
+    }
+    if std::env::var("TAPEHELM_NO_OPEN")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty() && v.trim() != "0" && !v.eq_ignore_ascii_case("false"))
+    {
+        return false;
+    }
+    std::io::stdout().is_terminal()
+}
+
+fn open_url_in_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
 
 fn cmd_daemon(args: &[String]) -> Result<(), String> {

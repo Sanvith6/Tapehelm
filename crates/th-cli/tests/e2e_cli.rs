@@ -74,7 +74,7 @@ fn cli_version_completions_doctor_audit_replay_record_and_archive() {
     for flag in ["--version", "-V"] {
         let out = Command::new(&bin).arg(flag).output().unwrap();
         assert_eq!(out.status.code(), Some(0));
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tapehelm 0.3.2");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tapehelm 0.3.3");
     }
 
     // completions for all 4 shells
@@ -1317,4 +1317,229 @@ async fn console_attached_mcp_shares_live_state_and_obeys_kill_switch() {
 
     let _ = console.kill();
     let _ = console.wait();
+}
+
+#[tokio::test]
+async fn status_kill_unkill_and_completions_e2e() {
+    let bin = tapehelm_bin();
+    let mk = mock_kite_bin();
+    let tmp = TempDir::new().unwrap();
+    let wal_path = tmp.path().join("ctrl.wal");
+    let disc_path = tmp.path().join("console.json");
+
+    // 1. Completions include new terminal controls without requiring login.
+    for shell in ["powershell", "bash", "zsh", "fish"] {
+        let out = Command::new(&bin)
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "completions {shell} failed");
+        let txt = String::from_utf8_lossy(&out.stdout);
+        assert!(txt.contains("status") && txt.contains("kill") && txt.contains("unkill"));
+    }
+
+    // 2. Offline status reads WAL cleanly when no console is running.
+    let off = Command::new(&bin)
+        .env("TAPEHELM_CONSOLE_FILE", &disc_path)
+        .args(["status", "--wal", wal_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(off.status.success());
+    let off_val: Value = serde_json::from_slice(&off.stdout).unwrap();
+    assert_eq!(off_val["online"], false);
+    assert_eq!(off_val["kill_switch"], "ACTIVE");
+
+    // 3. Boot live console (--no-open) and test status -> kill -> blocked order -> unkill.
+    let mut console = Command::new(&bin)
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .env("TAPEHELM_CONSOLE_FILE", &disc_path)
+        .args([
+            "up",
+            "--port",
+            "0",
+            "--mock",
+            "--no-open",
+            "--wal",
+            wal_path.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut stdout = BufReader::new(console.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let (base_url, token) = line
+        .split_whitespace()
+        .find(|s| s.starts_with("http://127.0.0.1:"))
+        .and_then(|u| u.split_once("/#token="))
+        .map(|(b, t)| (b.to_owned(), t.to_owned()))
+        .expect("missing console URL");
+
+    let bin1 = bin.clone();
+    let disc1 = disc_path.clone();
+    let st1 = tokio::task::spawn_blocking(move || {
+        Command::new(bin1)
+            .env("TAPEHELM_CONSOLE_FILE", &disc1)
+            .args(["status", "--json"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(st1.status.success());
+    let st1_val: Value = serde_json::from_slice(&st1.stdout).unwrap();
+    assert_eq!(st1_val["online"], true);
+    assert_eq!(st1_val["kill_switch"], "ACTIVE");
+
+    let bin2 = bin.clone();
+    let disc2 = disc_path.clone();
+    let k_out = tokio::task::spawn_blocking(move || {
+        Command::new(bin2)
+            .env("TAPEHELM_CONSOLE_FILE", &disc2)
+            .args(["kill", "--reason", "CLI panic stop", "--json"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(k_out.status.success());
+    let k_val: Value = serde_json::from_slice(&k_out.stdout).unwrap();
+    assert_eq!(k_val["routed_to_console"], true);
+    assert_eq!(k_val["kill_switch"], "LATCHED");
+
+    // Verify order is now blocked by the console Kill Switch.
+    let client = reqwest::Client::new();
+    let ord_resp: Value = client
+        .post(format!("{base_url}/api/paper/order"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "symbol": "NIFTY26DECCE",
+            "exchange": "NFO",
+            "side": "BUY",
+            "order_type": "MARKET",
+            "product": "NRML",
+            "quantity": 5
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ord_resp["status"], "blocked", "got {ord_resp}");
+    assert_eq!(ord_resp["rule"], "DAILY_LOSS_KILL_SWITCH");
+
+    let bin3 = bin.clone();
+    let disc3 = disc_path.clone();
+    let uk_out = tokio::task::spawn_blocking(move || {
+        Command::new(bin3)
+            .env("TAPEHELM_CONSOLE_FILE", &disc3)
+            .args(["unkill", "--json"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(uk_out.status.success());
+    let uk_val: Value = serde_json::from_slice(&uk_out.stdout).unwrap();
+    assert_eq!(uk_val["routed_to_console"], true);
+    assert_eq!(uk_val["kill_switch"], "ACTIVE");
+
+    let _ = console.kill();
+    let _ = console.wait();
+}
+
+#[tokio::test]
+async fn up_auto_falls_back_when_default_port_7700_is_busy() {
+    let bin = tapehelm_bin();
+    let mk = mock_kite_bin();
+    let tmp = TempDir::new().unwrap();
+    let wal_path = tmp.path().join("fallback.wal");
+    let disc_path = tmp.path().join("console.json");
+
+    // Hold 127.0.0.1:7700 busy (if already held externally, fallback still applies).
+    let _blocker = tokio::net::TcpListener::bind("127.0.0.1:7700").await.ok();
+
+    let mut console = Command::new(&bin)
+        .env_remove("TAPEHELM_PORT")
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .env("TAPEHELM_CONSOLE_FILE", &disc_path)
+        .args([
+            "up",
+            "--mock",
+            "--no-open",
+            "--wal",
+            wal_path.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdout = BufReader::new(console.stdout.take().unwrap());
+    let mut line1 = String::new();
+    let mut line2 = String::new();
+    stdout.read_line(&mut line1).unwrap();
+    stdout.read_line(&mut line2).unwrap();
+
+    assert!(
+        line1.contains("Port 7700 busy"),
+        "expected fallback notice on line1, got line1={line1:?} line2={line2:?}"
+    );
+    let bound_url = line2
+        .split_whitespace()
+        .find(|s| s.starts_with("http://127.0.0.1:"))
+        .and_then(|u| u.split_once("/#token="))
+        .map(|(b, _)| b.to_owned())
+        .expect("missing listening URL on line2");
+    assert_ne!(bound_url, "http://127.0.0.1:7700");
+
+    let disc_raw = std::fs::read_to_string(&disc_path).unwrap();
+    let disc_val: Value = serde_json::from_str(&disc_raw).unwrap();
+    assert_eq!(disc_val["url"], bound_url);
+
+    let _ = console.kill();
+    let _ = console.wait();
+}
+
+#[test]
+fn agent_shell_path_shim_intercepts_child_script_confirm() {
+    let bin = tapehelm_bin();
+    let mk = mock_kite_bin();
+    let tmp = TempDir::new().unwrap();
+    let disc_path = tmp.path().join("none_console.json");
+
+    let mut cmd = Command::new(&bin);
+    cmd.env("TAPEHELM_KITE_BIN", &mk)
+        .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+        .env("TAPEHELM_CONSOLE_FILE", &disc_path)
+        .args(["agent", "shell", "--"]);
+
+    #[cfg(windows)]
+    cmd.args([
+        "cmd",
+        "/C",
+        "kite orders place --symbol INFY --exchange NSE --side BUY --qty 10 --order-type MARKET --market-protection -1 --confirm --json",
+    ]);
+    #[cfg(not(windows))]
+    cmd.args([
+        "sh",
+        "-c",
+        "kite orders place --symbol INFY --exchange NSE --side BUY --qty 10 --order-type MARKET --market-protection -1 --confirm --json",
+    ]);
+
+    let out = cmd.output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "expected exit 0 (intercepted, not tripwire 99); stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["paper"], true);
+    assert_eq!(val["intercepted_by"], "tapehelm");
+    assert_eq!(val["live_confirm_blocked"], true);
 }

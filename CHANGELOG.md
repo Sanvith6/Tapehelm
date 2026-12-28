@@ -3,6 +3,23 @@
 All notable changes to **Tapehelm** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-28
+
+Terminal-native `status`/`kill`/`unkill` controls, zero-friction `tapehelm up` (auto-open + smart port fallback), `tapehelm agent shell` subprocess `PATH` shim, and client-specific MCP reload hints (`18.93 MB` single binary, `15/15` gates PASS, `179` automated tests).
+
+### Added
+- **Terminal-Native `kite-cli` Controls (`th-cli`):**
+  - Added `tapehelm status [--wal <path>] [--json]` reporting live console URL, Kill Switch state, open positions, realized/unrealized P&L, equity, and firewall verdicts (falling back cleanly to offline WAL Kill Switch inspection).
+  - Added `tapehelm kill [--reason "..."] [--wal <path>] [--json]` and `tapehelm unkill [--wal <path>] [--json]` operating live via the console API or durably via offline WAL `SessionMarker` records.
+  - Updated `tapehelm completions <powershell|bash|zsh|fish>` with all `v0.3.3` subcommands and flags (zero login required).
+- **Zero-Friction `tapehelm up` (`th-cli`):**
+  - Automatically opens the console URL in the default browser on interactive runs (skipped with `--no-open`, `CI=true`, `TAPEHELM_NO_OPEN=1`, `--port 0`, or non-TTY stdout).
+  - Automatically falls back to a free loopback port (`127.0.0.1:0`) when default port `7700` is busy (unless `--port` / `TAPEHELM_PORT` / config port is explicitly pinned), writing the actual bound URL to `~/.tapehelm/console.json`.
+- **Subprocess-Level Protection (`th-cli`):**
+  - Added `tapehelm agent shell [-- <cmd...>]` creating a temporary `kite` PATH shim (`kite.cmd` on Windows, `kite` on Unix) that routes every child `kite` invocation through `tapehelm kite` while pinning `TAPEHELM_KITE_BIN` to prevent recursion.
+- **Client-Specific MCP Reload Hints (`th-cli`):**
+  - `tapehelm agent install --client <antigravity|claude|cursor|codex|all>` now prints a tailored 1-line MCP reload step after installation.
+
 ## [0.3.2] - 2026-12-28
 
 Console-attached MCP state sharing, clean MCP quote/GEX schemas, idiomatic `kite-cli` parity, OpenAlgo `MIS` product tracking, and lock-free Windows upgrades (`18.83 MB` single binary, `15/15` gates PASS, `176` automated tests).

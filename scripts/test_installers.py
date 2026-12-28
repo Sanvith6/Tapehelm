@@ -158,7 +158,7 @@ def check_no_stale_placeholders() -> None:
 
 
 def check_sha256_tamper_rejection() -> None:
-    tag = "v0.3.2"
+    tag = "v0.3.3"
     unix_archive_name = f"tapehelm-{tag}-x86_64-unknown-linux-gnu.tar.gz"
     win_archive_name = f"tapehelm-{tag}-x86_64-pc-windows-msvc.zip"
 
@@ -168,7 +168,7 @@ def check_sha256_tamper_rejection() -> None:
         # Build dummy Unix tar.gz matching release.yml layout
         unix_arc = tmp / unix_archive_name
         with tarfile.open(unix_arc, "w:gz") as tf:
-            payload = b"#!/bin/sh\necho tapehelm 0.3.2\n"
+            payload = b"#!/bin/sh\necho tapehelm 0.3.3\n"
             info = tarfile.TarInfo(name=f"tapehelm-{tag}-x86_64-unknown-linux-gnu/tapehelm")
             info.size = len(payload)
             info.mode = 0o755
@@ -177,7 +177,7 @@ def check_sha256_tamper_rejection() -> None:
         # Build dummy Windows zip matching release.yml layout
         win_arc = tmp / win_archive_name
         with zipfile.ZipFile(win_arc, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("tapehelm.exe", b"MZ-dummy-tapehelm-0.3.2")
+            zf.writestr("tapehelm.exe", b"MZ-dummy-tapehelm-0.3.3")
 
         sums = tmp / "SHA256SUMS.txt"
         sums.write_text(
@@ -193,7 +193,7 @@ def check_sha256_tamper_rejection() -> None:
             raise AssertionError("valid Windows zip failed SHA-256 check")
 
         # Missing entry must fail closed
-        missing_arc = tmp / "tapehelm-v0.3.2-unknown.tar.gz"
+        missing_arc = tmp / "tapehelm-v0.3.3-unknown.tar.gz"
         missing_arc.write_bytes(b"unknown")
         if verify_sha256sums(sums, missing_arc):
             raise AssertionError("missing SHA256SUMS entry unexpectedly passed")
