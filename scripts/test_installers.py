@@ -104,6 +104,20 @@ def check_release_and_installer_parity() -> None:
         raise AssertionError("install.ps1 Windows extract path mismatch")
 
     # 4. HTTPS / TLS 1.2 / exclusive temp staging hardening
+    if not install_sh.startswith("#!/bin/sh\n"):
+        raise AssertionError("install.sh must start with strict POSIX #!/bin/sh shebang")
+    for lineno, raw_line in enumerate(install_sh.splitlines(), start=1):
+        code = raw_line.split("#", 1)[0]
+        if "[[" in code or "]]" in code:
+            raise AssertionError(f"install.sh:{lineno} contains bashism '[[' or ']]'")
+        if "pipefail" in code:
+            raise AssertionError(f"install.sh:{lineno} contains non-POSIX 'pipefail'")
+        if "<<<" in code:
+            raise AssertionError(f"install.sh:{lineno} contains bashism here-string '<<<'")
+        if re.search(r"(^|[\s;|&])function\s+\w+", code):
+            raise AssertionError(f"install.sh:{lineno} contains bashism 'function name()'")
+        if re.search(r"\[[^\]]*==[^\]]*\]", code):
+            raise AssertionError(f"install.sh:{lineno} contains non-POSIX '==' inside '[ ... ]'")
     if "curl --proto '=https' --tlsv1.2" not in install_sh:
         raise AssertionError("install.sh missing HTTPS/TLS1.2 curl enforcement")
     if "mktemp -d" not in install_sh:

@@ -152,6 +152,7 @@ fn main() -> ExitCode {
         "status" => cmd_status(rest),
         "kill" => cmd_kill(rest),
         "unkill" => cmd_unkill(rest),
+        "mode" => return cmd_mode(rest),
         "agent" => return agent::cmd_agent_exit(rest),
         "completions" => cmd_completions(rest),
         "mcp" => cmd_mcp(rest),
@@ -179,6 +180,7 @@ fn print_usage() {
            tapehelm status [--wal <path>] [--json]\n\
            tapehelm kill [--reason <text>] [--wal <path>] [--json]\n\
            tapehelm unkill [--wal <path>] [--json]\n\
+           tapehelm mode [paper | approve [--max-order-value-inr <rupees>] [--ttl <secs>]] [--json]\n\
            tapehelm doctor [--broker kite|dhan] [--no-live] [--json]\n\
            tapehelm audit [--config <path>] [--csv <path>]... [--max-daily-loss <inr>] [--max-trades-per-day <n>] [--cutoff-hhmm <HH:MM>] [--json]\n\
            tapehelm replay [--chaos <expiry-gamma-spike|rate-limit-429-storm|ws-blackout-partial-race|all> | --parquet <file-or-dir>] [--ticks <n>] [--seed <u64>] [--max-daily-loss <inr>] [--json]\n\
@@ -223,6 +225,14 @@ fn print_subcommand_usage(sub: &str) -> bool {
         "unkill" => {
             "Usage: tapehelm unkill [--wal <path>] [--json]\n\
              Clears/resets the paper Kill Switch via the running console API (or appends a paper reset marker to local WAL when offline).\n"
+        }
+        "mode" => {
+            "Usage:\n\
+               tapehelm mode [--json]\n\
+               tapehelm mode paper [--json]\n\
+               tapehelm mode approve [--max-order-value-inr <whole-rupees>] [--ttl <15..=300>] [--json]\n\
+             Displays or updates ~/.tapehelm/guard_mode.json.\n\
+             Switching to `approve` mode requires an interactive TTY and typing APPROVE verbatim.\n"
         }
         "doctor" => {
             "Usage: tapehelm doctor [--config <path>] [--broker kite|dhan] [--no-live] [--json]\n\
@@ -845,6 +855,162 @@ fn cmd_unkill(args: &[String]) -> Result<(), String> {
         println!("Kill Switch DISARMED in offline WAL {}", wal_file.display());
     }
     Ok(())
+}
+
+fn cmd_mode(args: &[String]) -> ExitCode {
+    use std::io::{IsTerminal, Write};
+
+    let mut json_mode = false;
+    let mut target_mode: Option<th_risk::GuardMode> = None;
+    let mut max_order_value_paise: Option<i64> = None;
+    let mut approval_ttl_secs: Option<u64> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json_mode = true,
+            "paper" if target_mode.is_none() => target_mode = Some(th_risk::GuardMode::Paper),
+            "approve" if target_mode.is_none() => target_mode = Some(th_risk::GuardMode::Approve),
+            "--max-order-value-inr" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: missing whole-rupee integer after --max-order-value-inr");
+                    return ExitCode::from(2);
+                };
+                match th_risk::parse_inr_to_paise(val) {
+                    Ok(paise) => max_order_value_paise = Some(paise),
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 1;
+            }
+            "--ttl" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: missing seconds integer after --ttl");
+                    return ExitCode::from(2);
+                };
+                let Ok(secs) = val.parse::<u64>() else {
+                    eprintln!("error: invalid integer for --ttl: '{val}'");
+                    return ExitCode::from(2);
+                };
+                match th_risk::validate_approval_ttl(secs) {
+                    Ok(valid) => approval_ttl_secs = Some(valid),
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown mode argument '{other}' (run `tapehelm mode --help`)");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let current = th_risk::load_guard_mode();
+    let Some(next_mode) = target_mode else {
+        if max_order_value_paise.is_some() || approval_ttl_secs.is_some() {
+            eprintln!("error: specify `approve` when setting --max-order-value-inr or --ttl");
+            return ExitCode::from(2);
+        }
+        print_guard_mode(&current, json_mode);
+        return ExitCode::SUCCESS;
+    };
+
+    if next_mode == th_risk::GuardMode::Paper {
+        let updated = th_risk::GuardModeConfig {
+            mode: th_risk::GuardMode::Paper,
+            max_order_value_paise: current.max_order_value_paise,
+            approval_ttl_secs: current.approval_ttl_secs,
+            updated_at_epoch_ms: th_risk::guard_mode::now_epoch_ms(),
+        };
+        if let Err(e) = th_risk::save_guard_mode_atomic(&updated) {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+        print_guard_mode(&updated, json_mode);
+        return ExitCode::SUCCESS;
+    }
+
+    // Hard TTY lock (NO env-var bypass): approve mode can ONLY be enabled by a human on a TTY.
+    if !std::io::stdin().is_terminal() {
+        let msg = "Interactive terminal required to enable approve mode. Run `tapehelm mode approve` directly in your terminal.";
+        if json_mode {
+            println!(
+                "{}",
+                json!({
+                    "ok": false,
+                    "error": "TTY_REQUIRED",
+                    "message": msg
+                })
+            );
+        } else {
+            eprintln!("error [TTY_REQUIRED]: {msg}");
+        }
+        return ExitCode::from(2);
+    }
+
+    eprint!("Type APPROVE to enable two-key human approval mode (anything else aborts): ");
+    let _ = std::io::stderr().flush();
+    let mut confirmation = String::new();
+    if std::io::stdin().read_line(&mut confirmation).is_err()
+        || confirmation.trim() != "APPROVE"
+    {
+        if json_mode {
+            println!(
+                "{}",
+                json!({
+                    "ok": false,
+                    "error": "APPROVAL_CONFIRMATION_ABORTED",
+                    "message": "Confirmation did not match APPROVE; guard_mode unchanged."
+                })
+            );
+        } else {
+            eprintln!("aborted: confirmation did not match APPROVE; guard_mode unchanged.");
+        }
+        return ExitCode::from(1);
+    }
+
+    let updated = th_risk::GuardModeConfig {
+        mode: th_risk::GuardMode::Approve,
+        max_order_value_paise: max_order_value_paise.or(current.max_order_value_paise),
+        approval_ttl_secs: approval_ttl_secs.unwrap_or(current.approval_ttl_secs),
+        updated_at_epoch_ms: th_risk::guard_mode::now_epoch_ms(),
+    };
+    if let Err(e) = th_risk::save_guard_mode_atomic(&updated) {
+        eprintln!("error: {e}");
+        return ExitCode::from(1);
+    }
+    print_guard_mode(&updated, json_mode);
+    ExitCode::SUCCESS
+}
+
+fn print_guard_mode(cfg: &th_risk::GuardModeConfig, json_mode: bool) {
+    let cap_inr_str = cfg.max_order_value_paise.map(fmt_paise_inr);
+    if json_mode {
+        let payload = json!({
+            "mode": cfg.mode.as_str(),
+            "max_order_value_paise": cfg.max_order_value_paise,
+            "max_order_value_inr": cap_inr_str,
+            "approval_ttl_secs": cfg.approval_ttl_secs,
+            "updated_at_epoch_ms": cfg.updated_at_epoch_ms,
+            "config_path": th_risk::resolve_guard_mode_path().map(|p| p.display().to_string())
+        });
+        if let Ok(s) = serde_json::to_string_pretty(&payload) {
+            println!("{s}");
+        }
+    } else {
+        println!("Guard Mode:      {}", cfg.mode.as_str());
+        println!(
+            "Max Order Value: {}",
+            cap_inr_str.as_deref().unwrap_or("unlimited (default RiskKernel cap)")
+        );
+        println!("Approval TTL:    {}s", cfg.approval_ttl_secs);
+    }
 }
 
 fn cmd_init(args: &[String]) -> Result<(), String> {

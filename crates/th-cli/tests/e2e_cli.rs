@@ -1543,3 +1543,159 @@ fn agent_shell_path_shim_intercepts_child_script_confirm() {
     assert_eq!(val["intercepted_by"], "tapehelm");
     assert_eq!(val["live_confirm_blocked"], true);
 }
+
+#[test]
+fn phase1_guard_mode_tty_lock_and_approve_fail_closed() {
+    let bin = tapehelm_bin();
+    let mk = mock_kite_bin();
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path();
+
+    // 1. Missing guard_mode.json defaults cleanly to `paper`.
+    let m0 = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .args(["mode", "--json"])
+        .output()
+        .unwrap();
+    assert!(m0.status.success());
+    let v0: Value = serde_json::from_slice(&m0.stdout).unwrap();
+    assert_eq!(v0["mode"], "paper");
+    assert_eq!(v0["approval_ttl_secs"], 60);
+
+    // 2. Piped `tapehelm mode approve` MUST fail closed with exit 2 + TTY_REQUIRED.
+    let mut child = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .args(["mode", "approve", "--max-order-value-inr", "25000", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "APPROVE").unwrap();
+    }
+    let m_approve = child.wait_with_output().unwrap();
+    assert_eq!(m_approve.status.code(), Some(2));
+    let va: Value = serde_json::from_slice(&m_approve.stdout).unwrap();
+    assert_eq!(va["error"], "TTY_REQUIRED");
+
+    // 3. `tapehelm mode paper` works even non-TTY (fail-safe revert).
+    let m_paper = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .args(["mode", "paper", "--json"])
+        .output()
+        .unwrap();
+    assert!(m_paper.status.success());
+    let vp: Value = serde_json::from_slice(&m_paper.stdout).unwrap();
+    assert_eq!(vp["mode"], "paper");
+
+    // 4. When guard_mode.json is set to `approve`, Phase 1 `tapehelm kite` fails closed with 0 live spawns.
+    let gm_path = fake_home.join(".tapehelm").join("guard_mode.json");
+    std::fs::write(
+        &gm_path,
+        r#"{"mode":"approve","max_order_value_paise":2500000,"approval_ttl_secs":60,"updated_at_epoch_ms":1}"#,
+    )
+    .unwrap();
+    let k_out = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+        .args([
+            "kite",
+            "orders",
+            "place",
+            "--symbol",
+            "INFY",
+            "--exchange",
+            "NSE",
+            "--side",
+            "BUY",
+            "--qty",
+            "10",
+            "--order-type",
+            "MARKET",
+            "--market-protection",
+            "-1",
+            "--confirm",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(k_out.status.code(), Some(2));
+    let vk: Value = serde_json::from_slice(&k_out.stdout).unwrap();
+    assert_eq!(vk["verdict"], "BLOCKED");
+    assert_eq!(vk["rule"], "APPROVAL_ENGINE_PENDING_PHASE_2");
+    assert_eq!(vk["real_kite_spawns"], 0);
+}
+
+#[test]
+fn phase1_kite_proxy_six_families_and_dry_run_precedence() {
+    let bin = tapehelm_bin();
+    let mk = mock_kite_bin();
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path();
+    let disc_path = tmp.path().join("no_console.json");
+
+    // 1. Newly added write verbs (`alerts enable`, `portfolio convert`) are intercepted locally.
+    for args in [
+        vec!["kite", "alerts", "enable", "42", "--json"],
+        vec!["kite", "portfolio", "convert", "--symbol", "INFY", "--json"],
+    ] {
+        let out = Command::new(&bin)
+            .env("USERPROFILE", fake_home)
+            .env("HOME", fake_home)
+            .env("TAPEHELM_KITE_BIN", &mk)
+            .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+            .env("TAPEHELM_CONSOLE_FILE", &disc_path)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "args={args:?}");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["paper"], true, "args={args:?} out={v}");
+        assert_eq!(v["intercepted_by"], "tapehelm");
+    }
+
+    // 2. `--dry-run` alongside `--confirm` passes through to kite safely (does NOT hit paper intercept).
+    let dry = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .env("TAPEHELM_CONSOLE_FILE", &disc_path)
+        .args([
+            "kite",
+            "orders",
+            "place",
+            "--exchange",
+            "NSE",
+            "--tradingsymbol",
+            "INFY",
+            "--transaction-type",
+            "BUY",
+            "--quantity",
+            "5",
+            "--order-type",
+            "MARKET",
+            "--product",
+            "MIS",
+            "--dry-run",
+            "--confirm",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        dry.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dv: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_ne!(dv.get("intercepted_by").and_then(Value::as_str), Some("tapehelm"));
+}

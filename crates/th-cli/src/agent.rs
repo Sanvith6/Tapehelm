@@ -1288,6 +1288,19 @@ pub fn cmd_kite_proxy(args: &[String]) -> ExitCode {
 /// Intercepts any mutating `kite` command OR any `--confirm` flag and executes strictly
 /// against Tapehelm's local RiskKernel + L2 paper matcher + WAL (NEVER spawns real `kite`).
 fn handle_intercepted_kite_write(args: &[String]) -> ExitCode {
+    let guard_cfg = th_risk::load_guard_mode();
+    if guard_cfg.mode == th_risk::GuardMode::Approve {
+        let out = json!({
+            "paper": false,
+            "intercepted_by": "tapehelm",
+            "verdict": "BLOCKED",
+            "rule": "APPROVAL_ENGINE_PENDING_PHASE_2",
+            "reason": "guard_mode is set to approve, but the Phase 2 Two-Key Human Approval Queue is not enabled in Phase 1. Switch back with `tapehelm mode paper` for L2 paper simulation.",
+            "real_kite_spawns": 0
+        });
+        println!("{out}");
+        return ExitCode::from(2);
+    }
     let wh_dir = Warehouse::default_path();
     let _ = std::fs::create_dir_all(&wh_dir);
     let wal_path = wh_dir.join("kite_proxy.wal");

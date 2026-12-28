@@ -1883,6 +1883,8 @@ dependencies = [
 name = "th-risk"
 version = "0.3.3"
 dependencies = [
+ "serde",
+ "serde_json",
  "th-core",
 ]
 

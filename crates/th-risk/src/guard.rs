@@ -58,9 +58,26 @@ pub fn is_sensitive_credential_path(path: &str) -> bool {
         || norm.ends_with("/.kite/session.json")
 }
 
-/// Inspects a file-read / view / edit path against Zerodha credential exfiltration rules.
+/// Returns `true` when `path` targets Tapehelm's guard/shield state files inside `.tapehelm/`.
+#[must_use]
+pub fn is_sensitive_guard_config_path(path: &str) -> bool {
+    let norm = normalize_path_lower(path);
+    norm.contains(".tapehelm/guard_mode.json")
+        || norm.contains(".tapehelm/shield.json")
+        || norm.ends_with("/.tapehelm/guard_mode.json")
+        || norm.ends_with("/.tapehelm/shield.json")
+}
+
+/// Inspects a file-read / view / edit path against Zerodha credential exfiltration
+/// and Tapehelm guard-config tampering rules.
 #[must_use]
 pub fn inspect_file_path(path: &str) -> GuardDecision {
+    if is_sensitive_guard_config_path(path) {
+        return GuardDecision::Block {
+            rule: "GUARD_CONFIG_TAMPER_BLOCKED",
+            reason: "Direct AI access to ~/.tapehelm/guard_mode.json or shield.json is blocked. Only a human operator may change guard mode in an interactive terminal.".to_owned(),
+        };
+    }
     if is_sensitive_credential_path(path) {
         return GuardDecision::Block {
             rule: "CREDENTIAL_FILE_BLOCKED",
@@ -308,6 +325,15 @@ fn extract_kite_positionals(args: &[String]) -> (Vec<String>, bool) {
     (positionals, has_confirm)
 }
 
+/// Returns `true` when `--dry-run` (or `--dry-run=true`) is present in `args`.
+#[must_use]
+pub fn has_dry_run_flag(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        let low = a.to_ascii_lowercase();
+        low == "--dry-run" || low == "--dry-run=true" || low == "--dry-run=1"
+    })
+}
+
 /// Returns `true` when the `kite` positional subcommand list is a mutating/destructive action.
 #[must_use]
 pub fn is_mutating_kite_positionals(positionals: &[String]) -> bool {
@@ -319,7 +345,10 @@ pub fn is_mutating_kite_positionals(positionals: &[String]) -> bool {
             | (Some("gtt"), Some("create" | "place" | "modify" | "delete"))
             | (Some("mf"), Some("orders" | "sips"))
             | (Some("auth"), Some("logout"))
-            | (Some("alerts"), Some("create" | "modify" | "delete"))
+            | (
+                Some("alerts"),
+                Some("create" | "modify" | "enable" | "disable" | "delete")
+            )
             | (
                 Some("baskets"),
                 Some("create" | "place" | "modify" | "delete" | "execute")
@@ -334,23 +363,40 @@ pub fn is_mutating_kite_positionals(positionals: &[String]) -> bool {
 }
 
 /// Returns `true` when a `tapehelm kite <ARGS...>` argument list MUST be intercepted by the
-/// paper sandbox (mutating subcommand OR `--confirm` present anywhere).
+/// paper sandbox (mutating subcommand OR `--confirm` present anywhere, unless `--dry-run`
+/// takes precedence on non-logout write commands matching `kite-cli` semantics).
 #[must_use]
 pub fn should_intercept_kite_args(args: &[String]) -> bool {
     let (pos, has_confirm) = extract_kite_positionals(args);
+    let is_auth_logout = matches!(
+        (
+            pos.first().map(String::as_str),
+            pos.get(1).map(String::as_str),
+        ),
+        (Some("auth"), Some("logout"))
+    );
+    if is_auth_logout {
+        return true;
+    }
+    if has_dry_run_flag(args) {
+        return false;
+    }
     has_confirm || is_mutating_kite_positionals(&pos)
 }
 
 /// Validates whether a `tapehelm kite <ARGS...>` invocation belongs strictly to the
-/// read-only pass-through allowlist (no `--confirm`).
+/// read-only (or `--dry-run` / interactive `auth login`) pass-through allowlist.
 pub fn validate_readonly_kite_passthrough(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         return Err("missing kite subcommand".to_owned());
     }
-    for a in args {
-        let low = a.to_ascii_lowercase();
-        if low == "--confirm" || low.starts_with("--confirm=") || low.contains("--confirm") {
-            return Err("--confirm is forbidden on real kite pass-through".to_owned());
+    let dry_run = has_dry_run_flag(args);
+    if !dry_run {
+        for a in args {
+            let low = a.to_ascii_lowercase();
+            if low == "--confirm" || low.starts_with("--confirm=") || low.contains("--confirm") {
+                return Err("--confirm is forbidden on real kite pass-through".to_owned());
+            }
         }
     }
     let first_raw = args[0].to_ascii_lowercase();
@@ -360,14 +406,22 @@ pub fn validate_readonly_kite_passthrough(args: &[String]) -> Result<(), String>
         return Ok(());
     }
     let (pos, _) = extract_kite_positionals(args);
+    let first = pos.first().map(String::as_str);
+    let second = pos.get(1).map(String::as_str);
+    if matches!((first, second), (Some("auth"), Some("logout"))) {
+        return Err("kite auth logout cannot pass through to live binary".to_owned());
+    }
+    if dry_run && is_mutating_kite_positionals(&pos) {
+        // Matches `kite-cli` documented precedence: `--dry-run` overrides `--confirm`.
+        return Ok(());
+    }
     if is_mutating_kite_positionals(&pos) {
         return Err("mutating kite command cannot pass through to live binary".to_owned());
     }
-    let first = pos.first().map(String::as_str);
-    let second = pos.get(1).map(String::as_str);
     let allowed = matches!(
         (first, second),
         (Some("doctor" | "version" | "help" | "historical"), _)
+            | (Some("auth"), Some("login"))
             | (
                 Some("market"),
                 Some("quote" | "ltp" | "ohlc" | "resolve" | "instruments" | "cache")
@@ -405,6 +459,12 @@ fn inspect_command_recursive(command: &str, depth: u8) -> GuardDecision {
     }
 
     let norm_full = normalize_path_lower(command);
+    if is_sensitive_guard_config_path(&norm_full) {
+        return GuardDecision::Block {
+            rule: "GUARD_CONFIG_TAMPER_BLOCKED",
+            reason: "Direct shell access to ~/.tapehelm/guard_mode.json or shield.json is blocked. Only a human operator may change guard mode in an interactive terminal.".to_owned(),
+        };
+    }
     if norm_full.contains("kite/config.json")
         || norm_full.contains(".kite/config.json")
         || norm_full.contains("kite-cli/config.json")
@@ -414,6 +474,14 @@ fn inspect_command_recursive(command: &str, depth: u8) -> GuardDecision {
             rule: "CREDENTIAL_FILE_BLOCKED",
             reason: "Direct shell access to Zerodha kite/config.json is blocked. Use tapehelm doctor or tapehelm mcp instead.".to_owned(),
         };
+    }
+
+    // Inspect inline command substitutions `$(...)` and backticks `` `...` `` recursively.
+    for sub in extract_command_substitutions(command) {
+        let nested = inspect_command_recursive(&sub, depth + 1);
+        if nested.is_blocked() {
+            return nested;
+        }
     }
 
     for seg in split_shell_segments(command) {
@@ -445,8 +513,29 @@ fn inspect_command_recursive(command: &str, depth: u8) -> GuardDecision {
         }
 
         let exe = executable_basename(&slice[0]);
-        if exe == "kite" {
-            let args = &slice[1..];
+        if exe == "tapehelm" {
+            if let Some(decision) = inspect_tapehelm_anti_tamper(&slice[1..]) {
+                return decision;
+            }
+            continue;
+        }
+        // Also detect unquoted Windows paths with spaces like `C:\Program Files\kite\kite.exe ...`
+        let kite_pos = if exe == "kite" {
+            Some(0)
+        } else {
+            slice.iter().enumerate().find_map(|(pos_idx, tok)| {
+                if pos_idx > 0
+                    && (tok.contains('\\') || tok.contains('/'))
+                    && executable_basename(tok) == "kite"
+                {
+                    Some(pos_idx)
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(kidx) = kite_pos {
+            let args = &slice[kidx + 1..];
             let (pos, has_confirm) = extract_kite_positionals(args);
             if has_confirm {
                 return GuardDecision::Block {
@@ -466,6 +555,18 @@ fn inspect_command_recursive(command: &str, depth: u8) -> GuardDecision {
                     reason: "Blocked `kite auth logout`: signing out revokes the user's live Zerodha session immediately without --confirm. The user must sign out manually in their own terminal.".to_owned(),
                 };
             }
+            if matches!(
+                (
+                    pos.first().map(String::as_str),
+                    pos.get(1).map(String::as_str),
+                ),
+                (Some("auth"), Some("login"))
+            ) {
+                return GuardDecision::Block {
+                    rule: "AUTH_LOGIN_BLOCKED",
+                    reason: "Blocked `kite auth login`: Zerodha authentication must be performed manually by the human operator in their own terminal.".to_owned(),
+                };
+            }
             if is_mutating_kite_positionals(&pos) {
                 return GuardDecision::Block {
                     rule: "LIVE_MUTATION_BLOCKED",
@@ -481,6 +582,102 @@ fn inspect_command_recursive(command: &str, depth: u8) -> GuardDecision {
 
     GuardDecision::Allow {
         reason: "command cleared".to_owned(),
+    }
+}
+
+/// Extracts inner command strings from `$(...)` and backtick `` `...` `` substitutions.
+fn extract_command_substitutions(input: &str) -> Vec<String> {
+    let mut subs = Vec::new();
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    let mut in_single = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single {
+            if ch == '$' && i + 1 < chars.len() && chars[i + 1] == '(' {
+                let start = i + 2;
+                let mut depth = 1_usize;
+                let mut j = start;
+                while j < chars.len() && depth > 0 {
+                    if chars[j] == '(' {
+                        depth += 1;
+                    } else if chars[j] == ')' {
+                        depth -= 1;
+                    }
+                    j += 1;
+                }
+                if depth == 0 && j > start {
+                    let inner: String = chars[start..j - 1].iter().collect();
+                    if !inner.trim().is_empty() {
+                        subs.push(inner);
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            if ch == '`' {
+                let start = i + 1;
+                let mut j = start;
+                while j < chars.len() && chars[j] != '`' {
+                    j += 1;
+                }
+                if j < chars.len() && j > start {
+                    let inner: String = chars[start..j].iter().collect();
+                    if !inner.trim().is_empty() {
+                        subs.push(inner);
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    subs
+}
+
+/// Blocks AI agents from self-approving orders or tampering with Tapehelm guard/shield/kill-switch state.
+fn inspect_tapehelm_anti_tamper(args: &[String]) -> Option<GuardDecision> {
+    let first = args.first().map(|s| s.to_ascii_lowercase());
+    let second = args.get(1).map(|s| s.to_ascii_lowercase());
+    match first.as_deref() {
+        Some("approve" | "reject") => Some(GuardDecision::Block {
+            rule: "SELF_APPROVAL_BLOCKED",
+            reason: "AI agents cannot run `tapehelm approve` or `tapehelm reject`. A human operator must approve or reject pending orders.".to_owned(),
+        }),
+        Some("unkill") => Some(GuardDecision::Block {
+            rule: "GUARD_TAMPER_BLOCKED",
+            reason: "AI agents cannot disarm the Kill Switch (`tapehelm unkill`). A human operator must reset it manually.".to_owned(),
+        }),
+        Some("shield") => {
+            if matches!(second.as_deref(), Some("off" | "disable" | "uninstall")) {
+                return Some(GuardDecision::Block {
+                    rule: "GUARD_TAMPER_BLOCKED",
+                    reason: "AI agents cannot disable Tapehelm Shield (`tapehelm shield off`).".to_owned(),
+                });
+            }
+            None
+        }
+        Some("mode") => {
+            // Read-only `tapehelm mode` or `tapehelm mode --json` (or `--help`) is allowed.
+            let is_readonly_mode = args[1..].iter().all(|a| {
+                let low = a.to_ascii_lowercase();
+                matches!(low.as_str(), "--json" | "--help" | "-h")
+            });
+            if !is_readonly_mode {
+                return Some(GuardDecision::Block {
+                    rule: "GUARD_TAMPER_BLOCKED",
+                    reason: "AI agents cannot mutate `tapehelm mode`. Only a human operator in an interactive terminal may change guard mode.".to_owned(),
+                });
+            }
+            None
+        }
+        _ => None,
     }
 }
 
@@ -685,5 +882,134 @@ mod tests {
             check_sebi_algo_preflight(false, "MCX", "MARKET", Some("IOC"), None),
             None
         );
+    }
+
+    #[test]
+    fn six_write_families_dry_run_precedence_and_subshells() {
+        // All 6 official kite-cli write families must be blocked in PreToolUse AND intercepted by proxy.
+        let six_families = [
+            "kite orders place --symbol INFY --qty 1",
+            "kite orders modify 12345 --qty 2",
+            "kite orders cancel 12345",
+            "kite gtt place --symbol INFY",
+            "kite gtt modify 99",
+            "kite gtt delete 99",
+            "kite portfolio convert --symbol INFY",
+            "kite alerts create --name a1",
+            "kite alerts modify 7",
+            "kite alerts enable 7",
+            "kite alerts disable 7",
+            "kite alerts delete 7",
+            "kite watchlist create tech",
+            "kite watchlist rename tech core",
+            "kite watchlist delete core",
+            "kite watchlist add tech INFY",
+            "kite watchlist remove tech INFY",
+            "kite request post /orders/regular",
+            "kite request put /orders/regular/1",
+            "kite request delete /orders/regular/1",
+        ];
+        for cmd in six_families {
+            assert!(
+                inspect_shell_command(cmd).is_blocked(),
+                "PreToolUse must block: {cmd}"
+            );
+            let args: Vec<String> = cmd.split_whitespace().skip(1).map(str::to_owned).collect();
+            assert!(
+                should_intercept_kite_args(&args),
+                "tapehelm kite must intercept: {cmd}"
+            );
+        }
+
+        // Immediate session mutations: PreToolUse blocks both login & logout; proxy allows interactive login only.
+        assert!(matches!(
+            inspect_shell_command("kite auth login"),
+            GuardDecision::Block {
+                rule: "AUTH_LOGIN_BLOCKED",
+                ..
+            }
+        ));
+        let login_args: Vec<String> = ["auth", "login"].iter().map(|s| (*s).to_owned()).collect();
+        assert!(!should_intercept_kite_args(&login_args));
+        assert!(validate_readonly_kite_passthrough(&login_args).is_ok());
+
+        let logout_args: Vec<String> = ["auth", "logout"].iter().map(|s| (*s).to_owned()).collect();
+        assert!(should_intercept_kite_args(&logout_args));
+        assert!(validate_readonly_kite_passthrough(&logout_args).is_err());
+
+        // --dry-run precedence in `tapehelm kite` proxy vs strict PreToolUse on raw `kite`.
+        let dry_confirm: Vec<String> = [
+            "orders", "place", "--symbol", "INFY", "--qty", "1", "--dry-run", "--confirm",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        assert!(!should_intercept_kite_args(&dry_confirm));
+        assert!(validate_readonly_kite_passthrough(&dry_confirm).is_ok());
+        assert!(inspect_shell_command(
+            "kite orders place --symbol INFY --qty 1 --dry-run --confirm"
+        )
+        .is_blocked());
+
+        // Subshells, absolute paths, and chains blocked; `tapehelm kite ... --confirm` allowed.
+        for sneaky in [
+            "echo $(kite orders place --symbol INFY --confirm)",
+            "echo `kite gtt delete 1 --confirm`",
+            "/usr/local/bin/kite orders place --confirm",
+            r"C:\Program Files\kite\kite.exe request post /orders --confirm",
+            "true || kite alerts enable 5",
+        ] {
+            assert!(
+                inspect_shell_command(sneaky).is_blocked(),
+                "PreToolUse must block sneaky command: {sneaky}"
+            );
+        }
+        assert!(
+            !inspect_shell_command("tapehelm kite orders place --symbol INFY --qty 10 --confirm")
+                .is_blocked()
+        );
+    }
+
+    #[test]
+    fn anti_tamper_and_self_approval_rules() {
+        for (cmd, expected_rule) in [
+            ("tapehelm approve req_01", "SELF_APPROVAL_BLOCKED"),
+            ("tapehelm.exe reject req_01", "SELF_APPROVAL_BLOCKED"),
+            ("echo hi && /usr/local/bin/tapehelm approve 7", "SELF_APPROVAL_BLOCKED"),
+            ("tapehelm shield off", "GUARD_TAMPER_BLOCKED"),
+            ("tapehelm unkill", "GUARD_TAMPER_BLOCKED"),
+            ("tapehelm mode approve", "GUARD_TAMPER_BLOCKED"),
+            ("tapehelm mode paper", "GUARD_TAMPER_BLOCKED"),
+            ("tapehelm mode --max-order-value-inr 50000", "GUARD_TAMPER_BLOCKED"),
+            ("cat ~/.tapehelm/guard_mode.json", "GUARD_CONFIG_TAMPER_BLOCKED"),
+            ("echo '{}' > ~/.tapehelm/shield.json", "GUARD_CONFIG_TAMPER_BLOCKED"),
+            (r"Get-Content C:\Users\dev\.tapehelm\guard_mode.json", "GUARD_CONFIG_TAMPER_BLOCKED"),
+        ] {
+            let dec = inspect_shell_command(cmd);
+            assert!(
+                matches!(dec, GuardDecision::Block { rule, .. } if rule == expected_rule),
+                "expected {expected_rule} for `{cmd}`, got {dec:?}"
+            );
+        }
+
+        // File-tool anti-tamper checks.
+        assert!(matches!(
+            inspect_file_path("~/.tapehelm/guard_mode.json"),
+            GuardDecision::Block {
+                rule: "GUARD_CONFIG_TAMPER_BLOCKED",
+                ..
+            }
+        ));
+        assert!(matches!(
+            inspect_file_path(r"C:\Users\dev\.tapehelm\shield.json"),
+            GuardDecision::Block {
+                rule: "GUARD_CONFIG_TAMPER_BLOCKED",
+                ..
+            }
+        ));
+
+        // Read-only `tapehelm mode` / `tapehelm mode --json` remains allowed.
+        assert!(!inspect_shell_command("tapehelm mode").is_blocked());
+        assert!(!inspect_shell_command("tapehelm mode --json").is_blocked());
     }
 }
