@@ -104,12 +104,12 @@ export function RiskWorkspace({
   };
 
   const openAlgoUrl = `${window.location.origin}/api/v1`;
-  const agentInstallCmd = 'tapehelm agent install --target claude';
+  const agentInstallCmd = 'tapehelm init';
   const agentPrompt = `Set up Tapehelm as my local safety firewall and L2 paper sandbox for Zerodha kite-cli:
 1. Install tapehelm via install.ps1 (Windows) or install.sh (macOS/Linux).
-2. Preview: tapehelm agent install --target claude --dry-run (then install on confirm).
-3. Register zero-OAuth stdio MCP from: tapehelm mcp config
-4. Self-test: tapehelm hook check --command "kite orders place --symbol INFY --qty 10 --confirm" (must exit 2).`;
+2. Wire hooks & MCP: tapehelm init (or tapehelm agent install --client claude --dry-run).
+3. Enable transparent PATH shield: tapehelm shield on
+4. Self-test: tapehelm guard test (must pass 5/5 checks).`;
   const mcpJsonConfig = JSON.stringify(
     {
       mcpServers: {
@@ -190,29 +190,32 @@ export function RiskWorkspace({
                   key={item.id}
                   className="p-2.5 rounded border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
                   style={{
-                    borderColor: isPending ? 'var(--ask-border)' : 'var(--border-subtle)',
+                    borderColor: isPending ? 'var(--warn-border)' : 'var(--border-subtle)',
+                    borderLeft: isPending ? '3px solid var(--warn-rail)' : undefined,
                     background: 'var(--bg-elevated)',
                   }}
                 >
                   <div className="flex flex-col gap-0.5 min-w-0">
                     <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                      <span className="font-mono font-semibold" style={{ color: 'var(--text-primary)' }}>
+                      <span className="font-mono-num font-semibold" style={{ color: 'var(--text-primary)' }}>
                         {item.id}
                       </span>
                       <span className="th-badge th-badge-mono">{item.command_family}</span>
-                      <span className="th-badge">{item.status.toUpperCase()}</span>
+                      <span className={isPending ? 'th-badge th-badge-warn' : 'th-badge'}>
+                        {item.status.toUpperCase()}
+                      </span>
                       {isPending && item.code && (
-                        <span className="font-mono" style={{ color: 'var(--text-primary)' }}>
+                        <span className="font-mono-num font-semibold" style={{ color: 'var(--text-primary)' }}>
                           Code: {item.code}
                         </span>
                       )}
                       {isPending && (
-                        <span className="font-mono" style={{ color: 'var(--text-muted)' }}>
+                        <span className="font-mono-num" style={{ color: 'var(--text-muted)' }}>
                           {item.remaining_ttl_secs}s left
                         </span>
                       )}
                     </div>
-                    <code className="text-[11px] font-mono break-all" style={{ color: 'var(--text-secondary)' }}>
+                    <code className="text-[11px] font-mono-num break-all" style={{ color: 'var(--text-secondary)' }}>
                       kite {item.argv.join(' ')}
                     </code>
                   </div>
@@ -220,29 +223,29 @@ export function RiskWorkspace({
                     <div className="flex items-center gap-2 shrink-0">
                       <button
                         type="button"
+                        disabled={busy}
+                        onClick={() => void onRejectPending(item.id)}
+                        className="th-btn text-[11px] font-medium"
+                        style={{
+                          background: 'transparent',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--text-primary)',
+                        }}
+                      >
+                        Reject
+                      </button>
+                      <button
+                        type="button"
                         disabled={busy || !item.code}
                         onClick={() => item.code && void onApprovePending(item.id, item.code)}
                         className="th-btn text-[11px] font-semibold"
                         style={{
-                          background: 'var(--bid-fill)',
-                          borderColor: 'var(--bid-border)',
-                          color: 'var(--bid-fg)',
+                          background: 'var(--bid-btn)',
+                          borderColor: 'var(--bid-btn)',
+                          color: '#ffffff',
                         }}
                       >
                         Approve Live
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void onRejectPending(item.id)}
-                        className="th-btn text-[11px] font-semibold"
-                        style={{
-                          background: 'var(--ask-fill)',
-                          borderColor: 'var(--ask-border)',
-                          color: 'var(--ask-fg)',
-                        }}
-                      >
-                        Reject
                       </button>
                     </div>
                   )}

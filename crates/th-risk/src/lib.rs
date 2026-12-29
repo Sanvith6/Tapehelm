@@ -6,8 +6,9 @@ pub mod kernel;
 
 pub use guard::{
     check_sebi_algo_preflight, has_dry_run_flag, inspect_file_path, inspect_shell_command,
-    is_mutating_kite_positionals, is_sensitive_credential_path, is_sensitive_guard_config_path,
-    should_intercept_kite_args, validate_readonly_kite_passthrough, GuardDecision,
+    is_kite_credential_reveal_args, is_mutating_kite_positionals, is_sensitive_credential_path,
+    is_sensitive_guard_config_path, should_intercept_kite_args,
+    validate_readonly_kite_passthrough, GuardDecision,
 };
 pub use guard_mode::{
     load_guard_mode, load_guard_mode_from_path, parse_inr_to_paise, resolve_guard_mode_path,

@@ -98,7 +98,7 @@ cargo build --release -p th-cli
 Or run the 1-command onboarding directly in your terminal:
 
 ```sh
-# 1. Auto-detect AI IDEs (Antigravity, Claude Code, Cursor, Codex), wire hooks + MCP, and run 4/4 guard test
+# 1. Auto-detect AI IDEs (Antigravity, Claude Code, Cursor, Codex), wire hooks + MCP, and run 5/5 guard test
 tapehelm init
 
 # 2. Restart/reload MCP in your AI IDE, then optionally enable transparent terminal-wide `kite` protection:
@@ -162,6 +162,7 @@ Tapehelm is intentionally narrow. Do not treat paper fills or audit output as a 
 - **No broker RMS or margin rejections:** Pre-trade checks enforce local configured caps (`MAX_ORDER_VALUE`, `MAX_SYMBOL_EXPOSURE`, `DAILY_LOSS_KILL_SWITCH`, rate limits, and SEBI 2026 `MARKET`/commodity-`IOC` pre-flight rules), not Zerodha/Dhan SPAN, peak margin, or surveillance blocks.
 - **No auto-approve, batch approvals, or advisory claims:** Every live command in `approve` mode requires an explicit single-use 4-character human confirmation bound to the exact `argv` SHA-256. Zero signals, zero stock/IPO tips, zero telemetry, and zero credential/TOTP storage.
 - **Harness-layer guardrails (not OS/container isolation):** `PreToolUse` hooks, `tapehelm shield`, and `tapehelm agent shell` `PATH` shims are local agent-harness guardrails — strictly stronger than prompt-only `SKILL.md` rules, but not OS kernel or container isolation against an arbitrary script calling `subprocess.run` on an absolute `kite` path or making direct HTTP requests if Zerodha tokens sit in environment variables or shell history.
+- **CLI subcommand boundary (not full-screen TUI keystrokes):** `tapehelm shield` intercepts CLI write subcommands (`kite orders place ... --confirm`, `kite config show --reveal`, etc.), not interactive keystrokes placed inside `kite`'s full-screen terminal UI (`kite` TUI).
 
 ### Recommended Safe Setup
 

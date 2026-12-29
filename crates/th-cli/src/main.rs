@@ -391,11 +391,15 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
             .is_some_and(|h| h.join(".cursor").join("hooks.json").is_file());
         let console_file = agent::resolve_console_file_path();
         let console_active = console_file.as_ref().is_some_and(|p| p.is_file());
+        let gm = th_risk::load_guard_mode().mode;
+        let approval_ready = gm == th_risk::GuardMode::Approve && console_active;
         let payload = serde_json::json!({
             "ok": true,
             "offline": true,
             "version": env!("CARGO_PKG_VERSION"),
             "broker": broker,
+            "guard_mode": gm.as_str(),
+            "approval_ready": approval_ready,
             "config_loaded": cfg_path.is_some(),
             "config_path": cfg_path.as_ref().map(|p| p.display().to_string()),
             "hooks": {
@@ -610,9 +614,13 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
                     .filter(|e| e.get("verdict").and_then(serde_json::Value::as_str) == Some("BLOCKED"))
                     .count();
 
+                let gm = th_risk::load_guard_mode().mode;
+                let approval_ready = gm == th_risk::GuardMode::Approve && !tripped;
                 let payload = json!({
                     "online": true,
                     "console_url": base_url,
+                    "guard_mode": gm.as_str(),
+                    "approval_ready": approval_ready,
                     "kill_switch": if tripped { "LATCHED" } else { "ACTIVE" },
                     "kill_switch_tripped": tripped,
                     "kill_switch_reason": ks_reason,
@@ -670,9 +678,12 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
     let wal_file =
         wal_path.unwrap_or_else(|| Warehouse::default_path().join("live_console.wal"));
     let (tripped, ks_reason, frames) = inspect_offline_wal_kill_switch(&wal_file);
+    let gm = th_risk::load_guard_mode().mode;
     let payload = json!({
         "online": false,
         "console_url": serde_json::Value::Null,
+        "guard_mode": gm.as_str(),
+        "approval_ready": false,
         "kill_switch": if tripped { "LATCHED" } else { "ACTIVE" },
         "kill_switch_tripped": tripped,
         "kill_switch_reason": ks_reason,
@@ -1011,6 +1022,22 @@ fn cmd_mode(args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
     print_guard_mode(&updated, json_mode);
+    if !json_mode {
+        let online_url = agent::resolve_telemetry_target(None).and_then(|(u, tok)| {
+            let client = build_local_console_client().ok()?;
+            let ok = client
+                .get(format!("{u}/api/health"))
+                .header("X-Tapehelm-Token", &tok)
+                .send()
+                .is_ok_and(|r| r.status().is_success());
+            if ok { Some(u) } else { None }
+        });
+        if let Some(url) = online_url {
+            println!("Console:         ONLINE ({url}) — Two-Key Human Approval is ready.");
+        } else {
+            println!("Console:         OFFLINE — start 'tapehelm up' before running --confirm commands (approve mode fails closed while offline).");
+        }
+    }
     ExitCode::SUCCESS
 }
 

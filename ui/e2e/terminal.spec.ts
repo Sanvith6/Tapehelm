@@ -334,7 +334,8 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
       await riskPanel.getByRole('button', { name: 'Connect Bot / MCP' }).click();
       const dialog = page.getByRole('dialog', { name: 'Connect Strategy Bot or AI MCP Agent' });
       await expect(dialog).toBeVisible();
-      await expect(dialog).toContainText('tapehelm agent install --target claude');
+      await expect(dialog).toContainText('tapehelm init');
+      await expect(dialog).toContainText('tapehelm agent install --client claude');
       await dialog.getByRole('tab', { name: 'Local MCP (Zero-OAuth)' }).click();
       await expect(dialog).toContainText('paper_place_order');
       await dialog.getByRole('tab', { name: 'Kite Proxy & OpenAlgo' }).click();

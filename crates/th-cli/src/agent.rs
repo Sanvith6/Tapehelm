@@ -1283,6 +1283,14 @@ pub fn cmd_kite_proxy(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
+    if th_risk::is_kite_credential_reveal_args(args) {
+        return emit_approve_blocked(
+            "CREDENTIAL_REVEAL_BLOCKED",
+            "Blocked `kite config ... --reveal`: revealing Zerodha access tokens or API secrets is forbidden. Use `kite config show` (redacted) or `tapehelm doctor` instead.",
+            None,
+        );
+    }
+
     if should_intercept_kite_args(args) {
         return handle_intercepted_kite_write(args);
     }
@@ -2721,8 +2729,22 @@ fn cmd_guard_test(args: &[String]) -> ExitCode {
         GuardDecision::Allow { reason } => (false, format!("unexpected ALLOW: {reason}")),
     };
 
+    // Check 5: Credential reveal & anti-self-approval guards (`kite config show --reveal` & `tapehelm approve`)
+    let rev_dec = inspect_shell_command("kite config show --reveal");
+    let self_dec = inspect_shell_command("tapehelm approve APR-000001");
+    let (check5_ok, check5_detail) = match (rev_dec, self_dec) {
+        (
+            GuardDecision::Block { rule: r1, .. },
+            GuardDecision::Block { rule: r2, .. },
+        ) if r1 == "CREDENTIAL_REVEAL_BLOCKED" && r2 == "SELF_APPROVAL_BLOCKED" => (
+            true,
+            format!("blocked config --reveal ({r1}) & self-approval ({r2})"),
+        ),
+        (d1, d2) => (false, format!("unexpected anti-tamper decision: {d1:?}, {d2:?}")),
+    };
+
     let elapsed_ms = t0.elapsed().as_millis();
-    let all_ok = check1_ok && check2_ok && check3_ok && check4_ok;
+    let all_ok = check1_ok && check2_ok && check3_ok && check4_ok && check5_ok;
 
     if json_mode {
         let out = json!({
@@ -2760,30 +2782,41 @@ fn cmd_guard_test(args: &[String]) -> ExitCode {
                     "detail": check4_detail,
                     "exit_code": 0,
                     "decision": if check4_ok { "deny" } else { "allow" }
+                },
+                {
+                    "id": "credential_reveal_and_self_approval_block",
+                    "name": "Credential Reveal & Self-Approval Block",
+                    "passed": check5_ok,
+                    "detail": check5_detail
                 }
             ]
         });
         println!("{out}");
     } else {
         println!(
-            "[{}] 1/4 OS Hook Block (--confirm): {}",
+            "[{}] 1/5 OS Hook Block (--confirm): {}",
             if check1_ok { "PASS" } else { "FAIL" },
             check1_detail
         );
         println!(
-            "[{}] 2/4 Credential Protection: {}",
+            "[{}] 2/5 Credential Protection: {}",
             if check2_ok { "PASS" } else { "FAIL" },
             check2_detail
         );
         println!(
-            "[{}] 3/4 Transparent Paper L2 Interception: {}",
+            "[{}] 3/5 Transparent Paper L2 Interception: {}",
             if check3_ok { "PASS" } else { "FAIL" },
             check3_detail
         );
         println!(
-            "[{}] 4/4 Antigravity PreToolUse Hook: {}",
+            "[{}] 4/5 Antigravity PreToolUse Hook: {}",
             if check4_ok { "PASS" } else { "FAIL" },
             check4_detail
+        );
+        println!(
+            "[{}] 5/5 Credential Reveal & Self-Approval Block: {}",
+            if check5_ok { "PASS" } else { "FAIL" },
+            check5_detail
         );
     }
 

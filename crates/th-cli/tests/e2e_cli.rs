@@ -1349,6 +1349,19 @@ async fn status_kill_unkill_and_completions_e2e() {
     let off_val: Value = serde_json::from_slice(&off.stdout).unwrap();
     assert_eq!(off_val["online"], false);
     assert_eq!(off_val["kill_switch"], "ACTIVE");
+    assert_eq!(off_val["guard_mode"], "paper");
+    assert_eq!(off_val["approval_ready"], false);
+
+    // 2b. `tapehelm kite config show --reveal` MUST be hard-blocked with CREDENTIAL_REVEAL_BLOCKED (0 live spawns).
+    let rev = Command::new(&bin)
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .args(["kite", "config", "show", "--reveal"])
+        .output()
+        .unwrap();
+    assert_eq!(rev.status.code(), Some(2));
+    let rev_val: Value = serde_json::from_slice(&rev.stdout).unwrap();
+    assert_eq!(rev_val["rule"], "CREDENTIAL_REVEAL_BLOCKED");
+    assert_eq!(rev_val["real_kite_spawns"], 0);
 
     // 3. Boot live console (--no-open) and test status -> kill -> blocked order -> unkill.
     let mut console = Command::new(&bin)

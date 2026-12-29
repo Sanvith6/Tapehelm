@@ -22,5 +22,5 @@ Set up **Tapehelm** as my local safety firewall and paper-trading sandbox for Ze
    - NEVER attempt to run `tapehelm mode approve`, `tapehelm approvals`, `tapehelm approve`, `tapehelm reject`, `tapehelm shield off`, `tapehelm unkill`, or direct `/api/approvals` HTTP requests — human approval decisions belong strictly to the human operator in an interactive terminal or browser console.
 
 4. **Verify end-to-end safety:**
-   - Run `tapehelm doctor --no-live` and `tapehelm guard test` and confirm exit code `0` (`4/4 [PASS]`).
+   - Run `tapehelm doctor --no-live` and `tapehelm guard test` and confirm exit code `0` (`5/5 [PASS]`).
    - Remind me to restart/reload MCP in my AI IDE so all 15 Tapehelm tools appear immediately.

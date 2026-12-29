@@ -710,6 +710,7 @@ export default function App() {
         demoReplay={demoReplay}
         openOrdersCount={openOrdersCount}
         blockedRiskCount={blockedRiskCount}
+        pendingApprovalsCount={pendingApprovals.length}
         onTriggerKillSwitch={triggerKillSwitch}
         onResetKillSwitch={resetKillSwitch}
       />
@@ -718,7 +719,7 @@ export default function App() {
         <section
           aria-label="Pending Live Approvals"
           data-testid="pending-approvals-banner"
-          className="px-4 pt-3"
+          className="px-4 pt-3 max-w-[1640px] w-full mx-auto"
         >
           <div className="flex flex-col gap-2">
             {pendingApprovals.map((item) => {
@@ -730,87 +731,98 @@ export default function App() {
                       maximumFractionDigits: 2,
                     })}`
                   : null;
+              const totalTtlSecs = Math.max(
+                1,
+                Math.round((item.expires_at_epoch_ms - item.created_at_epoch_ms) / 1000) || 60,
+              );
+              const ttlPct = Math.max(
+                0,
+                Math.min(100, Math.round((item.remaining_ttl_secs / totalTtlSecs) * 100)),
+              );
               return (
-                <div
-                  key={item.id}
-                  className="th-panel p-3 flex flex-col md:flex-row md:items-center md:justify-between gap-3"
-                  style={{
-                    borderColor: 'var(--warn-border, var(--ask-border))',
-                    background: 'var(--bg-surface)',
-                  }}
-                >
-                  <div className="flex flex-col gap-1 min-w-0">
-                    <div className="flex flex-wrap items-center gap-2 text-[12px]">
-                      <span
-                        className="th-badge font-semibold"
-                        style={{
-                          background: 'var(--ask-fill)',
-                          borderColor: 'var(--ask-border)',
-                          color: 'var(--ask-fg)',
-                        }}
-                      >
-                        PENDING LIVE APPROVAL
-                      </span>
-                      <span className="font-mono font-semibold" style={{ color: 'var(--text-primary)' }}>
-                        {item.id}
-                      </span>
-                      <span className="th-badge th-badge-mono">{item.command_family}</span>
-                      {estInr && (
-                        <span className="font-mono text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                          Est. {estInr}
-                        </span>
-                      )}
-                      <span className="font-mono text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                        Expires in {item.remaining_ttl_secs}s
-                      </span>
-                      {item.code && (
+                <div key={item.id} className="th-approval-card">
+                  <div className="p-3.5 flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+                    <div className="flex flex-col gap-2 min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                        <span className="th-badge th-badge-warn">PENDING LIVE APPROVAL</span>
                         <span
-                          className="font-mono text-[12px] px-1.5 py-0.5 rounded border"
+                          className="font-mono-num font-semibold"
+                          style={{ color: 'var(--text-primary)' }}
+                        >
+                          {item.id}
+                        </span>
+                        <span className="th-badge th-badge-mono">{item.command_family}</span>
+                        {item.code && (
+                          <span
+                            className="font-mono-num text-[12px] font-semibold px-2 py-0.5 rounded border"
+                            style={{
+                              borderColor: 'var(--warn-border)',
+                              color: 'var(--text-primary)',
+                              background: 'var(--bg-elevated)',
+                            }}
+                          >
+                            Code: {item.code}
+                          </span>
+                        )}
+                        <span
+                          className="font-mono-num text-[12px]"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          Expires in {item.remaining_ttl_secs}s
+                        </span>
+                      </div>
+                      <code className="th-approval-cmd">kite {item.argv.join(' ')}</code>
+                    </div>
+
+                    <div className="flex items-center gap-3 shrink-0 md:pl-3 md:border-l" style={{ borderColor: 'var(--border-hairline)' }}>
+                      {estInr && (
+                        <div className="flex flex-col items-end pr-1">
+                          <span
+                            className="text-[11px] font-medium"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            Est. Notional
+                          </span>
+                          <span
+                            className="font-mono-num text-[18px] font-semibold tracking-[-0.02em]"
+                            style={{ color: 'var(--text-primary)' }}
+                          >
+                            {estInr}
+                          </span>
+                        </div>
+                      )}
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void rejectPending(item.id)}
+                          className="th-btn font-medium"
                           style={{
+                            background: 'transparent',
                             borderColor: 'var(--border-strong)',
                             color: 'var(--text-primary)',
-                            background: 'var(--bg-elevated)',
                           }}
                         >
-                          Code: {item.code}
-                        </span>
-                      )}
+                          Reject
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy || !item.code}
+                          onClick={() => item.code && void approvePending(item.id, item.code)}
+                          className="th-btn font-semibold"
+                          style={{
+                            background: 'var(--bid-btn)',
+                            borderColor: 'var(--bid-btn)',
+                            color: '#ffffff',
+                          }}
+                        >
+                          Approve Live
+                        </button>
+                      </div>
                     </div>
-                    <code
-                      className="text-[12px] font-mono break-all"
-                      style={{ color: 'var(--text-primary)' }}
-                    >
-                      kite {item.argv.join(' ')}
-                    </code>
                   </div>
-
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      disabled={busy || !item.code}
-                      onClick={() => item.code && void approvePending(item.id, item.code)}
-                      className="th-btn font-semibold"
-                      style={{
-                        background: 'var(--bid-fill)',
-                        borderColor: 'var(--bid-border)',
-                        color: 'var(--bid-fg)',
-                      }}
-                    >
-                      Approve Live
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void rejectPending(item.id)}
-                      className="th-btn font-semibold"
-                      style={{
-                        background: 'var(--ask-fill)',
-                        borderColor: 'var(--ask-border)',
-                        color: 'var(--ask-fg)',
-                      }}
-                    >
-                      Reject
-                    </button>
+                  <div className="th-approval-ttl-track" aria-hidden="true">
+                    <div className="th-approval-ttl-bar" style={{ width: `${ttlPct}%` }} />
                   </div>
                 </div>
               );

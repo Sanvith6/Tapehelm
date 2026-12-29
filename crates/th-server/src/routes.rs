@@ -184,6 +184,7 @@ async fn api_health(State(state): State<AppState>) -> Response {
         "user_id": user_id,
         "session_nudge": session_nudge,
         "mode": mode_str,
+        "guard_mode": th_risk::load_guard_mode().mode.as_str(),
         "demo_replay": demo_replay,
         "kill_switch_tripped": kill_switch_tripped,
         "wal_seq": wal_seq,

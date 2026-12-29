@@ -77,29 +77,47 @@ label.th-dropzone:focus-within {
   gap: 12px;
 }
 
-/* Serene 56px Sticky Command Header (blur strictly on topbar, never cards) */
+/* Crisp 50px Sticky Command Header (Solid surface, zero blur) */
 .th-topbar {
   min-height: var(--topbar-height);
   background: var(--bg-topbar);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--border-hairline);
-  padding: 6px 16px;
+  padding: 0 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 8px 12px;
+  gap: 0 12px;
   position: sticky;
   top: 0;
   z-index: 30;
   max-width: 100%;
 }
 
-/* Topbar Navigation Tabs — Soft Pill Indicator */
+.th-version-tag {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-xs);
+  padding: 1px 5px;
+  line-height: 1.35;
+}
+
+.th-telemetry-divider {
+  width: 1px;
+  height: 14px;
+  background: var(--border-hairline);
+  flex-shrink: 0;
+}
+
+/* Topbar Navigation Tabs — Crisp Institutional Underline */
 .th-top-nav {
   display: inline-flex;
-  align-items: center;
+  align-items: stretch;
   gap: 2px;
   max-width: 100%;
   overflow-x: auto;
@@ -234,20 +252,23 @@ label.th-dropzone:focus-within {
 
 .th-top-tab {
   position: relative;
+  height: var(--topbar-height);
   border: none;
+  border-bottom: 2px solid transparent;
   background: transparent;
   color: var(--text-secondary);
   font-family: var(--font-sans);
   font-size: 13px;
   font-weight: 500;
-  padding: 6px 11px;
-  border-radius: var(--radius-sm);
+  padding: 0 11px;
+  border-radius: 0;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   gap: 6px;
   white-space: nowrap;
-  transition: background-color var(--transition-fast), color var(--transition-fast);
+  transition: color var(--transition-fast), border-color var(--transition-fast),
+    background-color var(--transition-fast);
 }
 
 .th-top-tab:hover {
@@ -257,8 +278,57 @@ label.th-dropzone:focus-within {
 
 .th-top-tab[aria-selected='true'] {
   color: var(--text-primary);
-  background: var(--bg-elevated);
+  border-bottom-color: var(--accent-primary);
+  background: transparent;
   font-weight: 600;
+}
+
+@media (max-width: 820px) {
+  .th-topbar {
+    padding: 6px 12px;
+    gap: 6px 10px;
+  }
+  .th-top-tab {
+    height: 36px;
+    padding: 0 9px;
+  }
+}
+
+/* Signature Two-Key Pending Approval Banner (3px Amber Accent Rail + Shrinking TTL Bar) */
+.th-approval-card {
+  background: var(--bg-panel);
+  border: 1px solid var(--warn-border);
+  border-left: 3px solid var(--warn-rail);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.th-approval-cmd {
+  display: block;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  padding: 6px 9px;
+  word-break: break-all;
+}
+
+.th-approval-ttl-track {
+  width: 100%;
+  height: 2px;
+  background: var(--border-subtle);
+  overflow: hidden;
+}
+
+.th-approval-ttl-bar {
+  height: 100%;
+  background: var(--warn-rail);
+  transition: width 300ms linear;
 }
 
 /* Secondary Segmented Tabs (Blotter, Filter, Autopsy Detail) */
