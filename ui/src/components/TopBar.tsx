@@ -28,6 +28,7 @@ interface TopBarProps {
   demoReplay?: boolean;
   openOrdersCount: number;
   blockedRiskCount: number;
+  pendingApprovalsCount?: number;
   onTriggerKillSwitch: () => Promise<void>;
   onResetKillSwitch: () => Promise<void>;
 }
@@ -50,6 +51,7 @@ export function TopBar({
   demoReplay = false,
   openOrdersCount,
   blockedRiskCount,
+  pendingApprovalsCount = 0,
   onTriggerKillSwitch,
   onResetKillSwitch,
 }: TopBarProps) {
@@ -137,15 +139,16 @@ export function TopBar({
     : health?.authenticated
       ? 'th-dot-live'
       : 'th-dot-warn';
+  const guardModeApprove = health?.guard_mode === 'approve';
 
   return (
     <>
       <header className="th-topbar">
-        {/* Left: Brand Mark + Serene Workspace Navigation */}
+        {/* Left: Brand Mark + Underline Workspace Navigation */}
         <div className="flex items-center gap-3 sm:gap-5 flex-wrap min-w-0 max-w-full">
           <div className="flex items-center gap-2 shrink-0">
             <span className="flex items-center" style={{ color: 'var(--text-primary)' }}>
-              <TapehelmMark size={19} />
+              <TapehelmMark size={18} />
             </span>
             <h1
               className="m-0 font-sans text-[14px] font-semibold tracking-[-0.02em]"
@@ -153,6 +156,7 @@ export function TopBar({
             >
               Tapehelm
             </h1>
+            <span className="th-version-tag">v0.4.0</span>
           </div>
 
           <div className="th-top-nav" role="tablist" aria-label="Trading workspaces">
@@ -188,6 +192,15 @@ export function TopBar({
                       {openOrdersCount}
                     </span>
                   )}
+                  {item.id === 'risk' && pendingApprovalsCount > 0 && (
+                    <span
+                      className="px-1.5 py-0 rounded-full font-mono-num text-[11px]"
+                      style={{ background: 'var(--warn-fill)', color: 'var(--warn-fg)' }}
+                      title={`${pendingApprovalsCount} pending live approval(s)`}
+                    >
+                      {pendingApprovalsCount}
+                    </span>
+                  )}
                   {item.id === 'risk' && blockedRiskCount > 0 && (
                     <span
                       className="px-1.5 py-0 rounded-full font-mono-num text-[11px]"
@@ -202,10 +215,10 @@ export function TopBar({
           </div>
         </div>
 
-        {/* Right: Quiet Telemetry Readout + Theme Switcher + Kill Switch */}
-        <div className="flex items-center gap-3 shrink-0">
+        {/* Right: Hairline-Divided Telemetry + Guard Mode Chip + Theme + Kill Switch */}
+        <div className="flex items-center gap-2.5 shrink-0">
           <div
-            className="hidden sm:flex items-center gap-2 text-[12px]"
+            className="hidden sm:flex items-center gap-2.5 text-[12px]"
             style={{ color: 'var(--text-secondary)' }}
             title={
               wsConnected
@@ -213,11 +226,28 @@ export function TopBar({
                 : 'Reconnecting live stream (HTTP fallback)'
             }
           >
-            <span className={`th-dot ${dotClass}`} />
-            <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
-              {feedLabel}
+            <span className="inline-flex items-center gap-1.5">
+              <span className={`th-dot ${dotClass}`} />
+              <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                {feedLabel}
+              </span>
             </span>
-            <span style={{ color: 'var(--border-strong)' }}>·</span>
+            <span className="th-telemetry-divider" aria-hidden="true" />
+            <span
+              className={
+                guardModeApprove
+                  ? 'th-badge th-badge-warn th-badge-mono'
+                  : 'th-badge th-badge-mono'
+              }
+              title={
+                guardModeApprove
+                  ? 'Two-key human approval gate active (tapehelm mode approve)'
+                  : 'Strict paper-only mode (live broker execution locked)'
+              }
+            >
+              {guardModeApprove ? 'APPROVE GATE' : 'PAPER LOCKED'}
+            </span>
+            <span className="th-telemetry-divider" aria-hidden="true" />
             <span
               className="font-mono-num"
               style={{ color: 'var(--text-muted)' }}

@@ -1,73 +1,75 @@
-/* Tapehelm Dual-Theme Design System — Obsidian Dark & Alabaster Daylight (CSP 'self' Safe) */
+/* Tapehelm Dual-Theme Design System — Obsidian Desk Dark & Kite Studio Light (CSP 'self' Safe) */
 
 :root,
 :root[data-theme='dark'] {
   color-scheme: dark;
 
-  /* 4-Tier Stepped Dark Obsidian Surfaces */
+  /* 4-Tier Stepped Obsidian Desk Surfaces */
   --bg-canvas: #09090b;
-  --bg-panel: #101013;
-  --bg-elevated: #17171b;
-  --bg-subtle: #1e1e24;
-  --bg-topbar: rgba(16, 16, 19, 0.86);
+  --bg-panel: #111216;
+  --bg-elevated: #171920;
+  --bg-subtle: #1e212b;
+  --bg-topbar: #0d0e12;
   --bg-hover: rgba(255, 255, 255, 0.036);
-  --bg-active: rgba(255, 255, 255, 0.065);
+  --bg-active: rgba(255, 255, 255, 0.068);
 
-  /* Structural Hairlines & Shadows */
-  --border-subtle: rgba(255, 255, 255, 0.045);
-  --border-hairline: rgba(255, 255, 255, 0.075);
-  --border-strong: rgba(255, 255, 255, 0.14);
-  --border-focus: rgba(228, 228, 231, 0.42);
+  /* Crisp 1px Structural Hairlines (Zero Decorative Card Shadows) */
+  --border-subtle: #1b1e27;
+  --border-hairline: #22252e;
+  --border-strong: #2f3442;
+  --border-focus: #3b82f6;
   --shadow-card: none;
-  --shadow-toast: 0 12px 32px rgba(0, 0, 0, 0.55);
+  --shadow-toast: 0 12px 28px rgba(0, 0, 0, 0.55);
 
   /* Typography Hierarchy (WCAG 2.1 AA >= 4.5:1 Verified via axe-core) */
-  --text-primary: #f4f4f5;
-  --text-secondary: #a1a1aa;
-  --text-muted: #8e8e98;
+  --text-primary: #f4f5f7;
+  --text-secondary: #a1a7b5;
+  --text-muted: #8b92a5;
 
   /* Bid / Buy / Positive / Armed */
-  --bid-fg: #34d399;
-  --bid-fill: rgba(16, 185, 129, 0.14);
-  --bid-fill-strong: rgba(16, 185, 129, 0.22);
-  --bid-border: rgba(52, 211, 153, 0.28);
-  --bid-btn: #047857;
-  --bid-btn-hover: #065f46;
+  --bid-fg: #22c55e;
+  --bid-fill: rgba(34, 197, 94, 0.12);
+  --bid-fill-strong: rgba(34, 197, 94, 0.2);
+  --bid-border: rgba(34, 197, 94, 0.28);
+  --bid-btn: #15803d;
+  --bid-btn-hover: #166534;
 
   /* Ask / Sell / Negative / Blocked */
   --ask-fg: #f87171;
-  --ask-fill: rgba(239, 68, 68, 0.14);
-  --ask-fill-strong: rgba(239, 68, 68, 0.22);
-  --ask-border: rgba(248, 113, 113, 0.28);
+  --ask-fill: rgba(239, 68, 68, 0.12);
+  --ask-fill-strong: rgba(239, 68, 68, 0.2);
+  --ask-border: rgba(239, 68, 68, 0.3);
   --ask-btn: #dc2626;
-  --ask-btn-hover: #ef4444;
+  --ask-btn-hover: #b91c1c;
 
-  /* Warning / Latched / Pending */
-  --warn-fg: #fbbf24;
-  --warn-fill: rgba(251, 191, 36, 0.12);
-  --warn-border: rgba(251, 191, 36, 0.28);
+  /* Warning / Pending Approval / Latched */
+  --warn-fg: #f59e0b;
+  --warn-rail: #f59e0b;
+  --warn-fill: rgba(245, 158, 11, 0.12);
+  --warn-border: rgba(245, 158, 11, 0.34);
 
-  /* Analytical Accent / VWAP / Flip */
-  --vwap-fg: #38bdf8;
-  --vwap-fill: rgba(56, 189, 248, 0.12);
-  --vwap-border: rgba(56, 189, 248, 0.26);
+  /* Analytical Accent / Active Tab / VWAP */
+  --accent-primary: #3b82f6;
+  --vwap-fg: #60a5fa;
+  --vwap-fill: rgba(59, 130, 246, 0.12);
+  --vwap-border: rgba(59, 130, 246, 0.28);
 
   /* Theme-Aware SVG Chart Tokens */
   --chart-bg: #09090b;
-  --chart-line: #f4f4f5;
-  --chart-area: rgba(244, 244, 245, 0.055);
-  --chart-grid: rgba(255, 255, 255, 0.06);
-  --chart-axis: #71717a;
+  --chart-line: #f4f5f7;
+  --chart-area: rgba(244, 245, 247, 0.05);
+  --chart-grid: rgba(255, 255, 255, 0.055);
+  --chart-axis: #8b92a5;
   --chart-zero: rgba(255, 255, 255, 0.22);
   --chart-crosshair: rgba(255, 255, 255, 0.28);
-  --chart-pill-bg: #f4f4f5;
+  --chart-pill-bg: #f4f5f7;
   --chart-pill-fg: #09090b;
-  --chart-savings-fill: rgba(16, 185, 129, 0.11);
-  --atm-row-bg: rgba(56, 189, 248, 0.06);
-  --call-oi-bar: rgba(16, 185, 129, 0.16);
-  --put-oi-bar: rgba(239, 68, 68, 0.16);
-  --scrollbar-thumb: #27272a;
-  --scrollbar-thumb-hover: #3f3f46;
+  --chart-savings-fill: rgba(34, 197, 94, 0.11);
+  --atm-row-bg: rgba(59, 130, 246, 0.07);
+  --call-oi-bar: rgba(34, 197, 94, 0.15);
+  --put-oi-bar: rgba(239, 68, 68, 0.15);
+  --scrollbar-thumb: #262934;
+  --scrollbar-thumb-hover: #3b4052;
 
   /* Font Stacks — Sans for UI Chrome, Tabular Mono strictly for Numerals & IDs */
   --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
@@ -75,76 +77,78 @@
     monospace;
 
   /* Geometry & Motion */
-  --topbar-height: 56px;
+  --topbar-height: 50px;
   --row-height: 28px;
   --radius-xs: 4px;
   --radius-sm: 6px;
   --radius-md: 8px;
-  --transition-fast: 130ms cubic-bezier(0.16, 1, 0.3, 1);
+  --transition-fast: 150ms cubic-bezier(0.2, 0, 0, 1);
 }
 
 :root[data-theme='light'] {
   color-scheme: light;
 
-  /* Alabaster Daylight Surfaces (Stripe / Linear / Koyfin Craft) */
+  /* Kite Studio Light Surfaces */
   --bg-canvas: #f6f7f9;
   --bg-panel: #ffffff;
   --bg-elevated: #f1f3f6;
-  --bg-subtle: #e9ecf1;
-  --bg-topbar: rgba(255, 255, 255, 0.88);
+  --bg-subtle: #e7eaf0;
+  --bg-topbar: #ffffff;
   --bg-hover: rgba(15, 23, 42, 0.036);
   --bg-active: rgba(15, 23, 42, 0.065);
 
-  /* Crisp Light Hairlines & Whisper Card Elevation */
-  --border-subtle: rgba(15, 23, 42, 0.055);
-  --border-hairline: rgba(15, 23, 42, 0.085);
-  --border-strong: rgba(15, 23, 42, 0.16);
-  --border-focus: rgba(15, 23, 42, 0.38);
-  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04);
-  --shadow-toast: 0 10px 28px rgba(15, 23, 42, 0.12);
+  /* Crisp Light Hairlines (Flat Disciplined Borders) */
+  --border-subtle: #eceef2;
+  --border-hairline: #e2e5ec;
+  --border-strong: #cdd3df;
+  --border-focus: #2563eb;
+  --shadow-card: none;
+  --shadow-toast: 0 10px 24px rgba(15, 23, 42, 0.12);
 
   /* Slate Ink Hierarchy (WCAG 2.1 AA >= 4.5:1 Verified via axe-core) */
   --text-primary: #0f172a;
   --text-secondary: #475569;
-  --text-muted: #526074;
+  --text-muted: #556075;
 
   /* Deepened WCAG-AA Semantic Colors for White & Tinted Light Surfaces (>= 5.0:1) */
   --bid-fg: #065f46;
-  --bid-fill: rgba(5, 150, 105, 0.12);
-  --bid-fill-strong: rgba(5, 150, 105, 0.16);
-  --bid-border: rgba(5, 150, 105, 0.28);
-  --bid-btn: #047857;
-  --bid-btn-hover: #065f46;
+  --bid-fill: rgba(21, 128, 61, 0.09);
+  --bid-fill-strong: rgba(21, 128, 61, 0.15);
+  --bid-border: rgba(21, 128, 61, 0.26);
+  --bid-btn: #15803d;
+  --bid-btn-hover: #166534;
 
   --ask-fg: #b91c1c;
-  --ask-fill: rgba(220, 38, 38, 0.1);
-  --ask-fill-strong: rgba(220, 38, 38, 0.15);
-  --ask-border: rgba(220, 38, 38, 0.26);
+  --ask-fill: rgba(185, 28, 28, 0.09);
+  --ask-fill-strong: rgba(185, 28, 28, 0.14);
+  --ask-border: rgba(185, 28, 28, 0.26);
   --ask-btn: #b91c1c;
   --ask-btn-hover: #991b1b;
 
   --warn-fg: #92400e;
-  --warn-fill: rgba(180, 83, 9, 0.1);
-  --warn-border: rgba(180, 83, 9, 0.26);
+  --warn-rail: #d97706;
+  --warn-fill: rgba(180, 83, 9, 0.09);
+  --warn-border: rgba(180, 83, 9, 0.28);
 
-  --vwap-fg: #0369a1;
-  --vwap-fill: rgba(2, 132, 199, 0.1);
-  --vwap-border: rgba(2, 132, 199, 0.26);
+  --accent-primary: #2563eb;
+  --vwap-fg: #1d4ed8;
+  --vwap-fill: rgba(37, 99, 235, 0.09);
+  --vwap-border: rgba(37, 99, 235, 0.26);
 
   /* Theme-Aware Light Chart Tokens */
   --chart-bg: #fafbfc;
   --chart-line: #0f172a;
-  --chart-area: rgba(15, 23, 42, 0.055);
+  --chart-area: rgba(15, 23, 42, 0.05);
   --chart-grid: rgba(15, 23, 42, 0.07);
-  --chart-axis: #64748b;
+  --chart-axis: #556075;
   --chart-zero: rgba(15, 23, 42, 0.22);
   --chart-crosshair: rgba(15, 23, 42, 0.28);
   --chart-pill-bg: #0f172a;
   --chart-pill-fg: #ffffff;
-  --chart-savings-fill: rgba(5, 150, 105, 0.12);
-  --atm-row-bg: rgba(2, 132, 199, 0.06);
-  --call-oi-bar: rgba(5, 150, 105, 0.13);
-  --put-oi-bar: rgba(220, 38, 38, 0.12);
+  --chart-savings-fill: rgba(21, 128, 61, 0.11);
+  --atm-row-bg: rgba(37, 99, 235, 0.06);
+  --call-oi-bar: rgba(21, 128, 61, 0.12);
+  --put-oi-bar: rgba(185, 28, 28, 0.11);
   --scrollbar-thumb: #cbd5e1;
   --scrollbar-thumb-hover: #94a3b8;
 }

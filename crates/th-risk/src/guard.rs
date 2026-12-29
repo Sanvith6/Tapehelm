@@ -276,7 +276,13 @@ fn extract_kite_positionals(args: &[String]) -> (Vec<String>, bool) {
     while i < args.len() {
         let tok = args[i].as_str();
         let low = tok.to_ascii_lowercase();
-        if low == "--confirm" || low.starts_with("--confirm=") {
+        if low == "--confirm"
+            || low == "--confirm=true"
+            || low == "--confirm=1"
+            || (low.starts_with("--confirm=")
+                && low != "--confirm=false"
+                && low != "--confirm=0")
+        {
             has_confirm = true;
             i += 1;
             continue;
@@ -325,6 +331,30 @@ fn extract_kite_positionals(args: &[String]) -> (Vec<String>, bool) {
         i += 1;
     }
     (positionals, has_confirm)
+}
+
+/// Returns `true` when `args` invokes `kite config` with a token-revealing flag
+/// (`--reveal`, `--reveal=true`, `--reveal=1`, `--show-token`, etc.).
+#[must_use]
+pub fn is_kite_credential_reveal_args(args: &[String]) -> bool {
+    let (pos, _) = extract_kite_positionals(args);
+    let is_config = pos.first().map(String::as_str) == Some("config");
+    if !is_config {
+        return false;
+    }
+    args.iter().any(|a| {
+        let low = a.to_ascii_lowercase();
+        low == "--reveal"
+            || low == "--reveal=true"
+            || low == "--reveal=1"
+            || low == "--show-token"
+            || low == "--show-token=true"
+            || low == "--show-token=1"
+            || (low.starts_with("--reveal=") && low != "--reveal=false" && low != "--reveal=0")
+            || (low.starts_with("--show-token=")
+                && low != "--show-token=false"
+                && low != "--show-token=0")
+    })
 }
 
 /// Returns `true` when `--dry-run` (or `--dry-run=true`) is present in `args`.
@@ -423,6 +453,7 @@ pub fn validate_readonly_kite_passthrough(args: &[String]) -> Result<(), String>
     let allowed = matches!(
         (first, second),
         (Some("doctor" | "version" | "help" | "historical"), _)
+            | (Some("config"), Some("show"))
             | (Some("auth"), Some("login"))
             | (
                 Some("market"),
@@ -544,6 +575,12 @@ fn inspect_command_recursive(command: &str, depth: u8) -> GuardDecision {
         };
         if let Some(kidx) = kite_pos {
             let args = &slice[kidx + 1..];
+            if is_kite_credential_reveal_args(args) {
+                return GuardDecision::Block {
+                    rule: "CREDENTIAL_REVEAL_BLOCKED",
+                    reason: "Blocked `kite config ... --reveal`: revealing Zerodha access tokens or API secrets is forbidden. Use `kite config show` (redacted) or `tapehelm doctor` instead.".to_owned(),
+                };
+            }
             let (pos, has_confirm) = extract_kite_positionals(args);
             if has_confirm {
                 return GuardDecision::Block {
@@ -1025,5 +1062,32 @@ mod tests {
         // Read-only `tapehelm mode` / `tapehelm mode --json` remains allowed.
         assert!(!inspect_shell_command("tapehelm mode").is_blocked());
         assert!(!inspect_shell_command("tapehelm mode --json").is_blocked());
+    }
+
+    #[test]
+    fn blocks_kite_config_reveal_and_confirm_variants_but_allows_redacted_config_show() {
+        for cmd in [
+            "kite config show --reveal",
+            "kite config show --REVEAL=true",
+            "kite config show --show-token",
+            "echo ok && kite config show --reveal=1",
+            "kite orders place --symbol INFY --qty 1 --confirm=true",
+            "kite gtt delete 12 --CONFIRM=1",
+            "kite request post /orders/regular --confirm=TRUE",
+        ] {
+            let dec = inspect_shell_command(cmd);
+            assert!(dec.is_blocked(), "expected BLOCK for `{cmd}`, got {dec:?}");
+        }
+        assert!(matches!(
+            inspect_shell_command("kite config show --reveal"),
+            GuardDecision::Block {
+                rule: "CREDENTIAL_REVEAL_BLOCKED",
+                ..
+            }
+        ));
+        assert!(!inspect_shell_command("kite config show").is_blocked());
+        let benign: Vec<String> = ["config", "show"].iter().map(|s| (*s).to_owned()).collect();
+        assert!(!is_kite_credential_reveal_args(&benign));
+        assert!(validate_readonly_kite_passthrough(&benign).is_ok());
     }
 }

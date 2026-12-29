@@ -390,13 +390,14 @@ fn guard_test_cli_text_and_json_pass_without_spawning_mock_kite() {
         String::from_utf8_lossy(&text_out.stderr)
     );
     let txt = String::from_utf8_lossy(&text_out.stdout);
-    assert!(txt.contains("[PASS] 1/4 OS Hook Block (--confirm)"), "{txt}");
-    assert!(txt.contains("[PASS] 2/4 Credential Protection"), "{txt}");
+    assert!(txt.contains("[PASS] 1/5 OS Hook Block (--confirm)"), "{txt}");
+    assert!(txt.contains("[PASS] 2/5 Credential Protection"), "{txt}");
     assert!(
-        txt.contains("[PASS] 3/4 Transparent Paper L2 Interception"),
+        txt.contains("[PASS] 3/5 Transparent Paper L2 Interception"),
         "{txt}"
     );
-    assert!(txt.contains("[PASS] 4/4 Antigravity PreToolUse Hook"), "{txt}");
+    assert!(txt.contains("[PASS] 4/5 Antigravity PreToolUse Hook"), "{txt}");
+    assert!(txt.contains("[PASS] 5/5 Credential Reveal & Self-Approval Block"), "{txt}");
     assert!(txt.contains("real_kite_spawns=0"), "{txt}");
 
     let json_out = Command::new(&bin)
@@ -412,7 +413,7 @@ fn guard_test_cli_text_and_json_pass_without_spawning_mock_kite() {
     assert_eq!(v["ok"], true);
     assert_eq!(v["real_kite_spawns"], 0);
     let checks = v["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 4);
+    assert_eq!(checks.len(), 5);
     assert!(checks.iter().all(|c| c["passed"] == true));
     assert_eq!(checks[2]["paper"], true);
     assert_eq!(checks[2]["live_confirm_blocked"], true);
@@ -420,6 +421,7 @@ fn guard_test_cli_text_and_json_pass_without_spawning_mock_kite() {
     assert_eq!(checks[3]["id"], "antigravity_pretooluse_hook");
     assert_eq!(checks[3]["exit_code"], 0);
     assert_eq!(checks[3]["decision"], "deny");
+    assert_eq!(checks[4]["id"], "credential_reveal_and_self_approval_block");
 }
 
 #[tokio::test]
