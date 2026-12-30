@@ -231,6 +231,45 @@ export function buildProofCardData(audit, brokerLabel = 'ZERODHA CONSOLE', maskR
   };
 }
 
+/**
+ * Formats an auto-recap countdown in seconds into a compact pill string (e.g. `14m`, `1h 20m`, `45s`).
+ */
+export function formatRecapTimer(remainingSecs) {
+  if (typeof remainingSecs !== 'number' || !Number.isFinite(remainingSecs) || remainingSecs < 0) {
+    return null;
+  }
+  const secs = Math.floor(remainingSecs);
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
+}
+
+/**
+ * Classifies the live NSE regular market session strictly from UTC epoch ms in IST (+05:30).
+ * - Mon–Fri 09:00..09:15 IST -> `NSE: Pre-Open`
+ * - Mon–Fri 09:15..15:30 IST -> `NSE Feed: Live`
+ * - Otherwise (after 15:30 IST, before 09:00 IST, Sat/Sun) -> `NSE: Closed (Last Tick)`
+ */
+export function getNseMarketSessionLabel(nowUtcMs) {
+  const safeMs = typeof nowUtcMs === 'number' && Number.isFinite(nowUtcMs) ? nowUtcMs : Date.now();
+  const ist = new Date(safeMs + 330 * 60_000);
+  const day = ist.getUTCDay(); // 0 = Sun, 6 = Sat
+  if (day === 0 || day === 6) {
+    return 'NSE: Closed (Last Tick)';
+  }
+  const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  if (mins >= 9 * 60 && mins < 9 * 60 + 15) {
+    return 'NSE: Pre-Open';
+  }
+  if (mins >= 9 * 60 + 15 && mins < 15 * 60 + 30) {
+    return 'NSE Feed: Live';
+  }
+  return 'NSE: Closed (Last Tick)';
+}
+
 /** Fixed-point e4 price formatter (15204500 -> "1520.45"). */
 export function formatE4(raw) {
   const neg = raw < 0;

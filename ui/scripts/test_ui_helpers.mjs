@@ -26,7 +26,9 @@ import {
   formatLatencyNs,
   formatPaise,
   formatPriceE4Inr,
+  formatRecapTimer,
   gexSignAndWidthPct,
+  getNseMarketSessionLabel,
   groupIndianInteger,
   resolveChartReadout,
   syncSamplesWithTick,
@@ -390,4 +392,22 @@ test('buildGexRegimeSummary handles inverted overhead Put OI wall above Spot and
   assert.ok(shortGammaInverted);
   assert.doesNotMatch(shortGammaInverted, /25,200 Support/);
   assert.match(shortGammaInverted, /₹25,200 Overhead Put OI \(above Spot\)/);
+});
+
+test('formatRecapTimer and getNseMarketSessionLabel format timers and IST market hours accurately', () => {
+  assert.equal(formatRecapTimer(45), '45s');
+  assert.equal(formatRecapTimer(840), '14m');
+  assert.equal(formatRecapTimer(5400), '1h 30m');
+  assert.equal(formatRecapTimer(3600), '1h');
+  assert.equal(formatRecapTimer(null), null);
+
+  // Wednesday 2026-12-30:
+  // 09:05 IST == 03:35 UTC -> Pre-Open
+  assert.equal(getNseMarketSessionLabel(Date.UTC(2026, 11, 30, 3, 35, 0)), 'NSE: Pre-Open');
+  // 11:00 IST == 05:30 UTC -> Live
+  assert.equal(getNseMarketSessionLabel(Date.UTC(2026, 11, 30, 5, 30, 0)), 'NSE Feed: Live');
+  // 16:00 IST == 10:30 UTC -> Closed
+  assert.equal(getNseMarketSessionLabel(Date.UTC(2026, 11, 30, 10, 30, 0)), 'NSE: Closed (Last Tick)');
+  // Sunday 2026-12-27 11:00 IST -> Closed
+  assert.equal(getNseMarketSessionLabel(Date.UTC(2026, 11, 27, 5, 30, 0)), 'NSE: Closed (Last Tick)');
 });

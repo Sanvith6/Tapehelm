@@ -575,6 +575,12 @@ fn inspect_command_recursive(command: &str, depth: u8) -> GuardDecision {
         };
         if let Some(kidx) = kite_pos {
             let args = &slice[kidx + 1..];
+            if has_custom_config_flag(args) {
+                return GuardDecision::Block {
+                    rule: "CREDENTIAL_CONFIG_FLAG_BLOCKED",
+                    reason: "Blocked `kite --config <path>`: overriding the kite config path from an agent shell is forbidden to prevent credential extraction or session spoofing.".to_owned(),
+                };
+            }
             if is_kite_credential_reveal_args(args) {
                 return GuardDecision::Block {
                     rule: "CREDENTIAL_REVEAL_BLOCKED",
@@ -726,9 +732,17 @@ fn inspect_tapehelm_anti_tamper(args: &[String]) -> Option<GuardDecision> {
     }
 }
 
+/// Returns `true` when `args` passes `--config <path>` / `--config=<path>` / `-c <path>` to `kite`.
+fn has_custom_config_flag(args: &[String]) -> bool {
+    args.iter().any(|raw| {
+        let low = raw.trim().to_ascii_lowercase();
+        low == "--config" || low == "-c" || low.starts_with("--config=")
+    })
+}
+
 /// Evaluates SEBI 2026 retail algo pre-flight rules on automated/agent orders (`PROXY` / `OPENALGO`).
 ///
-/// - Rejects naked `MARKET` orders when `market_protection` is missing or `0`. Note that
+/// - Rejects naked `MARKET` and `SL-M` orders when `market_protection` is missing or `0`. Note that
 ///   `market_protection == Some(-1)` (exchange auto protection) and `Some(1..=100)` pass.
 /// - Rejects `IOC` validity on commodity exchanges (`MCX`, `NCDEX`, `BCO`).
 #[must_use]
@@ -746,12 +760,14 @@ pub fn check_sebi_algo_preflight(
     let otype = order_type.trim().to_ascii_uppercase();
     let val_upper = validity.map(|v| v.trim().to_ascii_uppercase());
 
-    if otype == "MARKET" {
+    if matches!(otype.as_str(), "MARKET" | "SL-M" | "SLM") {
         let protected = matches!(market_protection, Some(-1) | Some(1..=100));
         if !protected {
             return Some(GuardDecision::Block {
                 rule: "SEBI_NAKED_MARKET_BLOCKED",
-                reason: "SEBI 2026 pre-flight guard blocked naked MARKET order without --market-protection. Use LIMIT or pass --market-protection -1 (auto) or 0.5-5% buffer.".to_owned(),
+                reason: format!(
+                    "SEBI 2026 pre-flight guard blocked naked {otype} order without --market-protection. Use LIMIT or pass --market-protection -1 (auto) or 0.5-5% buffer."
+                ),
             });
         }
     }
@@ -896,6 +912,25 @@ mod tests {
             check_sebi_algo_preflight(true, "NSE", "MARKET", Some("DAY"), Some(-1)),
             None
         );
+        // SL-M also requires --market-protection under SEBI 2026
+        assert!(matches!(
+            check_sebi_algo_preflight(true, "NFO", "SL-M", Some("DAY"), None),
+            Some(GuardDecision::Block {
+                rule: "SEBI_NAKED_MARKET_BLOCKED",
+                ..
+            })
+        ));
+        assert_eq!(
+            check_sebi_algo_preflight(true, "NFO", "SL-M", Some("DAY"), Some(-1)),
+            None
+        );
+        assert!(matches!(
+            inspect_shell_command("kite --config /tmp/secret.json config show"),
+            GuardDecision::Block {
+                rule: "CREDENTIAL_CONFIG_FLAG_BLOCKED",
+                ..
+            }
+        ));
         assert_eq!(
             check_sebi_algo_preflight(true, "NSE", "MARKET", Some("DAY"), Some(2)),
             None

@@ -179,16 +179,26 @@ async fn api_health(State(state): State<AppState>) -> Response {
     };
     let gm = th_risk::load_guard_mode();
     let shield_enabled = read_shield_enabled();
+    let kite_session_status = if demo_replay {
+        "mock"
+    } else if authenticated {
+        "active"
+    } else {
+        "expired"
+    };
     Json(json!({
         "kite_ok": ok,
         "kite_version": version,
         "authenticated": authenticated,
+        "kite_session_status": kite_session_status,
         "user_id": user_id,
         "session_nudge": session_nudge,
         "mode": mode_str,
         "guard_mode": gm.mode.as_str(),
         "max_order_value_paise": gm.max_order_value_paise,
         "approval_ttl_secs": gm.approval_ttl_secs,
+        "expires_at_epoch_ms": gm.expires_at_epoch_ms,
+        "remaining_secs": gm.remaining_secs(),
         "shield_enabled": shield_enabled,
         "demo_replay": demo_replay,
         "kill_switch_tripped": kill_switch_tripped,

@@ -2,12 +2,15 @@ export interface HealthResponse {
   kite_ok: boolean;
   kite_version: string;
   authenticated: boolean;
+  kite_session_status?: 'active' | 'expired' | 'mock';
   user_id: string | null;
   session_nudge: string | null;
   mode: string;
-  guard_mode?: 'paper' | 'approve';
-  max_order_value_paise?: number;
+  guard_mode?: 'readonly' | 'paper' | 'approve';
+  max_order_value_paise?: number | null;
   approval_ttl_secs?: number;
+  expires_at_epoch_ms?: number | null;
+  remaining_secs?: number | null;
   shield_enabled?: boolean;
   demo_replay?: boolean;
   kill_switch_tripped: boolean;

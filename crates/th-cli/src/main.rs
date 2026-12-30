@@ -900,13 +900,33 @@ fn cmd_mode(args: &[String]) -> ExitCode {
     let mut target_mode: Option<th_risk::GuardMode> = None;
     let mut max_order_value_paise: Option<i64> = None;
     let mut approval_ttl_secs: Option<u64> = None;
+    let mut recap_duration_ms: Option<i64> = None;
+    let mut until_close = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json_mode = true,
+            "readonly" | "read-only" if target_mode.is_none() => {
+                target_mode = Some(th_risk::GuardMode::ReadOnly);
+            }
             "paper" if target_mode.is_none() => target_mode = Some(th_risk::GuardMode::Paper),
             "approve" if target_mode.is_none() => target_mode = Some(th_risk::GuardMode::Approve),
+            "--for" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: missing duration after --for (e.g. 15m, 30m, 1h, 2h)");
+                    return ExitCode::from(2);
+                };
+                match th_risk::parse_duration_to_ms(val) {
+                    Ok(ms) => recap_duration_ms = Some(ms),
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 1;
+            }
+            "--until-close" => until_close = true,
             "--max-order-value-inr" => {
                 let Some(val) = args.get(i + 1) else {
                     eprintln!("error: missing whole-rupee integer after --max-order-value-inr");
@@ -957,11 +977,17 @@ fn cmd_mode(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     };
 
-    if next_mode == th_risk::GuardMode::Paper {
+    if matches!(
+        next_mode,
+        th_risk::GuardMode::Paper | th_risk::GuardMode::ReadOnly
+    ) {
         let updated = th_risk::GuardModeConfig {
-            mode: th_risk::GuardMode::Paper,
+            mode: next_mode,
             max_order_value_paise: current.max_order_value_paise,
             approval_ttl_secs: current.approval_ttl_secs,
+            expires_at_epoch_ms: None,
+            revert_to_mode: next_mode,
+            last_audit_note: None,
             updated_at_epoch_ms: th_risk::guard_mode::now_epoch_ms(),
         };
         if let Err(e) = th_risk::save_guard_mode_atomic(&updated) {
@@ -1011,11 +1037,32 @@ fn cmd_mode(args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
 
+    let now_ms = th_risk::guard_mode::now_epoch_ms();
+    let expires_at_epoch_ms = if until_close {
+        let (exp, past_close) = th_risk::next_nse_close_epoch_ms(now_ms);
+        if past_close && !json_mode {
+            eprintln!("warning: already past 15:30 IST NSE close; defaulting auto-recap window to 15m.");
+        }
+        Some(exp)
+    } else if let Some(dur_ms) = recap_duration_ms {
+        Some(now_ms.saturating_add(dur_ms))
+    } else if !json_mode {
+        match prompt_auto_recap_window(now_ms) {
+            Ok(exp) => exp,
+            Err(code) => return code,
+        }
+    } else {
+        Some(now_ms.saturating_add(30 * 60 * 1_000))
+    };
+
     let updated = th_risk::GuardModeConfig {
         mode: th_risk::GuardMode::Approve,
         max_order_value_paise: max_order_value_paise.or(current.max_order_value_paise),
         approval_ttl_secs: approval_ttl_secs.unwrap_or(current.approval_ttl_secs),
-        updated_at_epoch_ms: th_risk::guard_mode::now_epoch_ms(),
+        expires_at_epoch_ms,
+        revert_to_mode: th_risk::GuardMode::Paper,
+        last_audit_note: None,
+        updated_at_epoch_ms: now_ms,
     };
     if let Err(e) = th_risk::save_guard_mode_atomic(&updated) {
         eprintln!("error: {e}");
@@ -1041,14 +1088,51 @@ fn cmd_mode(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn prompt_auto_recap_window(now_ms: i64) -> Result<Option<i64>, ExitCode> {
+    use std::io::Write;
+    eprint!("Auto-revert to paper mode after [15m / 30m / 1h / close / never, default 30m]: ");
+    let _ = std::io::stderr().flush();
+    let mut raw = String::new();
+    if std::io::stdin().read_line(&mut raw).is_err() {
+        eprintln!("error: failed to read auto-revert duration");
+        return Err(ExitCode::from(1));
+    }
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Ok(Some(now_ms.saturating_add(30 * 60 * 1_000)));
+    }
+    if trimmed == "never" {
+        return Ok(None);
+    }
+    if trimmed == "close" {
+        let (exp, past_close) = th_risk::next_nse_close_epoch_ms(now_ms);
+        if past_close {
+            eprintln!("warning: already past 15:30 IST NSE close; defaulting auto-recap window to 15m.");
+        }
+        return Ok(Some(exp));
+    }
+    match th_risk::parse_duration_to_ms(&trimmed) {
+        Ok(ms) => Ok(Some(now_ms.saturating_add(ms))),
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            Err(ExitCode::from(2))
+        }
+    }
+}
+
 fn print_guard_mode(cfg: &th_risk::GuardModeConfig, json_mode: bool) {
     let cap_inr_str = cfg.max_order_value_paise.map(fmt_paise_inr);
+    let rem_secs = cfg.remaining_secs();
     if json_mode {
         let payload = json!({
             "mode": cfg.mode.as_str(),
             "max_order_value_paise": cfg.max_order_value_paise,
             "max_order_value_inr": cap_inr_str,
             "approval_ttl_secs": cfg.approval_ttl_secs,
+            "expires_at_epoch_ms": cfg.expires_at_epoch_ms,
+            "remaining_secs": rem_secs,
+            "revert_to_mode": cfg.revert_to_mode.as_str(),
+            "last_audit_note": cfg.last_audit_note,
             "updated_at_epoch_ms": cfg.updated_at_epoch_ms,
             "config_path": th_risk::resolve_guard_mode_path().map(|p| p.display().to_string())
         });
@@ -1062,6 +1146,17 @@ fn print_guard_mode(cfg: &th_risk::GuardModeConfig, json_mode: bool) {
             cap_inr_str.as_deref().unwrap_or("unlimited (default RiskKernel cap)")
         );
         println!("Approval TTL:    {}s", cfg.approval_ttl_secs);
+        if let Some(secs) = rem_secs {
+            println!(
+                "Auto-Recap:      reverts to {} in {}m {}s",
+                cfg.revert_to_mode.as_str(),
+                secs / 60,
+                secs % 60
+            );
+        }
+        if let Some(ref note) = cfg.last_audit_note {
+            println!("Last Audit Note: {note}");
+        }
     }
 }
 
@@ -1156,10 +1251,12 @@ fn cmd_approve(args: &[String]) -> ExitCode {
     use std::io::{IsTerminal, Write};
 
     let mut json_mode = false;
+    let mut watch_mode = false;
     let mut id_opt: Option<String> = None;
     for a in args {
         match a.as_str() {
             "--json" => json_mode = true,
+            "--watch" => watch_mode = true,
             s if s.starts_with('-') => {
                 eprintln!("error: unknown approve flag '{s}'");
                 return ExitCode::from(2);
@@ -1171,14 +1268,10 @@ fn cmd_approve(args: &[String]) -> ExitCode {
             }
         }
     }
-    let Some(id) = id_opt else {
-        eprintln!("error: usage: tapehelm approve <id> [--json]");
-        return ExitCode::from(2);
-    };
 
-    // Hard TTY Lock (NO env-var bypass): interactive terminal required.
+    // Hard TTY Lock (NO env-var bypass): interactive terminal required for both `<id>` and `--watch`.
     if !std::io::stdin().is_terminal() {
-        let msg = "Interactive terminal required to approve a live command. Run `tapehelm approve <id>` directly in your terminal.";
+        let msg = "Interactive terminal required to approve a live command. Run `tapehelm approve <id>` or `tapehelm approve --watch` directly in your terminal.";
         if json_mode {
             println!("{}", json!({ "ok": false, "error": "TTY_REQUIRED", "message": msg }));
         } else {
@@ -1186,6 +1279,15 @@ fn cmd_approve(args: &[String]) -> ExitCode {
         }
         return ExitCode::from(2);
     }
+
+    if watch_mode {
+        return cmd_approve_watch();
+    }
+
+    let Some(id) = id_opt else {
+        eprintln!("error: usage: tapehelm approve <id> [--json] | tapehelm approve --watch");
+        return ExitCode::from(2);
+    };
 
     let Some((base_url, token)) = agent::resolve_telemetry_target(None) else {
         eprintln!("error: no running Tapehelm console found (run `tapehelm up` first)");
@@ -1282,6 +1384,135 @@ fn cmd_approve(args: &[String]) -> ExitCode {
         );
     }
     if ok { ExitCode::SUCCESS } else { ExitCode::from(2) }
+}
+
+fn cmd_approve_watch() -> ExitCode {
+    use std::io::Write;
+    let Some((base_url, token)) = agent::resolve_telemetry_target(None) else {
+        eprintln!("error: no running Tapehelm console found (run `tapehelm up` first)");
+        return ExitCode::from(1);
+    };
+    let Ok(client) = build_local_console_client() else {
+        eprintln!("error: failed to create local HTTP client");
+        return ExitCode::from(1);
+    };
+
+    println!("Watching pending live approvals on {base_url} (Ctrl+C to exit)...");
+    let mut skipped_ids = std::collections::BTreeSet::<String>::new();
+    loop {
+        let list_val: serde_json::Value = match client
+            .get(format!("{base_url}/api/approvals"))
+            .header("X-Tapehelm-Token", &token)
+            .send()
+            .and_then(reqwest::blocking::Response::json)
+        {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("warning: console unreachable ({e}); retrying in 2s...");
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+        };
+
+        let pending: Vec<&serde_json::Value> = list_val
+            .get("approvals")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|r| {
+                        r.get("status").and_then(serde_json::Value::as_str) == Some("pending")
+                    })
+                    .filter(|r| {
+                        r.get("id")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|id| !skipped_ids.contains(id))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if let Some(item) = pending.first() {
+            let id = item
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
+            let cmd_str = item
+                .get("argv")
+                .and_then(serde_json::Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            let est = item
+                .get("estimated_value_paise")
+                .and_then(serde_json::Value::as_i64)
+                .map(fmt_paise_inr)
+                .unwrap_or_else(|| "unknown".to_owned());
+            let rem = item
+                .get("remaining_ttl_secs")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            let code_hint = item
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("----");
+
+            println!();
+            println!("=== PENDING LIVE APPROVAL: {id} (expires in {rem}s) ===");
+            println!("Command:     kite {cmd_str}");
+            println!("Est. Value:  {est}");
+            println!("Code:        {code_hint}");
+            print!("Enter 4-char code to APPROVE, 'r' to REJECT, or 's' to skip: ");
+            let _ = std::io::stdout().flush();
+
+            let mut input = String::new();
+            match std::io::stdin().read_line(&mut input) {
+                Ok(0) => return ExitCode::SUCCESS,
+                Err(_) => return ExitCode::from(1),
+                Ok(_) => {}
+            }
+            let choice = input.trim();
+            if choice.eq_ignore_ascii_case("s") || choice.is_empty() {
+                skipped_ids.insert(id.to_owned());
+                continue;
+            }
+            if choice.eq_ignore_ascii_case("r") {
+                match client
+                    .post(format!("{base_url}/api/approvals/{id}/reject"))
+                    .header("X-Tapehelm-Token", &token)
+                    .json(&json!({ "reason": "Rejected via approve --watch", "decided_by": "cli_watch" }))
+                    .send()
+                {
+                    Ok(r) if r.status().is_success() => println!("Rejected {id}."),
+                    Ok(r) => eprintln!("warning: reject returned HTTP {}", r.status()),
+                    Err(e) => eprintln!("warning: failed to reject {id}: {e}"),
+                }
+            } else {
+                match client
+                    .post(format!("{base_url}/api/approvals/{id}/approve"))
+                    .header("X-Tapehelm-Token", &token)
+                    .json(&json!({ "code": choice, "decided_by": "cli_watch" }))
+                    .send()
+                {
+                    Ok(r) if r.status().is_success() => println!("Approved {id} via cli_watch."),
+                    Ok(r) => {
+                        let body: serde_json::Value = r.json().unwrap_or_else(|_| json!({}));
+                        eprintln!(
+                            "error [{}]: {}",
+                            body.get("error").and_then(serde_json::Value::as_str).unwrap_or("APPROVE_FAILED"),
+                            body.get("message").and_then(serde_json::Value::as_str).unwrap_or("approval failed")
+                        );
+                    }
+                    Err(e) => eprintln!("warning: failed to approve {id}: {e}"),
+                }
+            }
+        } else {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
 }
 
 fn cmd_reject(args: &[String]) -> ExitCode {
@@ -1397,14 +1628,15 @@ fn cmd_init_dispatch(args: &[String]) -> ExitCode {
             }
             "--mode" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("error: missing value after --mode (paper|approve)");
+                    eprintln!("error: missing value after --mode (readonly|paper|approve)");
                     return ExitCode::from(2);
                 };
                 match v.to_ascii_lowercase().as_str() {
+                    "readonly" | "read-only" => requested_mode = Some(th_risk::GuardMode::ReadOnly),
                     "paper" => requested_mode = Some(th_risk::GuardMode::Paper),
                     "approve" => requested_mode = Some(th_risk::GuardMode::Approve),
                     _ => {
-                        eprintln!("error: unsupported --mode '{v}' (expected paper|approve)");
+                        eprintln!("error: unsupported --mode '{v}' (expected readonly|paper|approve)");
                         return ExitCode::from(2);
                     }
                 }
@@ -1546,12 +1778,19 @@ fn cmd_init_dispatch(args: &[String]) -> ExitCode {
 
     // 4. Execution mode selection (interactive TTY choice when `--mode` and `--json` are omitted;
     //    strictly locked to `paper` in non-TTY / scripted runs).
-    if requested_mode == Some(th_risk::GuardMode::Paper) {
+    if matches!(
+        requested_mode,
+        Some(th_risk::GuardMode::Paper | th_risk::GuardMode::ReadOnly)
+    ) {
+        let mode_val = requested_mode.unwrap_or(th_risk::GuardMode::Paper);
         let cur = th_risk::load_guard_mode();
         let _ = th_risk::save_guard_mode_atomic(&th_risk::GuardModeConfig {
-            mode: th_risk::GuardMode::Paper,
+            mode: mode_val,
             max_order_value_paise: cur.max_order_value_paise,
             approval_ttl_secs: cur.approval_ttl_secs,
+            expires_at_epoch_ms: None,
+            revert_to_mode: mode_val,
+            last_audit_note: None,
             updated_at_epoch_ms: th_risk::guard_mode::now_epoch_ms(),
         });
     } else if requested_mode == Some(th_risk::GuardMode::Approve) {
@@ -1564,25 +1803,45 @@ fn cmd_init_dispatch(args: &[String]) -> ExitCode {
         println!("Choose how Tapehelm handles `kite ... --confirm` commands:");
         println!("  [1] Paper Sandbox (Default — recommended)");
         println!("      No live orders. Every --confirm simulates on live 5-level depth.");
-        println!("  [2] Live + Two-Key Human Approval");
+        println!("  [2] Read-Only Firewall (Strict — blocks all --confirm writes, no paper fills)");
+        println!("      Reads and --dry-run pass through; every --confirm write is hard-blocked.");
+        println!("  [3] Live + Two-Key Human Approval (with INR cap + auto-recap timer)");
         println!("      Pauses each valid --confirm for 60s until you click Approve on localhost:7700");
-        println!("      (or confirm in an interactive terminal). Requires a max order value cap.");
-        print!("Select [1/2, default 1]: ");
+        println!("      (or confirm in an interactive terminal).");
+        print!("Select [1/2/3, default 1]: ");
         let _ = std::io::stdout().flush();
         let mut choice = String::new();
         let _ = std::io::stdin().read_line(&mut choice);
-        if choice.trim() == "2" {
-            if let Err(code) = prompt_init_approve_mode() {
-                return code;
+        match choice.trim() {
+            "2" => {
+                let cur = th_risk::load_guard_mode();
+                let _ = th_risk::save_guard_mode_atomic(&th_risk::GuardModeConfig {
+                    mode: th_risk::GuardMode::ReadOnly,
+                    max_order_value_paise: cur.max_order_value_paise,
+                    approval_ttl_secs: cur.approval_ttl_secs,
+                    expires_at_epoch_ms: None,
+                    revert_to_mode: th_risk::GuardMode::ReadOnly,
+                    last_audit_note: None,
+                    updated_at_epoch_ms: th_risk::guard_mode::now_epoch_ms(),
+                });
             }
-        } else {
-            let cur = th_risk::load_guard_mode();
-            let _ = th_risk::save_guard_mode_atomic(&th_risk::GuardModeConfig {
-                mode: th_risk::GuardMode::Paper,
-                max_order_value_paise: cur.max_order_value_paise,
-                approval_ttl_secs: cur.approval_ttl_secs,
-                updated_at_epoch_ms: th_risk::guard_mode::now_epoch_ms(),
-            });
+            "3" => {
+                if let Err(code) = prompt_init_approve_mode() {
+                    return code;
+                }
+            }
+            _ => {
+                let cur = th_risk::load_guard_mode();
+                let _ = th_risk::save_guard_mode_atomic(&th_risk::GuardModeConfig {
+                    mode: th_risk::GuardMode::Paper,
+                    max_order_value_paise: cur.max_order_value_paise,
+                    approval_ttl_secs: cur.approval_ttl_secs,
+                    expires_at_epoch_ms: None,
+                    revert_to_mode: th_risk::GuardMode::Paper,
+                    last_audit_note: None,
+                    updated_at_epoch_ms: th_risk::guard_mode::now_epoch_ms(),
+                });
+            }
         }
     }
 
@@ -1723,11 +1982,17 @@ fn prompt_init_approve_mode() -> Result<(), ExitCode> {
         return Err(ExitCode::from(1));
     }
 
+    let now_ms = th_risk::guard_mode::now_epoch_ms();
+    let expires_at_epoch_ms = prompt_auto_recap_window(now_ms)?;
+
     let updated = th_risk::GuardModeConfig {
         mode: th_risk::GuardMode::Approve,
         max_order_value_paise: Some(cap_paise),
         approval_ttl_secs: current.approval_ttl_secs,
-        updated_at_epoch_ms: th_risk::guard_mode::now_epoch_ms(),
+        expires_at_epoch_ms,
+        revert_to_mode: th_risk::GuardMode::Paper,
+        last_audit_note: None,
+        updated_at_epoch_ms: now_ms,
     };
     if let Err(e) = th_risk::save_guard_mode_atomic(&updated) {
         eprintln!("error: {e}");

@@ -1419,11 +1419,19 @@ pub fn cmd_kite_proxy(args: &[String]) -> ExitCode {
 }
 
 /// Intercepts any mutating `kite` command OR any `--confirm` flag.
+/// - In `GuardMode::ReadOnly`: blocks EVERY mutating `--confirm` command (`READ_ONLY_MODE_BLOCKED`, 0 paper fills, 0 live spawns).
 /// - In `GuardMode::Paper` (default): executes strictly against Tapehelm's local RiskKernel + L2 paper matcher + WAL (0 live spawns).
 /// - In `GuardMode::Approve`: runs pre-queue SEBI/Kill-Switch/fat-finger checks, queues a single-use Two-Key Human Approval
 ///   on the running console, waits for human sign-off, atomically claims the approval, and ONLY then spawns real `kite`.
 fn handle_intercepted_kite_write(args: &[String]) -> ExitCode {
     let guard_cfg = th_risk::load_guard_mode();
+    if guard_cfg.mode == th_risk::GuardMode::ReadOnly {
+        return emit_approve_blocked(
+            "READ_ONLY_MODE_BLOCKED",
+            "Guard mode is 'readonly': all mutating --confirm commands are blocked (0 live spawns, 0 paper fills). Switch to 'paper' or 'approve' in an interactive terminal to execute orders.",
+            None,
+        );
+    }
     if guard_cfg.mode == th_risk::GuardMode::Approve {
         return handle_approve_mode_kite_write(args, &guard_cfg);
     }

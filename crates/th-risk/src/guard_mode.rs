@@ -18,6 +18,8 @@ pub const MAX_APPROVAL_TTL_SECS: u64 = 300;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GuardMode {
+    /// Strict read-only firewall: blocks EVERY mutating `--confirm` write with zero paper fills and zero live spawns.
+    ReadOnly,
     /// Default fail-closed L2 paper simulation mode.
     #[default]
     Paper,
@@ -26,20 +28,32 @@ pub enum GuardMode {
 }
 
 impl GuardMode {
-    /// Returns the canonical lowercase CLI/JSON string (`"paper"` or `"approve"`).
+    /// Returns the canonical lowercase CLI/JSON string (`"readonly"`, `"paper"`, or `"approve"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::ReadOnly => "readonly",
             Self::Paper => "paper",
             Self::Approve => "approve",
         }
     }
 }
 
+/// Maximum permitted auto-recap duration (24 hours in milliseconds).
+pub const MAX_RECAP_DURATION_MS: i64 = 24 * 60 * 60 * 1_000;
+/// IST UTC offset in milliseconds (`+05:30` = `19_800_000` ms).
+const IST_OFFSET_MS: i64 = 19_800_000;
+/// Milliseconds in one day (`86_400_000` ms).
+const MS_PER_DAY: i64 = 86_400_000;
+/// NSE regular market close (`15:30:00 IST` = `55_800_000` ms since IST midnight).
+const NSE_CLOSE_IST_MS: i64 = (15 * 3_600 + 30 * 60) * 1_000;
+/// Fallback window (`15m`) when `--until-close` is invoked after `15:30:00 IST`.
+const PAST_CLOSE_FALLBACK_MS: i64 = 15 * 60 * 1_000;
+
 /// Persisted `~/.tapehelm/guard_mode.json` state (strict integer math — zero floats).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardModeConfig {
-    /// Active guard mode (`paper` or `approve`).
+    /// Active guard mode (`readonly`, `paper`, or `approve`).
     pub mode: GuardMode,
     /// Optional single-order fat-finger cap in paise (`100` paise = `1` INR).
     #[serde(default)]
@@ -47,6 +61,15 @@ pub struct GuardModeConfig {
     /// Approval request time-to-live in seconds (`15..=300`, default `60`).
     #[serde(default = "default_approval_ttl_secs")]
     pub approval_ttl_secs: u64,
+    /// Optional UTC epoch milliseconds when `approve` mode automatically reverts to `revert_to_mode`.
+    #[serde(default)]
+    pub expires_at_epoch_ms: Option<i64>,
+    /// Target safe mode when `approve` mode auto-recaps on expiry (defaults to `paper`).
+    #[serde(default)]
+    pub revert_to_mode: GuardMode,
+    /// Optional audit note (e.g., `"AUTO_RECAPPED_EXPIRED"`).
+    #[serde(default)]
+    pub last_audit_note: Option<String>,
     /// UTC epoch milliseconds when this configuration was last updated.
     #[serde(default)]
     pub updated_at_epoch_ms: i64,
@@ -62,8 +85,80 @@ impl Default for GuardModeConfig {
             mode: GuardMode::Paper,
             max_order_value_paise: None,
             approval_ttl_secs: DEFAULT_APPROVAL_TTL_SECS,
+            expires_at_epoch_ms: None,
+            revert_to_mode: GuardMode::Paper,
+            last_audit_note: None,
             updated_at_epoch_ms: 0,
         }
+    }
+}
+
+impl GuardModeConfig {
+    /// Returns remaining seconds until auto-recap at `now_ms`, or `None` if no timer is active.
+    #[must_use]
+    pub fn remaining_secs_at(&self, now_ms: i64) -> Option<u64> {
+        if self.mode != GuardMode::Approve {
+            return None;
+        }
+        let exp = self.expires_at_epoch_ms?;
+        let rem_ms = exp.saturating_sub(now_ms).max(0);
+        Some(u64::try_from(rem_ms / 1_000).unwrap_or(0))
+    }
+
+    /// Returns remaining seconds until auto-recap using current wall-clock time.
+    #[must_use]
+    pub fn remaining_secs(&self) -> Option<u64> {
+        self.remaining_secs_at(now_epoch_ms())
+    }
+}
+
+/// Parses a deterministic integer duration (`15m`, `30m`, `1h`, `2h`, `45s`) into milliseconds.
+pub fn parse_duration_to_ms(raw: &str) -> Result<i64, String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.len() < 2 {
+        return Err(format!(
+            "invalid duration '{raw}' (expected e.g. 15m, 30m, 1h, 2h)"
+        ));
+    }
+    let (num_str, unit) = s.split_at(s.len() - 1);
+    let val: i64 = num_str.parse().map_err(|_| {
+        format!("invalid integer duration '{raw}' (expected e.g. 15m, 30m, 1h, 2h)")
+    })?;
+    if val <= 0 {
+        return Err(format!("duration must be positive (got '{raw}')"));
+    }
+    let mult_ms: i64 = match unit {
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        _ => {
+            return Err(format!(
+                "unsupported duration unit in '{raw}' (use s, m, or h — e.g. 15m, 1h)"
+            ));
+        }
+    };
+    let ms = val
+        .checked_mul(mult_ms)
+        .ok_or_else(|| format!("duration overflows i64 ms: '{raw}'"))?;
+    if ms > MAX_RECAP_DURATION_MS {
+        return Err(format!(
+            "duration '{raw}' exceeds maximum 24h auto-recap window"
+        ));
+    }
+    Ok(ms)
+}
+
+/// Computes the exact UTC epoch milliseconds for today's `15:30:00 IST` NSE market close.
+/// Returns `(expires_at_epoch_ms, past_close_fallback)`. If `now_utc_ms` is already at or past
+/// `15:30:00 IST`, falls back to a 15-minute window and sets `past_close_fallback = true`.
+#[must_use]
+pub fn next_nse_close_epoch_ms(now_utc_ms: i64) -> (i64, bool) {
+    let ist_ms = now_utc_ms.saturating_add(IST_OFFSET_MS);
+    let ms_of_day = ist_ms.rem_euclid(MS_PER_DAY);
+    if ms_of_day < NSE_CLOSE_IST_MS {
+        (now_utc_ms.saturating_add(NSE_CLOSE_IST_MS - ms_of_day), false)
+    } else {
+        (now_utc_ms.saturating_add(PAST_CLOSE_FALLBACK_MS), true)
     }
 }
 
@@ -123,8 +218,15 @@ pub fn load_guard_mode() -> GuardModeConfig {
 
 /// Loads [`GuardModeConfig`] from `path`, failing closed to [`GuardMode::Paper`] if missing,
 /// unreadable, malformed JSON, or containing out-of-range fields.
+/// Automatically reverts expired `approve` windows to `revert_to_mode` and persists the recap.
 #[must_use]
 pub fn load_guard_mode_from_path(path: &Path) -> GuardModeConfig {
+    load_guard_mode_from_path_at(path, now_epoch_ms())
+}
+
+/// Deterministic clock-injectable variant of [`load_guard_mode_from_path`].
+#[must_use]
+pub fn load_guard_mode_from_path_at(path: &Path, now_ms: i64) -> GuardModeConfig {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return GuardModeConfig::default();
     };
@@ -137,6 +239,28 @@ pub fn load_guard_mode_from_path(path: &Path) -> GuardModeConfig {
     if let Some(paise) = cfg.max_order_value_paise {
         if paise <= 0 {
             return GuardModeConfig::default();
+        }
+    }
+    if cfg.mode == GuardMode::Approve {
+        if let Some(exp_ms) = cfg.expires_at_epoch_ms {
+            if now_ms >= exp_ms {
+                let target = if cfg.revert_to_mode == GuardMode::Approve {
+                    GuardMode::Paper
+                } else {
+                    cfg.revert_to_mode
+                };
+                let reverted = GuardModeConfig {
+                    mode: target,
+                    max_order_value_paise: cfg.max_order_value_paise,
+                    approval_ttl_secs: cfg.approval_ttl_secs,
+                    expires_at_epoch_ms: None,
+                    revert_to_mode: target,
+                    last_audit_note: Some("AUTO_RECAPPED_EXPIRED".to_owned()),
+                    updated_at_epoch_ms: now_ms,
+                };
+                let _ = save_guard_mode_atomic_to_path(path, &reverted);
+                return reverted;
+            }
         }
     }
     cfg
@@ -261,6 +385,9 @@ mod tests {
             mode: GuardMode::Approve,
             max_order_value_paise: Some(parse_inr_to_paise("25000").unwrap()),
             approval_ttl_secs: 90,
+            expires_at_epoch_ms: None,
+            revert_to_mode: GuardMode::Paper,
+            last_audit_note: None,
             updated_at_epoch_ms: 1_760_000_000_000,
         };
         save_guard_mode_atomic_to_path(&path, &cfg).unwrap();
@@ -268,6 +395,70 @@ mod tests {
         assert_eq!(loaded, cfg);
         assert_eq!(loaded.max_order_value_paise, Some(2_500_000));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn approve_mode_auto_recaps_on_expiry_and_persists_audit_note() {
+        let dir = std::env::temp_dir().join(format!(
+            "tapehelm_gm_exp_{}_{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let path = dir.join("guard_mode.json");
+        let start_ms = 1_760_000_000_000_i64;
+        let dur_ms = parse_duration_to_ms("1m").unwrap();
+        assert_eq!(dur_ms, 60_000);
+        let cfg = GuardModeConfig {
+            mode: GuardMode::Approve,
+            max_order_value_paise: Some(2_500_000),
+            approval_ttl_secs: 60,
+            expires_at_epoch_ms: Some(start_ms + dur_ms),
+            revert_to_mode: GuardMode::Paper,
+            last_audit_note: None,
+            updated_at_epoch_ms: start_ms,
+        };
+        save_guard_mode_atomic_to_path(&path, &cfg).unwrap();
+
+        // Before expiry: still Approve with remaining seconds.
+        let active = load_guard_mode_from_path_at(&path, start_ms + 25_000);
+        assert_eq!(active.mode, GuardMode::Approve);
+        assert_eq!(active.remaining_secs_at(start_ms + 25_000), Some(35));
+
+        // At/after expiry: auto-recaps to Paper and persists AUTO_RECAPPED_EXPIRED.
+        let expired = load_guard_mode_from_path_at(&path, start_ms + 60_000);
+        assert_eq!(expired.mode, GuardMode::Paper);
+        assert_eq!(expired.expires_at_epoch_ms, None);
+        assert_eq!(expired.last_audit_note.as_deref(), Some("AUTO_RECAPPED_EXPIRED"));
+
+        // Subsequent load sees persisted Paper mode.
+        let reloaded = load_guard_mode_from_path_at(&path, start_ms + 90_000);
+        assert_eq!(reloaded.mode, GuardMode::Paper);
+        assert_eq!(reloaded.last_audit_note.as_deref(), Some("AUTO_RECAPPED_EXPIRED"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duration_and_nse_close_helpers_are_deterministic() {
+        assert_eq!(parse_duration_to_ms("15m").unwrap(), 900_000);
+        assert_eq!(parse_duration_to_ms("30m").unwrap(), 1_800_000);
+        assert_eq!(parse_duration_to_ms("1h").unwrap(), 3_600_000);
+        assert_eq!(parse_duration_to_ms("2h").unwrap(), 7_200_000);
+        assert!(parse_duration_to_ms("0m").is_err());
+        assert!(parse_duration_to_ms("25h").is_err());
+        assert!(parse_duration_to_ms("1.5h").is_err());
+
+        // 14:00:00 IST == 08:30:00 UTC -> 90 minutes before 15:30:00 IST
+        let ist_1400_utc_ms = 1_767_052_800_000_i64 + (8 * 3_600 + 30 * 60) * 1_000;
+        let (close_ms, fallback) = next_nse_close_epoch_ms(ist_1400_utc_ms);
+        assert!(!fallback);
+        assert_eq!(close_ms - ist_1400_utc_ms, 90 * 60 * 1_000);
+
+        // 16:00:00 IST == 10:30:00 UTC -> past close, 15m fallback
+        let ist_1600_utc_ms = 1_767_052_800_000_i64 + (10 * 3_600 + 30 * 60) * 1_000;
+        let (fb_ms, fallback2) = next_nse_close_epoch_ms(ist_1600_utc_ms);
+        assert!(fallback2);
+        assert_eq!(fb_ms - ist_1600_utc_ms, 15 * 60 * 1_000);
     }
 
     #[test]

@@ -23,15 +23,57 @@ import type {
 
 const MAX_SPARKLINE_SAMPLES = 120;
 const THEME_STORAGE_KEY = 'tapehelm-theme';
+const ALERTS_STORAGE_KEY = 'tapehelm-approval-alerts';
 
 function readInitialTheme(): ThemeMode {
   return document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
 }
 
+function readInitialAlerts(): boolean {
+  try {
+    return window.localStorage.getItem(ALERTS_STORAGE_KEY) === 'on';
+  } catch {
+    return false;
+  }
+}
+
+function playApprovalChime(): void {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const playTone = (freq: number, startOffset: number, dur: number) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + startOffset);
+      gain.gain.setValueAtTime(0.0001, now + startOffset);
+      gain.gain.exponentialRampToValueAtTime(0.055, now + startOffset + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + startOffset + dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + startOffset);
+      osc.stop(now + startOffset + dur + 0.01);
+    };
+    playTone(880, 0, 0.11);
+    playTone(1174.66, 0.11, 0.14);
+    window.setTimeout(() => {
+      void ctx.close().catch(() => undefined);
+    }, 400);
+  } catch {
+    // Fail silently when AudioContext is unavailable or locked by autoplay policy.
+  }
+}
+
 export default function App() {
   const [token, setToken] = useState<string | null>(() => captureTokenFromHash());
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
+  const [alertsEnabled, setAlertsEnabled] = useState<boolean>(readInitialAlerts);
   const [tab, setTab] = useState<WorkspaceTab>('l2');
+  const seenPendingIdsRef = useRef<Set<string>>(new Set());
   const [wsConnected, setWsConnected] = useState(false);
 
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -84,6 +126,26 @@ export default function App() {
         window.localStorage.setItem(THEME_STORAGE_KEY, next);
       } catch {
         // Ignore storage errors in restricted contexts.
+      }
+      return next;
+    });
+  }, []);
+
+  const toggleAlerts = useCallback(() => {
+    setAlertsEnabled((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(ALERTS_STORAGE_KEY, next ? 'on' : 'off');
+      } catch {
+        // Ignore storage errors in restricted contexts.
+      }
+      if (
+        next &&
+        typeof window !== 'undefined' &&
+        'Notification' in window &&
+        Notification.permission === 'default'
+      ) {
+        void Notification.requestPermission().catch(() => undefined);
       }
       return next;
     });
@@ -147,14 +209,50 @@ export default function App() {
     };
   }, []);
 
-  // Update browser tab title dynamically whenever live approvals are pending.
+  // Update browser tab title dynamically whenever live approvals are pending,
+  // and fire opt-in OS Notification + subtle two-tone chime for newly arrived pending IDs.
   useEffect(() => {
-    const pendingCount = approvals.filter((item) => item.status === 'pending').length;
+    const pendingList = approvals.filter((item) => item.status === 'pending');
     document.title =
-      pendingCount > 0
-        ? `(${pendingCount}) Approve Live Order — Tapehelm`
+      pendingList.length > 0
+        ? `(${pendingList.length}) Approve Live Order — Tapehelm`
         : 'Tapehelm — AI Firewall & L2 Paper Sandbox';
-  }, [approvals]);
+
+    const newlyArrived = pendingList.filter((item) => !seenPendingIdsRef.current.has(item.id));
+    for (const item of pendingList) {
+      seenPendingIdsRef.current.add(item.id);
+    }
+    if (alertsEnabled && newlyArrived.length > 0) {
+      playApprovalChime();
+      if (
+        typeof window !== 'undefined' &&
+        'Notification' in window &&
+        Notification.permission === 'granted'
+      ) {
+        for (const item of newlyArrived) {
+          const estInr =
+            item.estimated_value_paise !== null
+              ? ` · ₹${(item.estimated_value_paise / 100).toLocaleString('en-IN', {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 2,
+                })}`
+              : '';
+          try {
+            const n = new Notification(`Approve Live Order (${item.id})`, {
+              body: `kite ${item.argv.join(' ')}${estInr}`,
+              tag: item.id,
+            });
+            n.onclick = () => {
+              window.focus();
+              n.close();
+            };
+          } catch {
+            // Ignore Notification constructor errors in headless/sandboxed contexts.
+          }
+        }
+      }
+    }
+  }, [approvals, alertsEnabled]);
 
   const refreshCore = useCallback(async () => {
     if (refreshInFlightRef.current) {
@@ -720,6 +818,8 @@ export default function App() {
         openOrdersCount={openOrdersCount}
         blockedRiskCount={blockedRiskCount}
         pendingApprovalsCount={pendingApprovals.length}
+        alertsEnabled={alertsEnabled}
+        onToggleAlerts={toggleAlerts}
         onTriggerKillSwitch={triggerKillSwitch}
         onResetKillSwitch={resetKillSwitch}
       />
@@ -845,6 +945,7 @@ export default function App() {
           <L2Workspace
             paper={paper}
             kiteAccount={kiteAccount}
+            kiteSessionStatus={health?.kite_session_status}
             kiteAccountLoading={kiteAccountLoading}
             onRefreshKiteAccount={() => refreshKiteAccount(true)}
             selectedBookToken={selectedBookToken}
@@ -897,6 +998,8 @@ export default function App() {
             risk={risk}
             mode={modeLabel}
             health={health}
+            alertsEnabled={alertsEnabled}
+            onToggleAlerts={toggleAlerts}
             approvals={approvals}
             decidingApprovalId={decidingApprovalId}
             onApprovePending={approvePending}
