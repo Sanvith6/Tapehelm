@@ -113,53 +113,79 @@ export function buildGexRegimeSummary(gex) {
     typeof gex.gamma_flip_price === 'number' && gex.gamma_flip_price > 0
       ? gex.gamma_flip_price
       : null;
-  const support =
-    Array.isArray(gex.top_put_wall) && gex.top_put_wall[0]
-      ? formatInrSymbol(Math.round(gex.top_put_wall[0] / 10000))
+  const putWallE4 =
+    Array.isArray(gex.top_put_wall) && typeof gex.top_put_wall[0] === 'number' && gex.top_put_wall[0] > 0
+      ? gex.top_put_wall[0]
       : null;
-  const resistance =
-    Array.isArray(gex.top_call_wall) && gex.top_call_wall[0]
-      ? formatInrSymbol(Math.round(gex.top_call_wall[0] / 10000))
+  const callWallE4 =
+    Array.isArray(gex.top_call_wall) && typeof gex.top_call_wall[0] === 'number' && gex.top_call_wall[0] > 0
+      ? gex.top_call_wall[0]
       : null;
+  const putWall = putWallE4 !== null ? formatInrSymbol(Math.round(putWallE4 / 10000)) : null;
+  const callWall = callWallE4 !== null ? formatInrSymbol(Math.round(callWallE4 / 10000)) : null;
+  const putIsSupport = putWallE4 !== null && (spotE4 <= 0 || putWallE4 <= spotE4);
+  const callIsResistance = callWallE4 !== null && (spotE4 <= 0 || callWallE4 >= spotE4);
   const flip = flipE4 !== null ? formatInrSymbol(Math.round(flipE4 / 10000)) : null;
+
+  const formatBounds = (prep) => {
+    if (!putWall && !callWall) return '';
+    if (putWall && callWall && putIsSupport && callIsResistance) {
+      const joiner = prep === 'beyond' ? 'or' : 'and';
+      return ` ${prep} ${putWall} Support ${joiner} ${callWall} Resistance`;
+    }
+    const parts = [];
+    if (putWall) {
+      parts.push(
+        putIsSupport
+          ? `${putWall} Support`
+          : `${putWall} Overhead Put OI (above Spot)`,
+      );
+    }
+    if (callWall) {
+      parts.push(
+        callIsResistance
+          ? `${callWall} Resistance`
+          : `${callWall} Breached Call OI (below Spot)`,
+      );
+    }
+    return parts.length > 0 ? ` (${parts.join(' · ')})` : '';
+  };
 
   // Case 1: Unbounded (single-signed regime, gamma_flip == null)
   if (flipE4 === null || flip === null) {
     if (netGex >= 0) {
-      const bounds =
-        support && resistance ? ` between ${support} Support and ${resistance} Resistance` : '';
-      return `Long Gamma (${netCompact}): Single-signed positive dealer gamma — dealers hedge against price swings, favoring range-bound pinning${bounds}.`;
+      return `Long Gamma (${netCompact}): Single-signed positive dealer gamma — dealers hedge against price swings, favoring range-bound pinning${formatBounds('between')}.`;
     }
-    const bounds =
-      support && resistance ? ` across ${support} Support and ${resistance} Resistance` : '';
-    return `Short Gamma (${netCompact}): Single-signed negative dealer gamma — dealers amplify directional swings${bounds}.`;
+    return `Short Gamma (${netCompact}): Single-signed negative dealer gamma — dealers amplify directional swings${formatBounds('across')}.`;
   }
 
   // Case 2: Net GEX >= 0 and Spot >= Gamma Flip
   if (netGex >= 0 && spotE4 >= flipE4) {
-    const bounds =
-      support && resistance ? ` between ${support} Support and ${resistance} Resistance` : '';
-    return `Long Gamma (${netCompact}): Spot is above ${flip} Flip — dealers hedge against moves, favoring range-bound action${bounds}. Volatility expands if Spot breaks below ${flip}.`;
+    return `Long Gamma (${netCompact}): Spot is above ${flip} Flip — dealers hedge against moves, favoring range-bound action${formatBounds('between')}. Volatility expands if Spot breaks below ${flip}.`;
   }
 
   // Case 3: Net GEX >= 0 and Spot < Gamma Flip (Transitional)
   if (netGex >= 0 && spotE4 < flipE4) {
-    const supPart = support ? ` toward ${support} Support` : '';
-    const resPart = resistance ? ` toward ${resistance} Resistance` : '';
+    const supPart = putWall
+      ? putIsSupport
+        ? ` toward ${putWall} Support`
+        : ` (Top Put OI sits overhead at ${putWall} above Spot)`
+      : '';
+    const resPart = callWall
+      ? callIsResistance
+        ? ` toward ${callWall} Resistance`
+        : ` (Top Call OI sits below Spot at ${callWall})`
+      : '';
     return `Transitional Gamma (${netCompact} net, Spot below ${flip} Flip): Expect wider swings below Flip${supPart}; reclaiming above ${flip} enters the stabilizing Long Gamma zone${resPart}.`;
   }
 
   // Case 4a: Net GEX < 0 and Spot < Gamma Flip
   if (spotE4 < flipE4) {
-    const bounds =
-      support && resistance ? ` between ${support} Support and ${resistance} Resistance` : '';
-    return `Short Gamma (${netCompact}): Spot is below ${flip} Flip — dealers amplify directional moves${bounds}. Reclaiming above ${flip} stabilizes volatility.`;
+    return `Short Gamma (${netCompact}): Spot is below ${flip} Flip — dealers amplify directional moves${formatBounds('between')}. Reclaiming above ${flip} stabilizes volatility.`;
   }
 
   // Case 4b: Net GEX < 0 and Spot >= Gamma Flip
-  const bounds =
-    support && resistance ? ` beyond ${support} Support or ${resistance} Resistance` : '';
-  return `Short Gamma (${netCompact}): Net dealer exposure is short gamma near ${flip} Flip — watch for wider swings${bounds}.`;
+  return `Short Gamma (${netCompact}): Net dealer exposure is short gamma near ${flip} Flip — watch for wider swings${formatBounds('beyond')}.`;
 }
 
 /**

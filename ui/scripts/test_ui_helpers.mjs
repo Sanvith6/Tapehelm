@@ -361,3 +361,33 @@ test('formatIstTimestamp and formatKillSwitchBanner convert UTC ms to IST determ
     'Latched · Persisted WAL latch — only position-reducing orders allowed',
   );
 });
+
+test('buildGexRegimeSummary handles inverted overhead Put OI wall above Spot and Flip honestly', () => {
+  // Exact 30 Dec 2026 14:53 IST NIFTY state:
+  // Spot = 25090.00, Flip = 25129.79, Top Put OI Wall = 25200.00 (above Spot & Flip), Top Call OI Wall = 25300.00
+  const transitional = buildGexRegimeSummary({
+    spot_price: 250_900_000,
+    gamma_flip_price: 251_297_900,
+    total_net_gex_inr: 120_000_000,
+    top_put_wall: [252_000_000, 5_000_000],
+    top_call_wall: [253_000_000, 8_000_000],
+    rows: [{ strike: 252_000_000 }],
+  });
+  assert.ok(transitional);
+  assert.doesNotMatch(transitional, /below Flip toward/);
+  assert.doesNotMatch(transitional, /25,200 Support/);
+  assert.match(transitional, /Top Put OI sits overhead at ₹25,200 above Spot/);
+  assert.match(transitional, /toward ₹25,300 Resistance/);
+
+  const shortGammaInverted = buildGexRegimeSummary({
+    spot_price: 250_900_000,
+    gamma_flip_price: 251_297_900,
+    total_net_gex_inr: -120_000_000,
+    top_put_wall: [252_000_000, 5_000_000],
+    top_call_wall: [253_000_000, 8_000_000],
+    rows: [{ strike: 252_000_000 }],
+  });
+  assert.ok(shortGammaInverted);
+  assert.doesNotMatch(shortGammaInverted, /25,200 Support/);
+  assert.match(shortGammaInverted, /₹25,200 Overhead Put OI \(above Spot\)/);
+});

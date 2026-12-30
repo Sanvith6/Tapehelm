@@ -837,14 +837,20 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let home_explicit = home_override.is_some();
+    let _home_explicit = home_override.is_some();
     let home = home_override
         .or_else(default_home_dir)
         .ok_or_else(|| "could not determine home directory (set HOME/USERPROFILE or pass --home)".to_owned())?;
 
-    let install_claude = target == "claude" || target == "codex" || target == "all";
+    let install_claude = target == "claude" || target == "all";
+    let install_codex = target == "codex" || target == "all";
     let install_cursor = target == "cursor" || target == "all";
     let install_antigravity = target == "antigravity" || target == "all";
+
+    let exe_path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_owned))
+        .unwrap_or_else(|| "tapehelm".to_owned());
 
     if install_claude {
         let settings_path = home.join(".claude").join("settings.json");
@@ -894,6 +900,32 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
         }
     }
 
+    if install_codex {
+        let codex_path = home.join(".codex").join("config.toml");
+        let existing = if codex_path.is_file() {
+            std::fs::read_to_string(&codex_path)
+                .map_err(|e| format!("failed to read {}: {e}", codex_path.display()))?
+        } else {
+            String::new()
+        };
+        let updated = merge_codex_config_toml(&existing, &exe_path, uninstall)?;
+        if dry_run {
+            println!("=== DRY RUN: {} ===", codex_path.display());
+            println!("{updated}");
+        } else {
+            if let Some(parent) = codex_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&codex_path, updated)
+                .map_err(|e| format!("failed to write {}: {e}", codex_path.display()))?;
+            if uninstall {
+                println!("removed Tapehelm Codex MCP server from {}", codex_path.display());
+            } else {
+                println!("installed Tapehelm Codex MCP server in {}", codex_path.display());
+            }
+        }
+    }
+
     if install_cursor {
         let cursor_path = home.join(".cursor").join("hooks.json");
         let existing = if cursor_path.is_file() {
@@ -922,8 +954,10 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
     }
 
     if install_antigravity {
-        let use_global_hooks =
-            global_scope || (target == "all" && home_explicit && workspace_override.is_none());
+        // Default to global `~/.gemini/config/hooks.json` so protection covers every directory
+        // and never leaks machine-local paths into git repos. Only write `<ws>/.agents/hooks.json`
+        // when `--workspace <DIR>` is explicitly provided without `--global`.
+        let use_global_hooks = global_scope || workspace_override.is_none();
         let global_ag_dir = home.join(".gemini").join("config");
         let ws_ag_dir = if !use_global_hooks || workspace_mcp {
             let ws = match workspace_override {
@@ -942,10 +976,6 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
                 .clone()
                 .unwrap_or_else(|| global_ag_dir.clone())
         };
-        let exe_path = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.to_str().map(str::to_owned))
-            .unwrap_or_else(|| "tapehelm".to_owned());
 
         let hooks_path = hooks_dir.join("hooks.json");
         let existing_hooks = if hooks_path.is_file() {
@@ -1065,6 +1095,66 @@ pub fn cmd_agent(args: &[String]) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// Formats a path safely as a TOML string literal (`'C:\...\tapehelm.exe'`) so Windows
+/// backslashes (`\U`, `\t`) never break TOML parsing.
+fn format_toml_path_literal(path: &str) -> String {
+    if !path.contains('\'') && !path.contains('\n') && !path.contains('\r') {
+        format!("'{path}'")
+    } else {
+        let escaped = path
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r");
+        format!("\"{escaped}\"")
+    }
+}
+
+/// Safely merges or removes `[mcp_servers.tapehelm]` in `~/.codex/config.toml`
+/// without clobbering existing Codex settings, comments, or sibling MCP servers.
+pub fn merge_codex_config_toml(
+    existing_toml: &str,
+    exe_path: &str,
+    uninstall: bool,
+) -> Result<String, String> {
+    // Strip any existing `[mcp_servers.tapehelm]` section while preserving all other lines.
+    let mut kept_lines: Vec<&str> = Vec::new();
+    let mut in_tapehelm_section = false;
+    for line in existing_toml.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let header = trimmed.trim_matches(|c| c == '[' || c == ']').trim();
+            if header == "mcp_servers.tapehelm" {
+                in_tapehelm_section = true;
+                continue;
+            }
+            in_tapehelm_section = false;
+        }
+        if !in_tapehelm_section {
+            kept_lines.push(line);
+        }
+    }
+
+    while kept_lines.last().is_some_and(|l| l.trim().is_empty()) {
+        kept_lines.pop();
+    }
+
+    let mut out = kept_lines.join("\n");
+    if !uninstall {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        let cmd_lit = format_toml_path_literal(exe_path);
+        out.push_str(&format!(
+            "[mcp_servers.tapehelm]\ncommand = {cmd_lit}\nargs = [\"mcp\", \"serve\", \"--mode\", \"paper-only\"]\n"
+        ));
+    } else if !out.is_empty() {
+        out.push('\n');
+    }
+
+    Ok(out)
 }
 
 /// Safely merges or removes Tapehelm's native Antigravity `tapehelm-firewall` group
@@ -2952,5 +3042,31 @@ mod tests {
         }
         assert!(file_path.is_file(), "Drop must preserve discovery file owned by another PID");
         std::env::remove_var("TAPEHELM_CONSOLE_FILE");
+    }
+
+    #[test]
+    fn codex_config_toml_merge_is_idempotent_and_windows_path_safe() {
+        let win_exe = r"C:\Users\trader\AppData\Local\Tapehelm\bin\tapehelm.exe";
+        let existing = "model = \"o3\"\n\n[mcp_servers.alpha]\ncommand = \"alpha\"\n";
+        let merged = merge_codex_config_toml(existing, win_exe, false).unwrap();
+        assert!(merged.contains("model = \"o3\""), "{merged}");
+        assert!(merged.contains("[mcp_servers.alpha]"), "{merged}");
+        // Single-quoted TOML literal string prevents `\U` / `\t` escape errors on Windows.
+        assert!(
+            merged.contains(&format!("command = '{win_exe}'")),
+            "expected TOML literal string for Windows path: {merged}"
+        );
+        assert!(
+            merged.contains("args = [\"mcp\", \"serve\", \"--mode\", \"paper-only\"]"),
+            "{merged}"
+        );
+        // Second merge is idempotent.
+        let merged2 = merge_codex_config_toml(&merged, win_exe, false).unwrap();
+        assert_eq!(merged2.matches("[mcp_servers.tapehelm]").count(), 1);
+        // Uninstall removes only [mcp_servers.tapehelm].
+        let removed = merge_codex_config_toml(&merged2, win_exe, true).unwrap();
+        assert!(!removed.contains("[mcp_servers.tapehelm]"), "{removed}");
+        assert!(removed.contains("[mcp_servers.alpha]"), "{removed}");
+        assert!(removed.contains("model = \"o3\""), "{removed}");
     }
 }

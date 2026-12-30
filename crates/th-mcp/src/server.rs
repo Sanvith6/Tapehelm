@@ -345,6 +345,14 @@ impl McpServer {
     }
 
     fn tool_check_risk_status(&self) -> Value {
+        let gm = th_risk::load_guard_mode();
+        let guard_mode_str = gm.mode.as_str();
+        let is_approve = gm.mode == th_risk::GuardMode::Approve;
+        let live_order_workflow = if is_approve {
+            "Approve mode is active: to request a live order, run `tapehelm kite <exact kite-cli args> --confirm` (e.g. `tapehelm kite orders place --exchange NSE --tradingsymbol INFY --transaction-type BUY --order-type MARKET --quantity 1 --product CNC --market-protection -1 --confirm`). Execution pauses for 60s until the human signs off in the browser console or TTY."
+        } else {
+            "Paper mode is active (zero live orders): use MCP `paper_place_order` or `tapehelm kite ...` for L2 paper simulation. Only a human in an interactive terminal can run `tapehelm mode approve`."
+        };
         if let Some(console_val) = console_get_json("/api/risk/feed") {
             let events = console_val
                 .get("events")
@@ -366,6 +374,11 @@ impl McpServer {
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("{:?}", self.mode)),
+                "guard_mode": guard_mode_str,
+                "max_order_value_paise": gm.max_order_value_paise,
+                "approval_ttl_secs": gm.approval_ttl_secs,
+                "approval_ready": is_approve,
+                "live_order_workflow": live_order_workflow,
                 "kill_switch_tripped": console_val
                     .get("kill_switch_tripped")
                     .and_then(Value::as_bool)
@@ -398,6 +411,11 @@ impl McpServer {
         json!({
             "routed_to_console": false,
             "mode": format!("{:?}", self.mode),
+            "guard_mode": guard_mode_str,
+            "max_order_value_paise": gm.max_order_value_paise,
+            "approval_ttl_secs": gm.approval_ttl_secs,
+            "approval_ready": false,
+            "live_order_workflow": live_order_workflow,
             "kill_switch_tripped": self.risk.is_kill_switch_tripped(),
             "consecutive_losses": self.risk.consecutive_losses(),
             "limits": {
@@ -1034,30 +1052,62 @@ fn build_regime_summary(
     call_wall_e4: Option<i64>,
 ) -> String {
     let net_str = format_compact_inr_i128(i128::from(net_gex_inr));
-    let sup = fmt_opt_level(put_wall_e4.map(|p| p / 10_000));
-    let res = fmt_opt_level(call_wall_e4.map(|p| p / 10_000));
+    let put_is_support = match put_wall_e4 {
+        Some(p) => spot_e4 <= 0 || p <= spot_e4,
+        None => true,
+    };
+    let call_is_resistance = match call_wall_e4 {
+        Some(c) => spot_e4 <= 0 || c >= spot_e4,
+        None => true,
+    };
+    let put_role = if put_is_support {
+        format!("Support {}", fmt_opt_level(put_wall_e4.map(|p| p / 10_000)))
+    } else {
+        format!(
+            "Overhead Put OI {} (above Spot)",
+            fmt_opt_level(put_wall_e4.map(|p| p / 10_000))
+        )
+    };
+    let call_role = if call_is_resistance {
+        format!(
+            "Resistance {}",
+            fmt_opt_level(call_wall_e4.map(|c| c / 10_000))
+        )
+    } else {
+        format!(
+            "Breached Call OI {} (below Spot)",
+            fmt_opt_level(call_wall_e4.map(|c| c / 10_000))
+        )
+    };
     match flip_e4 {
         None if net_gex_inr >= 0 => format!(
-            "Long Gamma ({net_str}): Single-signed positive dealer gamma (Support {sup}, Resistance {res})."
+            "Long Gamma ({net_str}): Single-signed positive dealer gamma ({put_role}, {call_role})."
         ),
         None => format!(
-            "Short Gamma ({net_str}): Single-signed negative dealer gamma (Support {sup}, Resistance {res})."
+            "Short Gamma ({net_str}): Single-signed negative dealer gamma ({put_role}, {call_role})."
         ),
         Some(f) if net_gex_inr >= 0 && spot_e4 >= f => format!(
-            "Long Gamma ({net_str}): Spot above {} Flip — range-bound regime between Support {sup} and Resistance {res}.",
+            "Long Gamma ({net_str}): Spot above {} Flip — range-bound regime ({put_role}, {call_role}).",
             f / 10_000
         ),
-        Some(f) if net_gex_inr >= 0 => format!(
-            "Transitional Gamma ({net_str} net, Spot below {} Flip): Wider swings below Flip toward Support {sup}; reclaiming above {} stabilizes.",
-            f / 10_000,
-            f / 10_000
-        ),
+        Some(f) if net_gex_inr >= 0 => {
+            let down_clause = if put_is_support {
+                format!("Wider swings below Flip toward {put_role}")
+            } else {
+                format!("Wider swings below Flip ({put_role})")
+            };
+            format!(
+                "Transitional Gamma ({net_str} net, Spot below {} Flip): {down_clause}; reclaiming above {} stabilizes ({call_role}).",
+                f / 10_000,
+                f / 10_000
+            )
+        }
         Some(f) if spot_e4 < f => format!(
-            "Short Gamma ({net_str}): Spot below {} Flip — dealers amplify directional moves between Support {sup} and Resistance {res}.",
+            "Short Gamma ({net_str}): Spot below {} Flip — dealers amplify directional moves ({put_role}, {call_role}).",
             f / 10_000
         ),
         Some(f) => format!(
-            "Short Gamma ({net_str}): Short gamma exposure near {} Flip — watch for wider swings beyond Support {sup} / Resistance {res}.",
+            "Short Gamma ({net_str}): Short gamma exposure near {} Flip — watch for wider swings ({put_role}, {call_role}).",
             f / 10_000
         ),
     }
@@ -1426,5 +1476,41 @@ mod tests {
         assert_eq!(parse_mcp_market_protection(Some(&json!("2.5"))), Some(3));
         assert_eq!(parse_mcp_market_protection(Some(&json!(0))), Some(0));
         assert_eq!(parse_mcp_market_protection(None), None);
+    }
+
+    #[test]
+    fn check_risk_status_exposes_guard_mode_and_workflow() {
+        let kite = KiteAdapter::new("mock-kite", ExecutionMode::PaperOnly);
+        let srv = McpServer::new(ExecutionMode::PaperOnly, kite).unwrap();
+        let status = srv.tool_check_risk_status();
+        assert!(
+            matches!(status["guard_mode"].as_str(), Some("paper" | "approve")),
+            "status={status}"
+        );
+        assert!(status["max_order_value_paise"].as_i64().unwrap_or(0) > 0);
+        assert!(status["approval_ttl_secs"].as_u64().unwrap_or(0) > 0);
+        assert!(status["approval_ready"].is_boolean());
+        assert!(status["live_order_workflow"]
+            .as_str()
+            .is_some_and(|s| s.contains("tapehelm")));
+    }
+
+    #[test]
+    fn gex_regime_summary_handles_inverted_overhead_put_wall() {
+        let summary = build_regime_summary(
+            250_900_000,       // spot = 25090.00
+            Some(251_297_900), // flip = 25129.79
+            15_000_000,        // positive net GEX (Transitional regime)
+            Some(252_000_000), // put_wall = 25200.00 (above Spot & Flip!)
+            Some(253_000_000), // call_wall = 25300.00
+        );
+        assert!(
+            !summary.contains("below Flip toward"),
+            "must never claim 'below Flip toward' for an overhead put wall: {summary}"
+        );
+        assert!(
+            summary.contains("Overhead Put OI"),
+            "must label above-spot put wall as Overhead Put OI: {summary}"
+        );
     }
 }

@@ -33,6 +33,8 @@ async function startConsoleServer() {
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tapehelm-live-console-'));
   const walPath = path.join(tmpDir, 'console.wal');
+  env.USERPROFILE = tmpDir;
+  env.HOME = tmpDir;
   env.TAPEHELM_CONSOLE_FILE = path.join(tmpDir, 'console.json');
 
   const child = spawn(

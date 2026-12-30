@@ -296,28 +296,7 @@ pub fn analyze_option_chain_gex_with_units(
         });
     }
 
-    // Interpolate Zero-Gamma Flip where cumulative Net GEX crosses zero.
-    let mut cum: i128 = 0;
-    let mut prev: Option<(Price, i128)> = None;
-    let mut gamma_flip_price: Option<Price> = None;
-    for row in &rows {
-        cum = cum.saturating_add(i128::from(row.net_gex_inr));
-        if let Some((prev_strike, prev_cum)) = prev {
-            if (prev_cum < 0 && cum >= 0) || (prev_cum > 0 && cum <= 0) {
-                let denom = (cum - prev_cum) as f64;
-                let frac = if denom.abs() > f64::EPSILON {
-                    (-prev_cum as f64 / denom).clamp(0.0, 1.0)
-                } else {
-                    0.5
-                };
-                let s0 = prev_strike.raw() as f64;
-                let s1 = row.strike.raw() as f64;
-                gamma_flip_price = Some(Price::from_raw((s0 + frac * (s1 - s0)).round() as i64));
-                break;
-            }
-        }
-        prev = Some((row.strike, cum));
-    }
+    let gamma_flip_price = solve_gamma_flip(&rows, chain.spot_price);
 
     ChainGexReport {
         underlying: chain.underlying.clone(),
@@ -330,6 +309,33 @@ pub fn analyze_option_chain_gex_with_units(
         top_put_wall,
         rows,
     }
+}
+
+/// Interpolates the Zero-Gamma Flip strike where per-strike `net_gex_inr` crosses zero,
+/// selecting the sign-crossover nearest to `spot_price` when multiple crossovers exist.
+#[must_use]
+pub fn solve_gamma_flip(rows: &[StrikeGexRow], spot_price: Price) -> Option<Price> {
+    let mut best: Option<(i64, Price)> = None;
+    for pair in rows.windows(2) {
+        let g0 = pair[0].net_gex_inr;
+        let g1 = pair[1].net_gex_inr;
+        if (g0 < 0 && g1 >= 0) || (g0 > 0 && g1 <= 0) {
+            let denom = (g1 as f64) - (g0 as f64);
+            let frac = if denom.abs() > f64::EPSILON {
+                (-(g0 as f64) / denom).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let s0 = pair[0].strike.raw() as f64;
+            let s1 = pair[1].strike.raw() as f64;
+            let flip = Price::from_raw((s0 + frac * (s1 - s0)).round() as i64);
+            let dist = (flip.raw() - spot_price.raw()).abs();
+            if best.is_none_or(|(best_dist, _)| dist < best_dist) {
+                best = Some((dist, flip));
+            }
+        }
+    }
+    best.map(|(_, flip)| flip)
 }
 
 #[cfg(test)]
@@ -360,6 +366,45 @@ mod tests {
         let put_px = bs_price(spot, 24_000.0, t, r, 0.18, false);
         let pg = compute_greeks(spot, 24_000.0, put_px, 7.0, r, false);
         assert!(pg.delta_e4 < 0 && pg.delta_e4 > -5_000);
+    }
+
+    #[test]
+    fn zero_gamma_flip_interpolates_per_strike_crossover_on_live_nifty_profile() {
+        // Exact live NIFTY profile observed on 30 Dec 2026 (spot 25,168.40):
+        // lower strikes are heavily negative, flipping from -1,561.8 Cr at 25200
+        // to +317.7 Cr at 25250, +1,754.7 Cr at 25300, +1,305.2 Cr at 25350.
+        let mk_row = |strike_inr: i64, net_gex_inr: i64| StrikeGexRow {
+            strike: Price::from_raw(strike_inr * 10_000),
+            expiry: "2026-12-30".to_owned(),
+            call_oi: 0,
+            put_oi: 0,
+            call_price: Price::ZERO,
+            put_price: Price::ZERO,
+            call_greeks: OptionGreeks::default(),
+            put_greeks: OptionGreeks::default(),
+            call_gex_inr: net_gex_inr.max(0),
+            put_gex_inr: net_gex_inr.min(0),
+            net_gex_inr,
+        };
+        let rows = vec![
+            mk_row(25_000, -25_000_000_000),
+            mk_row(25_100, -22_000_000_000),
+            mk_row(25_150, -18_500_000_000),
+            mk_row(25_200, -15_618_000_000), // -₹1,561.8 Cr
+            mk_row(25_250, 3_177_000_000),   // +₹317.7 Cr
+            mk_row(25_300, 17_547_000_000),  // +₹1,754.7 Cr
+            mk_row(25_350, 13_052_000_000),  // +₹1,305.2 Cr
+        ];
+        let spot = Price::from_raw(251_684_000);
+        let flip = solve_gamma_flip(&rows, spot).expect("must find per-strike crossover");
+        // Expected: 25200 + (1561.8 / (1561.8 + 317.7)) * 50 = 25241.54828... -> ₹25,241.55
+        let flip_paise = (flip.raw() + 50) / 100;
+        assert!(
+            (flip_paise - 2_524_155).abs() <= 2,
+            "expected ~25241.55 (2524155 paise), got raw={} (paise={})",
+            flip.raw(),
+            flip_paise
+        );
     }
 
     #[test]

@@ -15,9 +15,17 @@ Use Tapehelm whenever working with Zerodha `kite-cli`, Indian F&O/equity market 
    - `tapehelm mcp` tool `paper_place_order`.
 4. Read-only `kite` commands (`kite doctor`, `kite market quote`, `kite options chain`, `kite portfolio holdings|positions`, `kite user margins`) are permitted without `--confirm`.
 
+## Paper Mode vs. Live Human-Approval Mode
+1. Call MCP `check_risk_status` first to inspect `guard_mode` (`"paper"` or `"approve"`), `max_order_value_paise`, and `approval_ready`.
+2. In **`paper` mode** (default, zero live orders): use MCP `paper_place_order` or `tapehelm kite ...` for 5-level L2 paper simulation.
+3. In **`approve` mode** (Two-Key Human Approval): NEVER run raw `kite ... --confirm`; instead invoke `tapehelm kite` with exact official `kite-cli` flags (never `--symbol` or `--side`):
+   - `tapehelm kite orders place --exchange NSE --tradingsymbol INFY --transaction-type BUY --order-type MARKET --quantity 1 --product CNC --market-protection -1 --confirm`
+   - Execution pauses for 60s until the human signs off out-of-band in `localhost:7700` or an interactive TTY (`tapehelm approve`).
+4. NEVER attempt to run `tapehelm mode approve`, `tapehelm approve`, `tapehelm reject`, `tapehelm shield off`, `tapehelm unkill`, or `kite config show --reveal`.
+
 ## Available Local Stdio MCP Tools (`tapehelm mcp serve --mode paper-only`)
 
-Install hooks and MCP registration via `tapehelm agent install --client <claude|cursor|codex|antigravity>` (for Google Antigravity: workspace `.agents/hooks.json` + global `~/.gemini/config/mcp_config.json`), then verify 4/4 checks with `tapehelm guard test`.
+Install hooks and MCP registration via `tapehelm init` or `tapehelm agent install --client <claude|cursor|codex|antigravity>` (Antigravity writes globally to `~/.gemini/config/hooks.json` and `~/.gemini/config/mcp_config.json`; Codex writes `[mcp_servers.tapehelm]` to `~/.codex/config.toml`), then verify 5/5 checks with `tapehelm guard test`.
 
 ### Read-Only Market & Risk Tools
 - `get_quote`: Fetch a 5-level L2 quote (`EXCHANGE:SYMBOL`, e.g., `NSE:INFY`).

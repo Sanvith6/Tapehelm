@@ -209,10 +209,14 @@ export function GexWorkspace({
               <span>Top Call OI Wall</span>
               <InfoHint
                 term="Top Call OI Wall"
-                description="Strike with the largest open call positioning, acting as overhead dealer hedging resistance."
+                description="Strike with the largest open call positioning, acting as overhead dealer hedging resistance when at or above Spot."
               />
             </span>
-            <span className="th-badge th-badge-bid">RESISTANCE</span>
+            {gex?.top_call_wall && gex.spot_price > 0 && gex.top_call_wall[0] < gex.spot_price ? (
+              <span className="th-badge th-badge-warn">BELOW SPOT CALL OI</span>
+            ) : (
+              <span className="th-badge th-badge-bid">RESISTANCE</span>
+            )}
           </div>
           <div className="th-kpi-value" style={{ color: 'var(--bid-fg)' }}>
             {gex?.top_call_wall ? formatPriceE4Inr(gex.top_call_wall[0]) : '—'}
@@ -230,10 +234,14 @@ export function GexWorkspace({
               <span>Top Put OI Wall</span>
               <InfoHint
                 term="Top Put OI Wall"
-                description="Strike with the largest open put positioning, acting as downside dealer hedging support."
+                description="Strike with the largest open put positioning, acting as downside dealer hedging support when at or below Spot."
               />
             </span>
-            <span className="th-badge th-badge-ask">SUPPORT</span>
+            {gex?.top_put_wall && gex.spot_price > 0 && gex.top_put_wall[0] > gex.spot_price ? (
+              <span className="th-badge th-badge-warn">OVERHEAD PUT OI</span>
+            ) : (
+              <span className="th-badge th-badge-ask">SUPPORT</span>
+            )}
           </div>
           <div className="th-kpi-value" style={{ color: 'var(--ask-fg)' }}>
             {gex?.top_put_wall ? formatPriceE4Inr(gex.top_put_wall[0]) : '—'}

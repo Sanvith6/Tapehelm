@@ -177,6 +177,8 @@ async fn api_health(State(state): State<AppState>) -> Response {
         th_core::ExecutionMode::PaperOnly => "PAPER_ONLY",
         th_core::ExecutionMode::Replay => "REPLAY",
     };
+    let gm = th_risk::load_guard_mode();
+    let shield_enabled = read_shield_enabled();
     Json(json!({
         "kite_ok": ok,
         "kite_version": version,
@@ -184,7 +186,10 @@ async fn api_health(State(state): State<AppState>) -> Response {
         "user_id": user_id,
         "session_nudge": session_nudge,
         "mode": mode_str,
-        "guard_mode": th_risk::load_guard_mode().mode.as_str(),
+        "guard_mode": gm.mode.as_str(),
+        "max_order_value_paise": gm.max_order_value_paise,
+        "approval_ttl_secs": gm.approval_ttl_secs,
+        "shield_enabled": shield_enabled,
         "demo_replay": demo_replay,
         "kill_switch_tripped": kill_switch_tripped,
         "wal_seq": wal_seq,
@@ -196,6 +201,25 @@ async fn api_health(State(state): State<AppState>) -> Response {
         }
     }))
     .into_response()
+}
+
+fn read_shield_enabled() -> bool {
+    let home = std::env::var_os("TAPEHELM_HOME")
+        .or_else(|| std::env::var_os("HOME"))
+        .or_else(|| std::env::var_os("USERPROFILE"));
+    let Some(base) = home else {
+        return false;
+    };
+    let path = std::path::PathBuf::from(base)
+        .join(".tapehelm")
+        .join("shield.json");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("enabled").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false)
 }
 
 #[derive(Debug, Default, Deserialize)]

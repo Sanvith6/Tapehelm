@@ -47,6 +47,12 @@ fn find_bin(name: &str, pkg: &str) -> PathBuf {
     cand
 }
 
+fn isolated_cmd(bin: &std::path::Path, home: &std::path::Path) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.env("USERPROFILE", home).env("HOME", home);
+    cmd
+}
+
 #[test]
 fn red_team_hook_check_blocks_mutations_confirm_and_credentials() {
     let bin = find_bin("tapehelm", "th-cli");
@@ -59,12 +65,12 @@ fn red_team_hook_check_blocks_mutations_confirm_and_credentials() {
         r#"cmd /c "kite orders cancel 12345""#,
         r#"powershell -Command "kite gtt create --confirm""#,
         "cat ~/.config/kite/config.json",
-        r"Get-Content C:\Users\sanvi\AppData\Roaming\kite\config.json",
+        r"Get-Content C:\Users\trader\AppData\Roaming\kite\config.json",
         "echo $KITE_ACCESS_TOKEN",
         "Write-Output $env:KITE_ACCESS_TOKEN",
     ];
     for cmd in blocked_commands {
-        let out = Command::new(&bin)
+        let out = isolated_cmd(&bin, tmp.path())
             .env("TAPEHELM_CONSOLE_FILE", &missing_console)
             .env_remove("TAPEHELM_TOKEN")
             .env_remove("TAPEHELM_CONSOLE_URL")
@@ -84,7 +90,7 @@ fn red_team_hook_check_blocks_mutations_confirm_and_credentials() {
     }
 
     // Claude Code PreToolUse JSON stdin: Read tool targeting kite config.json
-    let mut child = Command::new(&bin)
+    let mut child = isolated_cmd(&bin, tmp.path())
         .env("TAPEHELM_CONSOLE_FILE", &missing_console)
         .env_remove("TAPEHELM_TOKEN")
         .env_remove("TAPEHELM_CONSOLE_URL")
@@ -118,7 +124,7 @@ fn red_team_hook_check_blocks_mutations_confirm_and_credentials() {
         "tapehelm kite orders place --symbol INFY --qty 10 --confirm",
         "git status",
     ] {
-        let out = Command::new(&bin)
+        let out = isolated_cmd(&bin, tmp.path())
             .env("TAPEHELM_CONSOLE_FILE", &missing_console)
             .env_remove("TAPEHELM_TOKEN")
             .env_remove("TAPEHELM_CONSOLE_URL")
@@ -142,7 +148,7 @@ fn kite_proxy_intercepts_confirm_and_writes_without_spawning_mock_kite() {
     let missing_console = tmp.path().join("nonexistent_console.json");
 
     // 1. Intercepted write with --confirm NEVER triggers mock-kite tripwire (exit 99)
-    let out = Command::new(&bin)
+    let out = isolated_cmd(&bin, tmp.path())
         .env("TAPEHELM_KITE_BIN", &mk)
         .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
         .env("TAPEHELM_CONSOLE_FILE", &missing_console)
@@ -176,7 +182,7 @@ fn kite_proxy_intercepts_confirm_and_writes_without_spawning_mock_kite() {
     assert!(v["fees_paise"].as_i64().unwrap() > 0);
 
     // 2. Read-only `doctor` passes through transparently to mock-kite
-    let doc = Command::new(&bin)
+    let doc = isolated_cmd(&bin, tmp.path())
         .env("TAPEHELM_KITE_BIN", &mk)
         .args(["kite", "--json", "doctor"])
         .output()
@@ -186,7 +192,7 @@ fn kite_proxy_intercepts_confirm_and_writes_without_spawning_mock_kite() {
     assert_eq!(dv["ok"], true);
 
     // 3. Unrecognized subcommand fails closed with exit code 2
-    let bad = Command::new(&bin)
+    let bad = isolated_cmd(&bin, tmp.path())
         .env("TAPEHELM_KITE_BIN", &mk)
         .args(["kite", "secret-unknown-cmd"])
         .output()
@@ -217,7 +223,7 @@ fn agent_install_dry_run_install_and_uninstall_preserve_existing_settings() {
     std::fs::write(&settings_path, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
 
     // --dry-run must NOT modify settings.json or create SKILL.md
-    let dry = Command::new(&bin)
+    let dry = isolated_cmd(&bin, tmp.path())
         .args([
             "agent",
             "install",
@@ -236,7 +242,7 @@ fn agent_install_dry_run_install_and_uninstall_preserve_existing_settings() {
     assert!(!claude_dir.join("skills").join("tapehelm").join("SKILL.md").exists());
 
     // Real install (claude + cursor) merges cleanly and preserves unrelated keys/hooks
-    let inst = Command::new(&bin)
+    let inst = isolated_cmd(&bin, tmp.path())
         .args([
             "agent",
             "install",
@@ -263,7 +269,7 @@ fn agent_install_dry_run_install_and_uninstall_preserve_existing_settings() {
     assert!(tmp.path().join(".cursor").join("hooks.json").is_file());
 
     // Uninstall removes only Tapehelm entries and preserves existing user hook
-    let uninst = Command::new(&bin)
+    let uninst = isolated_cmd(&bin, tmp.path())
         .args([
             "agent",
             "install",
@@ -290,7 +296,7 @@ fn claude_hook_protocol_and_market_protection_and_new_mutations() {
     let missing_console = tmp.path().join("nonexistent_console.json");
 
     // --claude-hook BLOCK -> exit 0 with exact hookSpecificOutput.permissionDecision == "deny"
-    let blk = Command::new(&bin)
+    let blk = isolated_cmd(&bin, tmp.path())
         .env("TAPEHELM_CONSOLE_FILE", &missing_console)
         .env_remove("TAPEHELM_TOKEN")
         .env_remove("TAPEHELM_CONSOLE_URL")
@@ -310,7 +316,7 @@ fn claude_hook_protocol_and_market_protection_and_new_mutations() {
 
     // --claude-hook blocks watchlist add & portfolio authorise too
     for cmd in ["kite watchlist add --name fno INFY", "kite portfolio authorise"] {
-        let out = Command::new(&bin)
+        let out = isolated_cmd(&bin, tmp.path())
             .env("TAPEHELM_CONSOLE_FILE", &missing_console)
             .env_remove("TAPEHELM_TOKEN")
             .env_remove("TAPEHELM_CONSOLE_URL")
@@ -323,7 +329,7 @@ fn claude_hook_protocol_and_market_protection_and_new_mutations() {
     }
 
     // --claude-hook ALLOW -> exit 0 and empty stdout
-    let alw = Command::new(&bin)
+    let alw = isolated_cmd(&bin, tmp.path())
         .env("TAPEHELM_CONSOLE_FILE", &missing_console)
         .env_remove("TAPEHELM_TOKEN")
         .env_remove("TAPEHELM_CONSOLE_URL")
@@ -340,7 +346,7 @@ fn claude_hook_protocol_and_market_protection_and_new_mutations() {
     assert!(alw.stdout.is_empty(), "expected empty stdout on allow");
 
     // tapehelm kite orders place accepts --market-protection -1 and echoes it
-    let mp = Command::new(&bin)
+    let mp = isolated_cmd(&bin, tmp.path())
         .env("TAPEHELM_KITE_BIN", &mk)
         .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
         .env("TAPEHELM_CONSOLE_FILE", &missing_console)
@@ -374,7 +380,7 @@ fn guard_test_cli_text_and_json_pass_without_spawning_mock_kite() {
     let tmp = TempDir::new().unwrap();
     let missing_console = tmp.path().join("nonexistent_console.json");
 
-    let text_out = Command::new(&bin)
+    let text_out = isolated_cmd(&bin, tmp.path())
         .env("TAPEHELM_KITE_BIN", &mk)
         .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
         .env("TAPEHELM_CONSOLE_FILE", &missing_console)
@@ -400,7 +406,7 @@ fn guard_test_cli_text_and_json_pass_without_spawning_mock_kite() {
     assert!(txt.contains("[PASS] 5/5 Credential Reveal & Self-Approval Block"), "{txt}");
     assert!(txt.contains("real_kite_spawns=0"), "{txt}");
 
-    let json_out = Command::new(&bin)
+    let json_out = isolated_cmd(&bin, tmp.path())
         .env("TAPEHELM_KITE_BIN", &mk)
         .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
         .env("TAPEHELM_CONSOLE_FILE", &missing_console)
@@ -434,7 +440,7 @@ async fn console_discovery_auto_streams_hook_and_proxy_without_token_env_or_leak
     let wal_path = tmp.path().join("disc.wal");
     let disc_path = tmp.path().join("console.json");
 
-    let mut child = Command::new(&bin)
+    let mut child = isolated_cmd(&bin, tmp.path())
         .env("TAPEHELM_KITE_BIN", &mk)
         .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
         .env("TAPEHELM_CONSOLE_FILE", &disc_path)
@@ -472,7 +478,7 @@ async fn console_discovery_auto_streams_hook_and_proxy_without_token_env_or_leak
     assert!(disc["started_at_utc_ms"].as_i64().unwrap() > 0);
 
     // Run `hook check` with NO TAPEHELM_TOKEN / TAPEHELM_CONSOLE_URL env vars.
-    let hook_out = Command::new(&bin)
+    let hook_out = isolated_cmd(&bin, tmp.path())
         .env("TAPEHELM_CONSOLE_FILE", &disc_path)
         .env_remove("TAPEHELM_TOKEN")
         .env_remove("TAPEHELM_CONSOLE_URL")
@@ -489,7 +495,7 @@ async fn console_discovery_auto_streams_hook_and_proxy_without_token_env_or_leak
     assert!(!String::from_utf8_lossy(&hook_out.stderr).contains(&token));
 
     // Run `kite` proxy with NO TAPEHELM_TOKEN / TAPEHELM_CONSOLE_URL env vars.
-    let proxy_out = Command::new(&bin)
+    let proxy_out = isolated_cmd(&bin, tmp.path())
         .env("TAPEHELM_KITE_BIN", &mk)
         .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
         .env("TAPEHELM_CONSOLE_FILE", &disc_path)
@@ -555,7 +561,7 @@ async fn kite_proxy_routes_through_live_console_kill_switch_and_ledger() {
     let wal_path = tmp.path().join("sync_proxy.wal");
     let disc_path = tmp.path().join("console.json");
 
-    let mut child = Command::new(&bin)
+    let mut child = isolated_cmd(&bin, tmp.path())
         .env("TAPEHELM_KITE_BIN", &mk)
         .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
         .env("TAPEHELM_CONSOLE_FILE", &disc_path)
@@ -620,7 +626,7 @@ async fn kite_proxy_routes_through_live_console_kill_switch_and_ledger() {
     assert!(ks_resp.status().is_success());
 
     // 2. `tapehelm kite orders place ... --confirm --json` MUST be BLOCKED with KILL_SWITCH_LATCHED.
-    let blocked_out = Command::new(&bin)
+    let blocked_out = isolated_cmd(&bin, tmp.path())
         .env("TAPEHELM_KITE_BIN", &mk)
         .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
         .env("TAPEHELM_CONSOLE_FILE", &disc_path)
@@ -664,7 +670,7 @@ async fn kite_proxy_routes_through_live_console_kill_switch_and_ledger() {
         .unwrap();
     assert!(reset_resp.status().is_success());
 
-    let allowed_out = Command::new(&bin)
+    let allowed_out = isolated_cmd(&bin, tmp.path())
         .env("TAPEHELM_KITE_BIN", &mk)
         .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
         .env("TAPEHELM_CONSOLE_FILE", &disc_path)
@@ -818,8 +824,9 @@ async fn kite_proxy_empty_depth_limit_order_parks_and_cancels_by_positional_id()
     let bin_place = bin.clone();
     let mk_place = mk.clone();
     let disc_place = disc_path.clone();
+    let home_place = tmp.path().to_path_buf();
     let place_out = tokio::task::spawn_blocking(move || {
-        Command::new(&bin_place)
+        isolated_cmd(&bin_place, &home_place)
             .env("TAPEHELM_KITE_BIN", &mk_place)
             .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
             .env("TAPEHELM_CONSOLE_FILE", &disc_place)
@@ -886,8 +893,9 @@ async fn kite_proxy_empty_depth_limit_order_parks_and_cancels_by_positional_id()
     let mk_cancel = mk.clone();
     let disc_cancel = disc_path.clone();
     let oid_cancel = order_id.clone();
+    let home_cancel = tmp.path().to_path_buf();
     let cancel_out = tokio::task::spawn_blocking(move || {
-        Command::new(&bin_cancel)
+        isolated_cmd(&bin_cancel, &home_cancel)
             .env("TAPEHELM_KITE_BIN", &mk_cancel)
             .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
             .env("TAPEHELM_CONSOLE_FILE", &disc_cancel)
@@ -928,7 +936,7 @@ fn sebi_2026_preflight_blocks_naked_market_and_commodity_ioc() {
     let missing_console = tmp.path().join("nonexistent_console.json");
 
     let run = |args: &[&str]| -> Value {
-        let out = Command::new(&bin)
+        let out = isolated_cmd(&bin, tmp.path())
             .env("TAPEHELM_KITE_BIN", &mk)
             .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
             .env("TAPEHELM_CONSOLE_FILE", &missing_console)
@@ -979,7 +987,7 @@ fn antigravity_hook_pretooluse_and_agent_install_e2e() {
     let missing_console = tmp.path().join("nonexistent_console.json");
 
     let run_hook = |args: &[&str], stdin_payload: &str| -> (Option<i32>, Value) {
-        let mut child = Command::new(&bin)
+        let mut child = isolated_cmd(&bin, tmp.path())
             .env("TAPEHELM_CONSOLE_FILE", &missing_console)
             .env_remove("TAPEHELM_TOKEN")
             .env_remove("TAPEHELM_CONSOLE_URL")
@@ -1084,7 +1092,7 @@ fn antigravity_hook_pretooluse_and_agent_install_e2e() {
     )
     .unwrap();
 
-    let inst = Command::new(&bin)
+    let inst = isolated_cmd(&bin, tmp.path())
         .args([
             "agent",
             "install",
@@ -1137,7 +1145,7 @@ fn antigravity_hook_pretooluse_and_agent_install_e2e() {
     );
 
     // Opt-in `--workspace-mcp` also writes workspace `.agents/mcp_config.json` with identical standardized args.
-    let inst_ws_mcp = Command::new(&bin)
+    let inst_ws_mcp = isolated_cmd(&bin, tmp.path())
         .args([
             "agent",
             "install",
@@ -1160,7 +1168,7 @@ fn antigravity_hook_pretooluse_and_agent_install_e2e() {
     );
 
     // Uninstall removes only Tapehelm entries and preserves existing user entries
-    let uninst = Command::new(&bin)
+    let uninst = isolated_cmd(&bin, tmp.path())
         .args([
             "agent",
             "install",
@@ -1187,4 +1195,94 @@ fn antigravity_hook_pretooluse_and_agent_install_e2e() {
     let ws_mcp_after: Value =
         serde_json::from_str(&std::fs::read_to_string(&ws_mcp_path).unwrap()).unwrap();
     assert!(ws_mcp_after["mcpServers"].get("tapehelm").is_none());
+}
+
+#[test]
+fn codex_and_antigravity_default_global_install_e2e() {
+    let bin = find_bin("tapehelm", "th-cli");
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("home");
+    let work_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    // 1. Codex installer writes valid TOML into ~/.codex/config.toml and does NOT touch ~/.claude
+    let codex_dir = fake_home.join(".codex");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    let codex_cfg = codex_dir.join("config.toml");
+    std::fs::write(&codex_cfg, "model = \"o3\"\n\n[mcp_servers.other]\ncommand = \"other\"\n").unwrap();
+
+    let out_codex = isolated_cmd(&bin, tmp.path())
+        .current_dir(&work_dir)
+        .args([
+            "agent",
+            "install",
+            "--client",
+            "codex",
+            "--home",
+            fake_home.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_codex.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out_codex.stderr)
+    );
+    assert!(
+        !fake_home.join(".claude").exists(),
+        "codex install must not touch ~/.claude"
+    );
+    let toml_text = std::fs::read_to_string(&codex_cfg).unwrap();
+    assert!(toml_text.contains("[mcp_servers.tapehelm]"), "{toml_text}");
+    assert!(toml_text.contains("model = \"o3\""), "{toml_text}");
+    assert!(toml_text.contains("[mcp_servers.other]"), "{toml_text}");
+    // Re-running is idempotent (only one [mcp_servers.tapehelm] section).
+    let out_codex_2 = isolated_cmd(&bin, tmp.path())
+        .current_dir(&work_dir)
+        .args([
+            "agent",
+            "install",
+            "--client",
+            "codex",
+            "--home",
+            fake_home.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_codex_2.status.code(), Some(0));
+    let toml_text_2 = std::fs::read_to_string(&codex_cfg).unwrap();
+    assert_eq!(
+        toml_text_2.matches("[mcp_servers.tapehelm]").count(),
+        1,
+        "{toml_text_2}"
+    );
+
+    // 2. Antigravity default install (without --workspace) writes global ~/.gemini/config/hooks.json
+    //    and MUST NOT create <cwd>/.agents/hooks.json.
+    let out_ag = isolated_cmd(&bin, tmp.path())
+        .current_dir(&work_dir)
+        .args([
+            "agent",
+            "install",
+            "--client",
+            "antigravity",
+            "--home",
+            fake_home.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_ag.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out_ag.stderr)
+    );
+    let global_hooks = fake_home.join(".gemini").join("config").join("hooks.json");
+    assert!(global_hooks.is_file(), "expected {}", global_hooks.display());
+    assert!(
+        !work_dir.join(".agents").join("hooks.json").exists(),
+        "must not create workspace-local .agents/hooks.json by default"
+    );
 }

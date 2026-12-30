@@ -147,6 +147,15 @@ export default function App() {
     };
   }, []);
 
+  // Update browser tab title dynamically whenever live approvals are pending.
+  useEffect(() => {
+    const pendingCount = approvals.filter((item) => item.status === 'pending').length;
+    document.title =
+      pendingCount > 0
+        ? `(${pendingCount}) Approve Live Order — Tapehelm`
+        : 'Tapehelm — AI Firewall & L2 Paper Sandbox';
+  }, [approvals]);
+
   const refreshCore = useCallback(async () => {
     if (refreshInFlightRef.current) {
       refreshQueuedRef.current = true;
@@ -887,6 +896,7 @@ export default function App() {
           <RiskWorkspace
             risk={risk}
             mode={modeLabel}
+            health={health}
             approvals={approvals}
             decidingApprovalId={decidingApprovalId}
             onApprovePending={approvePending}

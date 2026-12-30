@@ -34,8 +34,9 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
     const hash = await page.evaluate(() => window.location.hash);
     expect(hash).toBe('');
 
-    // Header shows Demo · Paper and audit journal sequence (`Log #`) advances over live stream
-    await expect(page.getByText('Demo · Paper')).toBeVisible();
+    // Header shows Feed: Replay + PAPER ONLY and audit journal sequence (`Log #`) advances over live stream
+    await expect(page.getByText('Feed: Replay')).toBeVisible();
+    await expect(page.getByTestId('execution-mode-btn')).toContainText('PAPER ONLY');
     const walEl = page.locator('header').getByText(/Log #/);
     await expect(walEl).toBeVisible();
     await expect(page.getByText('Practice Sandbox · Virtual Cash (Not Your Kite Balance)')).toBeVisible();
@@ -369,7 +370,7 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
       await riskPanel.getByRole('button', { name: 'Fire Test Order' }).click();
       await expect(riskPanel.getByText('No intents yet')).toHaveCount(0);
       await expect(riskPanel).toContainText(/µs|ns|ms/);
-      await expect(riskPanel.locator('table tbody')).toContainText('ALLOWED');
+      await expect(riskPanel.locator('table:not([data-testid="approval-history-table"]) tbody')).toContainText('ALLOWED');
       await expect(riskPanel.getByRole('button', { name: 'Connect Bot / MCP' })).toHaveCount(1);
 
       // Post HOOK_GUARD, KITE_PROXY, and MCP events via /api/risk/agent-event and verify Agent filter + badges
@@ -393,9 +394,9 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
         expect(resp.ok()).toBe(true);
       }
       await riskPanel.getByRole('button', { name: /Agent \(3\)/ }).click();
-      await expect(riskPanel.locator('table tbody')).toContainText('HOOK');
-      await expect(riskPanel.locator('table tbody')).toContainText('PROXY');
-      await expect(riskPanel.locator('table tbody')).toContainText('MCP');
+      await expect(riskPanel.locator('table:not([data-testid="approval-history-table"]) tbody')).toContainText('HOOK');
+      await expect(riskPanel.locator('table:not([data-testid="approval-history-table"]) tbody')).toContainText('PROXY');
+      await expect(riskPanel.locator('table:not([data-testid="approval-history-table"]) tbody')).toContainText('MCP');
       await riskPanel.getByRole('button', { name: /All \(/ }).click();
 
       // Flatten the 1-lot test position on Paper Sandbox so position returns to 0
@@ -421,7 +422,7 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
       // Switch to AI Firewall, filter by Blocked, verify DAILY_LOSS_KILL_SWITCH row
       await page.getByRole('tab', { name: 'AI Firewall' }).click();
       await riskPanel.getByRole('button', { name: /Blocked \(/ }).click();
-      await expect(riskPanel.locator('table tbody')).toContainText('DAILY_LOSS_KILL_SWITCH');
+      await expect(riskPanel.locator('table:not([data-testid="approval-history-table"]) tbody')).toContainText('DAILY_LOSS_KILL_SWITCH');
 
       // Disarm via canonical TopBar `Disarm (Paper)` -> unlocks firewall and restores `Simulate Buy` on Paper Sandbox
       await page.locator('header').getByRole('button', { name: 'Disarm (Paper)' }).click();
@@ -636,6 +637,8 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
       await expect.poll(() => freshSrv.consoleFile.length > 0).toBe(true);
       const cliEnv: NodeJS.ProcessEnv = {
         ...process.env,
+        USERPROFILE: freshSrv.tmpDir,
+        HOME: freshSrv.tmpDir,
         TAPEHELM_CONSOLE_FILE: freshSrv.consoleFile,
         TAPEHELM_KITE_BIN: 'nonexistent_kite_e2e',
         MOCK_KITE_CONFIRM_TRIPWIRE: '1',
@@ -682,8 +685,8 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
       expect(blockedRes.live_confirm_blocked).toBe(true);
 
       // Tab 3 updates live without page reload
-      await expect(riskPanel.locator('table tbody')).toContainText('KILL_SWITCH_LATCHED');
-      await expect(riskPanel.locator('table tbody')).toContainText('PROXY');
+      await expect(riskPanel.locator('table:not([data-testid="approval-history-table"]) tbody')).toContainText('KILL_SWITCH_LATCHED');
+      await expect(riskPanel.locator('table:not([data-testid="approval-history-table"]) tbody')).toContainText('PROXY');
 
       // 2. Disarm via TopBar -> CLI LIMIT 1080 with --tag rests cleanly in console OMS
       await page.locator('header').getByRole('button', { name: 'Disarm (Paper)' }).click();
@@ -720,7 +723,7 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
       // 3. Assert Tab 3 updates live without reload (1 ok · 1 blocked + PAPER_SANDBOX_INTERCEPT)
       await expect(riskPanel).toContainText('1 ok');
       await expect(riskPanel).toContainText('1 blocked');
-      await expect(riskPanel.locator('table tbody')).toContainText('PAPER_SANDBOX_INTERCEPT');
+      await expect(riskPanel.locator('table:not([data-testid="approval-history-table"]) tbody')).toContainText('PAPER_SANDBOX_INTERCEPT');
 
       // 4. Switch to Tab 1 WITHOUT reload -> Open Orders (1) renders resting INFY order + note live
       await page.getByRole('tab', { name: 'Paper Sandbox' }).click();
@@ -790,6 +793,22 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
     await page.goto(srv.authUrl, { waitUntil: 'domcontentloaded' });
     await expect(page).toHaveTitle('Tapehelm — AI Firewall & L2 Paper Sandbox');
 
+    // Verify TopBar Execution Mode button opens read-only Mode Popover with safe terminal commands
+    const modeBtn = page.getByTestId('execution-mode-btn');
+    await expect(modeBtn).toContainText('PAPER ONLY');
+    await modeBtn.click();
+    const popover = page.getByTestId('execution-mode-popover');
+    await expect(popover).toBeVisible();
+    await expect(popover).toContainText('Paper Only — Zero Live Orders');
+    await expect(popover).toContainText(
+      'Valid kite ... --confirm (with shield) or tapehelm kite ... --confirm',
+    );
+    await expect(popover).toContainText("Run 'tapehelm shield on' to protect direct 'kite' commands.");
+    await expect(popover).toContainText('tapehelm mode approve --max-order-value-inr 50000');
+    await expect(popover).toContainText('tapehelm mode paper');
+    await page.keyboard.press('Escape');
+    await expect(popover).toBeHidden();
+
     // Queue a pending live approval via authenticated console API (omits `code` in create response).
     const createResp = await page.request.post(`${srv.baseUrl}/api/approvals`, {
       headers: {
@@ -826,26 +845,43 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
     const created = (await createResp.json()) as { id: string; code?: string };
     expect(created.code).toBeUndefined();
 
-    // Banner appears automatically across tabs via WebSocket ApprovalUpdate.
+    // Banner appears automatically across tabs via WebSocket ApprovalUpdate and updates document.title.
     const banner = page.getByTestId('pending-approvals-banner');
     await expect(banner).toBeVisible({ timeout: 5000 });
+    await expect(page).toHaveTitle('(1) Approve Live Order — Tapehelm');
     await expect(banner).toContainText('PENDING LIVE APPROVAL');
     await expect(banner).toContainText(created.id);
     await expect(banner).toContainText('kite orders place');
     await expect(banner).toContainText('Code:');
 
-    // Automated WCAG 2.1 AA scan while Pending Approval banner is visible.
-    const axe = await new AxeBuilder({ page })
-      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
-      .analyze();
-    const severe = axe.violations.filter(
-      (v) => v.impact === 'critical' || v.impact === 'serious',
-    );
-    expect(severe, 'WCAG AA violations with Pending Approval banner visible').toEqual([]);
+    // Automated WCAG 2.1 AA scan while Pending Approval banner is visible (Dark & Light).
+    for (const mode of ['dark', 'light'] as const) {
+      const currentTheme = await page.evaluate(() => document.documentElement.dataset.theme);
+      if (currentTheme !== mode) {
+        await page.keyboard.press('Alt+t');
+        await expect(page.locator('html')).toHaveAttribute('data-theme', mode);
+        await page.waitForTimeout(250);
+      }
+      const axe = await new AxeBuilder({ page })
+        .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+        .analyze();
+      const severe = axe.violations.filter(
+        (v) => v.impact === 'critical' || v.impact === 'serious',
+      );
+      expect(severe, `WCAG AA violations in ${mode} mode with Pending Approval banner visible`).toEqual([]);
+    }
 
-    // Click Approve Live -> banner clears and status becomes approved.
+    // Click Approve Live -> banner clears, document.title restores, and AI Firewall history shows APPROVED & SENT.
     await banner.getByRole('button', { name: 'Approve Live' }).click();
     await expect(banner).toHaveCount(0, { timeout: 5000 });
+    await expect(page).toHaveTitle('Tapehelm — AI Firewall & L2 Paper Sandbox');
+
+    await page.getByRole('tab', { name: 'AI Firewall' }).click();
+    const historyTable = page.getByTestId('approval-history-table');
+    await expect(historyTable).toBeVisible();
+    await expect(historyTable).toContainText(created.id);
+    await expect(historyTable).toContainText('APPROVED & SENT');
+    await expect(historyTable).toContainText('console_ui');
 
     const stResp = await page.request.get(
       `${srv.baseUrl}/api/approvals/${encodeURIComponent(created.id)}/status`,

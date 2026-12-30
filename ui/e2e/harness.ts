@@ -47,6 +47,8 @@ export async function startTapehelmServer(): Promise<LiveTapehelmServer> {
 
   const env: NodeJS.ProcessEnv = {
     ...process.env,
+    USERPROFILE: tmpDir,
+    HOME: tmpDir,
     TAPEHELM_KITE_BIN: 'nonexistent_kite_e2e',
     TAPEHELM_CONSOLE_FILE: consoleFile,
     MOCK_KITE_CONFIRM_TRIPWIRE: '1',

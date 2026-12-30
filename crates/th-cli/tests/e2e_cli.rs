@@ -1341,6 +1341,8 @@ async fn status_kill_unkill_and_completions_e2e() {
 
     // 2. Offline status reads WAL cleanly when no console is running.
     let off = Command::new(&bin)
+        .env("USERPROFILE", tmp.path())
+        .env("HOME", tmp.path())
         .env("TAPEHELM_CONSOLE_FILE", &disc_path)
         .args(["status", "--wal", wal_path.to_str().unwrap(), "--json"])
         .output()
@@ -1365,6 +1367,8 @@ async fn status_kill_unkill_and_completions_e2e() {
 
     // 3. Boot live console (--no-open) and test status -> kill -> blocked order -> unkill.
     let mut console = Command::new(&bin)
+        .env("USERPROFILE", tmp.path())
+        .env("HOME", tmp.path())
         .env("TAPEHELM_KITE_BIN", &mk)
         .env("TAPEHELM_CONSOLE_FILE", &disc_path)
         .args([
@@ -1393,8 +1397,11 @@ async fn status_kill_unkill_and_completions_e2e() {
 
     let bin1 = bin.clone();
     let disc1 = disc_path.clone();
+    let home1 = tmp.path().to_path_buf();
     let st1 = tokio::task::spawn_blocking(move || {
         Command::new(bin1)
+            .env("USERPROFILE", &home1)
+            .env("HOME", &home1)
             .env("TAPEHELM_CONSOLE_FILE", &disc1)
             .args(["status", "--json"])
             .output()
@@ -1528,7 +1535,9 @@ fn agent_shell_path_shim_intercepts_child_script_confirm() {
     let disc_path = tmp.path().join("none_console.json");
 
     let mut cmd = Command::new(&bin);
-    cmd.env("TAPEHELM_KITE_BIN", &mk)
+    cmd.env("USERPROFILE", tmp.path())
+        .env("HOME", tmp.path())
+        .env("TAPEHELM_KITE_BIN", &mk)
         .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
         .env("TAPEHELM_CONSOLE_FILE", &disc_path)
         .args(["agent", "shell", "--"]);
@@ -2142,6 +2151,47 @@ fn phase3_init_wires_dual_antigravity_dirs_and_passes_guard_test() {
     assert_eq!(v["guard_test_passed"], true);
     assert!(fake_home.join(".gemini").join("config").join("mcp_config.json").is_file());
     assert!(fake_home.join(".gemini").join("antigravity").join("mcp_config.json").is_file());
+
+    // Non-TTY `tapehelm init --mode approve` MUST fail closed with exit 2 and TTY_REQUIRED.
+    let bad_approve = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .args([
+            "init",
+            "--mode",
+            "approve",
+            "--no-path-edit",
+            "--home",
+            fake_home.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_approve.status.code(), Some(2));
+    let bad_err = String::from_utf8_lossy(&bad_approve.stderr);
+    assert!(bad_err.contains("TTY_REQUIRED"), "stderr={bad_err}");
+
+    // Non-TTY plain `tapehelm init` (non-JSON) defaults strictly to `mode: paper` without hanging on stdin.
+    let plain_init = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .args([
+            "init",
+            "--client",
+            "antigravity",
+            "--no-path-edit",
+            "--home",
+            fake_home.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        plain_init.status.success(),
+        "plain init failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&plain_init.stdout),
+        String::from_utf8_lossy(&plain_init.stderr)
+    );
+    let plain_txt = String::from_utf8_lossy(&plain_init.stdout);
+    assert!(plain_txt.contains("mode: paper"), "stdout={plain_txt}");
 }
 
 #[test]

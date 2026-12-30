@@ -1,6 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
-import type { PendingApprovalItem, RiskFeedResponse } from '../types';
-import { formatKillSwitchBanner, formatLatencyNs, groupIndianInteger } from './Formatters';
+import type { HealthResponse, PendingApprovalItem, RiskFeedResponse } from '../types';
+import {
+  formatIstTimestamp,
+  formatKillSwitchBanner,
+  formatLatencyNs,
+  groupIndianInteger,
+} from './Formatters';
 import {
   IconCheck,
   IconCopy,
@@ -13,6 +18,7 @@ import {
 interface RiskWorkspaceProps {
   risk: RiskFeedResponse | null;
   mode: string;
+  health?: HealthResponse | null;
   approvals: PendingApprovalItem[];
   decidingApprovalId: string | null;
   onApprovePending: (id: string, code: string) => Promise<void>;
@@ -64,6 +70,7 @@ function sourceBadgeMeta(raw?: string): { label: string; className: string } {
 export function RiskWorkspace({
   risk,
   mode,
+  health = null,
   approvals,
   decidingApprovalId,
   onApprovePending,
@@ -169,29 +176,93 @@ export function RiskWorkspace({
     });
   }, [events, filter, query]);
 
+  const guardModeApprove = health?.guard_mode === 'approve';
+  const capInrWhole = Math.max(0, Math.round((health?.max_order_value_paise ?? 5_000_000) / 100));
+  const capLabel = `₹${groupIndianInteger(capInrWhole)}`;
+  const ttlSecs = health?.approval_ttl_secs ?? 60;
+  const pendingApprovalItems = approvals.filter((a) => a.status === 'pending');
+  const historyApprovalItems = approvals.filter((a) => a.status !== 'pending');
+
+  const formatApprovalStatus = (status: PendingApprovalItem['status']): { label: string; cls: string } => {
+    switch (status) {
+      case 'executed':
+      case 'approved':
+      case 'consumed':
+        return { label: 'APPROVED & SENT', cls: 'th-badge th-badge-bid' };
+      case 'rejected':
+        return { label: 'REJECTED', cls: 'th-badge th-badge-ask' };
+      case 'expired':
+        return { label: 'EXPIRED', cls: 'th-badge th-badge-warn' };
+      case 'execution_failed':
+        return { label: 'EXEC FAILED', cls: 'th-badge th-badge-ask' };
+      default:
+        return { label: 'PENDING', cls: 'th-badge th-badge-warn' };
+    }
+  };
+
   return (
     <div id="panel-risk" role="tabpanel" aria-labelledby="tab-risk" className="flex flex-col gap-3">
-      {approvals.length > 0 && (
-        <div className="th-panel p-4 flex flex-col gap-2.5" data-testid="risk-approvals-panel">
-          <div className="flex items-center justify-between gap-2">
-            <div className="text-[13px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-              Two-Key Live Approvals ({approvals.filter((a) => a.status === 'pending').length} pending)
-            </div>
-            <span className="text-[11px] font-mono" style={{ color: 'var(--text-muted)' }}>
-              Single-use SHA-256 bound
+      {/* Always-visible Two-Key Live Approvals Panel + Recent Approval History */}
+      <div className="th-panel p-4 flex flex-col gap-3" data-testid="risk-approvals-panel">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[13px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+              Two-Key Live Approvals ({pendingApprovalItems.length} pending)
+            </span>
+            <span
+              className={
+                guardModeApprove
+                  ? 'th-badge th-badge-warn th-badge-mono'
+                  : 'th-badge th-badge-bid th-badge-mono'
+              }
+            >
+              {guardModeApprove ? `APPROVE GATE · ≤ ${capLabel}` : 'PAPER ONLY'}
             </span>
           </div>
+          <span className="text-[11.5px] font-mono-num" style={{ color: 'var(--text-muted)' }}>
+            Single-use SHA-256 bound · TTL {ttlSecs}s
+          </span>
+        </div>
+
+        <p className="m-0 text-[12px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+          {guardModeApprove ? (
+            <>
+              Live Approval Active — valid{' '}
+              <code className="font-mono-num" style={{ color: 'var(--text-primary)' }}>
+                tapehelm kite ... --confirm
+              </code>{' '}
+              commands pause {ttlSecs}s for your explicit sign-off here or via{' '}
+              <code className="font-mono-num" style={{ color: 'var(--text-primary)' }}>
+                tapehelm approve
+              </code>
+              .
+            </>
+          ) : (
+            <>
+              Paper Only — live{' '}
+              <code className="font-mono-num" style={{ color: 'var(--text-primary)' }}>
+                --confirm
+              </code>{' '}
+              commands route to Paper Sandbox. Run{' '}
+              <code className="font-mono-num" style={{ color: 'var(--text-primary)' }}>
+                tapehelm mode approve --max-order-value-inr 50000
+              </code>{' '}
+              in an interactive terminal to enable human-approved live orders.
+            </>
+          )}
+        </p>
+
+        {pendingApprovalItems.length > 0 && (
           <div className="flex flex-col gap-2">
-            {approvals.slice(0, 10).map((item) => {
-              const isPending = item.status === 'pending';
+            {pendingApprovalItems.map((item) => {
               const busy = decidingApprovalId === item.id;
               return (
                 <div
                   key={item.id}
                   className="p-2.5 rounded border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
                   style={{
-                    borderColor: isPending ? 'var(--warn-border)' : 'var(--border-subtle)',
-                    borderLeft: isPending ? '3px solid var(--warn-rail)' : undefined,
+                    borderColor: 'var(--warn-border)',
+                    borderLeft: '3px solid var(--warn-rail)',
                     background: 'var(--bg-elevated)',
                   }}
                 >
@@ -201,60 +272,108 @@ export function RiskWorkspace({
                         {item.id}
                       </span>
                       <span className="th-badge th-badge-mono">{item.command_family}</span>
-                      <span className={isPending ? 'th-badge th-badge-warn' : 'th-badge'}>
-                        {item.status.toUpperCase()}
-                      </span>
-                      {isPending && item.code && (
+                      <span className="th-badge th-badge-warn">PENDING</span>
+                      {item.code && (
                         <span className="font-mono-num font-semibold" style={{ color: 'var(--text-primary)' }}>
                           Code: {item.code}
                         </span>
                       )}
-                      {isPending && (
-                        <span className="font-mono-num" style={{ color: 'var(--text-muted)' }}>
-                          {item.remaining_ttl_secs}s left
-                        </span>
-                      )}
+                      <span className="font-mono-num" style={{ color: 'var(--text-muted)' }}>
+                        {item.remaining_ttl_secs}s left
+                      </span>
                     </div>
                     <code className="text-[11px] font-mono-num break-all" style={{ color: 'var(--text-secondary)' }}>
                       kite {item.argv.join(' ')}
                     </code>
                   </div>
-                  {isPending && (
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void onRejectPending(item.id)}
-                        className="th-btn text-[11px] font-medium"
-                        style={{
-                          background: 'transparent',
-                          borderColor: 'var(--border-strong)',
-                          color: 'var(--text-primary)',
-                        }}
-                      >
-                        Reject
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy || !item.code}
-                        onClick={() => item.code && void onApprovePending(item.id, item.code)}
-                        className="th-btn text-[11px] font-semibold"
-                        style={{
-                          background: 'var(--bid-btn)',
-                          borderColor: 'var(--bid-btn)',
-                          color: '#ffffff',
-                        }}
-                      >
-                        Approve Live
-                      </button>
-                    </div>
-                  )}
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void onRejectPending(item.id)}
+                      className="th-btn text-[11px] font-medium"
+                      style={{
+                        background: 'transparent',
+                        borderColor: 'var(--border-strong)',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      Reject
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || !item.code}
+                      onClick={() => item.code && void onApprovePending(item.id, item.code)}
+                      className="th-btn text-[11px] font-semibold"
+                      style={{
+                        background: 'var(--bid-btn)',
+                        borderColor: 'var(--bid-btn)',
+                        color: '#ffffff',
+                      }}
+                    >
+                      Approve Live
+                    </button>
+                  </div>
                 </div>
               );
             })}
           </div>
+        )}
+
+        <div className="th-table-wrap">
+          <table className="th-table" data-testid="approval-history-table">
+            <thead>
+              <tr>
+                <th>Approval ID</th>
+                <th>Time (IST)</th>
+                <th>Command</th>
+                <th className="num">Notional</th>
+                <th>Status</th>
+                <th>Decided By</th>
+              </tr>
+            </thead>
+            <tbody>
+              {historyApprovalItems.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="text-center text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                    No recent approval decisions yet. Approved, rejected, and expired requests appear here.
+                  </td>
+                </tr>
+              ) : (
+                historyApprovalItems.slice(0, 12).map((item) => {
+                  const st = formatApprovalStatus(item.status);
+                  const notional =
+                    item.estimated_value_paise !== null
+                      ? `₹${(item.estimated_value_paise / 100).toLocaleString('en-IN', {
+                          minimumFractionDigits: 2,
+                          maximumFractionDigits: 2,
+                        })}`
+                      : '—';
+                  const tsMs = item.decided_at_epoch_ms ?? item.created_at_epoch_ms;
+                  return (
+                    <tr key={item.id}>
+                      <td className="font-mono-num font-semibold">{item.id}</td>
+                      <td className="font-mono-num text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                        {formatIstTimestamp(tsMs)}
+                      </td>
+                      <td className="th-cell-wrap font-mono-num text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                        kite {item.argv.join(' ')}
+                      </td>
+                      <td className="num font-mono-num">{notional}</td>
+                      <td>
+                        <span className={st.cls}>{st.label}</span>
+                      </td>
+                      <td className="font-mono-num text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                        {item.decided_by ?? '—'}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
         </div>
-      )}
+      </div>
 
       {/* Firewall Status Banner + Latency KPI Cards */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">

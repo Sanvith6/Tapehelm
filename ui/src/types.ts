@@ -6,6 +6,9 @@ export interface HealthResponse {
   session_nudge: string | null;
   mode: string;
   guard_mode?: 'paper' | 'approve';
+  max_order_value_paise?: number;
+  approval_ttl_secs?: number;
+  shield_enabled?: boolean;
   demo_replay?: boolean;
   kill_switch_tripped: boolean;
   wal_seq: number;

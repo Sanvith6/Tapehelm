@@ -585,7 +585,7 @@ fn inspect_command_recursive(command: &str, depth: u8) -> GuardDecision {
             if has_confirm {
                 return GuardDecision::Block {
                     rule: "LIVE_CONFIRM_BLOCKED",
-                    reason: "Blocked direct kite --confirm invocation. Route through tapehelm kite ... (L2 paper sandbox) or tapehelm mcp paper tools instead.".to_owned(),
+                    reason: "Blocked direct 'kite ... --confirm'. Never run raw kite write commands. Instead: (1) use Tapehelm MCP 'paper_place_order' for paper practice, or (2) run 'tapehelm kite <exact kite-cli args> --confirm' (in paper mode this simulates in L2 paper; in approve mode this pauses 60s for out-of-band human sign-off on localhost:7700).".to_owned(),
                 };
             }
             if matches!(

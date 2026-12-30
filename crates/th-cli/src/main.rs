@@ -1369,7 +1369,9 @@ fn cmd_init_dispatch(args: &[String]) -> ExitCode {
     }
 
     let mut client_arg = String::from("auto");
+    let mut requested_mode: Option<th_risk::GuardMode> = None;
     let mut enable_shield = false;
+    let mut shield_flag_explicit = false;
     let mut no_path_edit = false;
     let mut home_override: Option<PathBuf> = None;
     let mut workspace_override: Option<PathBuf> = None;
@@ -1393,7 +1395,25 @@ fn cmd_init_dispatch(args: &[String]) -> ExitCode {
                 }
                 i += 1;
             }
-            "--shield" => enable_shield = true,
+            "--mode" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("error: missing value after --mode (paper|approve)");
+                    return ExitCode::from(2);
+                };
+                match v.to_ascii_lowercase().as_str() {
+                    "paper" => requested_mode = Some(th_risk::GuardMode::Paper),
+                    "approve" => requested_mode = Some(th_risk::GuardMode::Approve),
+                    _ => {
+                        eprintln!("error: unsupported --mode '{v}' (expected paper|approve)");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 1;
+            }
+            "--shield" => {
+                enable_shield = true;
+                shield_flag_explicit = true;
+            }
             "--no-path-edit" => no_path_edit = true,
             "--home" => {
                 let Some(v) = args.get(i + 1) else {
@@ -1430,6 +1450,25 @@ fn cmd_init_dispatch(args: &[String]) -> ExitCode {
         eprintln!("error: could not resolve home directory (HOME/USERPROFILE unset)");
         return ExitCode::from(1);
     };
+
+    // Fail-closed TTY lock for `--mode approve`: non-TTY or `--json` runs can NEVER enable approve mode.
+    let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    if requested_mode == Some(th_risk::GuardMode::Approve) && (!is_tty || json_mode) {
+        let msg = "Interactive terminal required to enable approve mode (cannot combine with non-TTY stdin or --json). Run `tapehelm init` or `tapehelm mode approve` directly in your terminal.";
+        if json_mode {
+            println!(
+                "{}",
+                json!({
+                    "ok": false,
+                    "error": "TTY_REQUIRED",
+                    "message": msg
+                })
+            );
+        } else {
+            eprintln!("error [TTY_REQUIRED]: {msg}");
+        }
+        return ExitCode::from(2);
+    }
 
     // 1. Check whether current tapehelm binary directory is in PATH.
     let exe_dir = std::env::current_exe()
@@ -1505,8 +1544,77 @@ fn cmd_init_dispatch(args: &[String]) -> ExitCode {
         }
     }
 
-    // 4. Optional `--shield` activation when kite-cli is found.
-    let mut shield_enabled = false;
+    // 4. Execution mode selection (interactive TTY choice when `--mode` and `--json` are omitted;
+    //    strictly locked to `paper` in non-TTY / scripted runs).
+    if requested_mode == Some(th_risk::GuardMode::Paper) {
+        let cur = th_risk::load_guard_mode();
+        let _ = th_risk::save_guard_mode_atomic(&th_risk::GuardModeConfig {
+            mode: th_risk::GuardMode::Paper,
+            max_order_value_paise: cur.max_order_value_paise,
+            approval_ttl_secs: cur.approval_ttl_secs,
+            updated_at_epoch_ms: th_risk::guard_mode::now_epoch_ms(),
+        });
+    } else if requested_mode == Some(th_risk::GuardMode::Approve) {
+        if let Err(code) = prompt_init_approve_mode() {
+            return code;
+        }
+    } else if is_tty && !json_mode && !no_path_edit {
+        use std::io::Write;
+        println!();
+        println!("Choose how Tapehelm handles `kite ... --confirm` commands:");
+        println!("  [1] Paper Sandbox (Default — recommended)");
+        println!("      No live orders. Every --confirm simulates on live 5-level depth.");
+        println!("  [2] Live + Two-Key Human Approval");
+        println!("      Pauses each valid --confirm for 60s until you click Approve on localhost:7700");
+        println!("      (or confirm in an interactive terminal). Requires a max order value cap.");
+        print!("Select [1/2, default 1]: ");
+        let _ = std::io::stdout().flush();
+        let mut choice = String::new();
+        let _ = std::io::stdin().read_line(&mut choice);
+        if choice.trim() == "2" {
+            if let Err(code) = prompt_init_approve_mode() {
+                return code;
+            }
+        } else {
+            let cur = th_risk::load_guard_mode();
+            let _ = th_risk::save_guard_mode_atomic(&th_risk::GuardModeConfig {
+                mode: th_risk::GuardMode::Paper,
+                max_order_value_paise: cur.max_order_value_paise,
+                approval_ttl_secs: cur.approval_ttl_secs,
+                updated_at_epoch_ms: th_risk::guard_mode::now_epoch_ms(),
+            });
+        }
+    }
+
+    // 5. Optional `--shield` activation (or interactive prompt) when kite-cli is found.
+    let shield_already_enabled = home_dir
+        .join(".tapehelm")
+        .join("shield.json")
+        .is_file()
+        && std::fs::read_to_string(home_dir.join(".tapehelm").join("shield.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v.get("enabled").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false);
+    let mut shield_enabled = shield_already_enabled;
+    if !shield_flag_explicit
+        && !shield_already_enabled
+        && detected_kite.is_some()
+        && is_tty
+        && !json_mode
+        && !no_path_edit
+    {
+        use std::io::Write;
+        print!("Protect direct terminal 'kite' commands automatically with PATH shield? [Y/n]: ");
+        let _ = std::io::stdout().flush();
+        let mut ans = String::new();
+        if std::io::stdin().read_line(&mut ans).is_ok() {
+            let t = ans.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("y") || t.eq_ignore_ascii_case("yes") {
+                enable_shield = true;
+            }
+        }
+    }
     if enable_shield {
         if let Some(ref kb) = detected_kite {
             if shield::run_shield_on(Some(kb), no_path_edit, Some(&home_dir), false).is_ok() {
@@ -1515,7 +1623,7 @@ fn cmd_init_dispatch(args: &[String]) -> ExitCode {
         }
     }
 
-    // 5. Run internal 4-check `guard test` self-proof (0 live kite spawns).
+    // 6. Run internal 5-check `guard test` self-proof (0 live kite spawns).
     let guard_exit = if json_mode {
         run_guard_test_quiet()
     } else {
@@ -1556,7 +1664,7 @@ fn cmd_init_dispatch(args: &[String]) -> ExitCode {
     );
     if !exe_in_path {
         if let Some(ref d) = exe_dir {
-            println!("PATH fix: export PATH=\"{}:$PATH\"", d.display());
+            println!("{}", format_path_fix_hint(d, cfg!(windows)));
         }
     }
     println!(
@@ -1576,6 +1684,79 @@ fn cmd_init_dispatch(args: &[String]) -> ExitCode {
     println!("  tapehelm mode approve   — opt into Two-Key Human Approval for live `--confirm` orders");
 
     if guard_ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
+}
+
+fn prompt_init_approve_mode() -> Result<(), ExitCode> {
+    use std::io::Write;
+
+    let current = th_risk::load_guard_mode();
+    let default_inr = current
+        .max_order_value_paise
+        .map_or(25_000_i64, |p| (p / 100).max(1));
+    eprint!("Max order value cap in INR [default {default_inr}]: ");
+    let _ = std::io::stderr().flush();
+    let mut cap_input = String::new();
+    if std::io::stdin().read_line(&mut cap_input).is_err() {
+        eprintln!("error: failed to read max order value cap");
+        return Err(ExitCode::from(1));
+    }
+    let cap_trimmed = cap_input.trim();
+    let cap_paise = if cap_trimmed.is_empty() {
+        default_inr.saturating_mul(100)
+    } else {
+        match th_risk::parse_inr_to_paise(cap_trimmed) {
+            Ok(p) => p,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return Err(ExitCode::from(2));
+            }
+        }
+    };
+
+    eprint!("Type APPROVE to enable two-key human approval mode (anything else aborts): ");
+    let _ = std::io::stderr().flush();
+    let mut confirmation = String::new();
+    if std::io::stdin().read_line(&mut confirmation).is_err()
+        || confirmation.trim() != "APPROVE"
+    {
+        eprintln!("aborted: confirmation did not match APPROVE; guard_mode unchanged.");
+        return Err(ExitCode::from(1));
+    }
+
+    let updated = th_risk::GuardModeConfig {
+        mode: th_risk::GuardMode::Approve,
+        max_order_value_paise: Some(cap_paise),
+        approval_ttl_secs: current.approval_ttl_secs,
+        updated_at_epoch_ms: th_risk::guard_mode::now_epoch_ms(),
+    };
+    if let Err(e) = th_risk::save_guard_mode_atomic(&updated) {
+        eprintln!("error: {e}");
+        return Err(ExitCode::from(1));
+    }
+    print_guard_mode(&updated, false);
+    let online_url = agent::resolve_telemetry_target(None).and_then(|(u, tok)| {
+        let client = build_local_console_client().ok()?;
+        let ok = client
+            .get(format!("{u}/api/health"))
+            .header("X-Tapehelm-Token", &tok)
+            .send()
+            .is_ok_and(|r| r.status().is_success());
+        if ok { Some(u) } else { None }
+    });
+    if let Some(url) = online_url {
+        println!("Console:         ONLINE ({url}) — Two-Key Human Approval is ready.");
+    } else {
+        println!("Console:         OFFLINE — start 'tapehelm up' before running --confirm commands (approve mode fails closed while offline).");
+    }
+    Ok(())
+}
+
+fn format_path_fix_hint(dir: &std::path::Path, is_windows: bool) -> String {
+    if is_windows {
+        format!("PATH fix: $env:Path = \"{};$env:Path\"", dir.display())
+    } else {
+        format!("PATH fix: export PATH=\"{}:$PATH\"", dir.display())
+    }
 }
 
 fn install_client_quiet(agent_args: &[String]) -> Result<(), String> {
@@ -3459,4 +3640,17 @@ fn cmd_connect(args: &[String]) -> Result<(), String> {
             .await
             .map_err(|e| e.to_string())
     })
+}
+
+#[cfg(test)]
+mod path_hint_tests {
+    use super::*;
+
+    #[test]
+    fn path_fix_hint_matches_windows_and_unix_shells() {
+        let win = format_path_fix_hint(std::path::Path::new(r"C:\Users\demo\bin"), true);
+        assert_eq!(win, r#"PATH fix: $env:Path = "C:\Users\demo\bin;$env:Path""#);
+        let unix = format_path_fix_hint(std::path::Path::new("/usr/local/bin"), false);
+        assert_eq!(unix, r#"PATH fix: export PATH="/usr/local/bin:$PATH""#);
+    }
 }

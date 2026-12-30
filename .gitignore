@@ -239,3 +239,6 @@ ui/dist/
 ui/playwright-report/
 ui/test-results/
 ui/blob-report/
+
+# Local Antigravity workspace hooks (installed globally to ~/.gemini/config/hooks.json)
+.agents/hooks.json

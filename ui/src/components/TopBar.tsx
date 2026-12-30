@@ -60,8 +60,11 @@ export function TopBar({
   const [disarming, setDisarming] = useState(false);
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [modePopoverOpen, setModePopoverOpen] = useState(false);
+  const [copiedModeCmd, setCopiedModeCmd] = useState<'approve' | 'paper' | null>(null);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const copyTimerRef = useRef<number | null>(null);
+  const modeWrapRef = useRef<HTMLDivElement | null>(null);
 
   const killLatched = Boolean(health?.kill_switch_tripped);
 
@@ -78,6 +81,38 @@ export function TopBar({
     const t = window.setTimeout(() => setConfirmArm(false), 3500);
     return () => window.clearTimeout(t);
   }, [confirmArm]);
+
+  useEffect(() => {
+    if (!modePopoverOpen) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setModePopoverOpen(false);
+      }
+    };
+    const onPointerDown = (e: MouseEvent) => {
+      if (modeWrapRef.current && !modeWrapRef.current.contains(e.target as Node)) {
+        setModePopoverOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('mousedown', onPointerDown);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('mousedown', onPointerDown);
+    };
+  }, [modePopoverOpen]);
+
+  const copyModeCommand = async (kind: 'approve' | 'paper', cmd: string) => {
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCopiedModeCmd(kind);
+      window.setTimeout(() => {
+        setCopiedModeCmd((cur) => (cur === kind ? null : cur));
+      }, 1800);
+    } catch {
+      // Clipboard API unavailable in restricted contexts.
+    }
+  };
 
   const handleTabKeyDown = (idx: number, e: KeyboardEvent<HTMLButtonElement>) => {
     let nextIdx: number | null = null;
@@ -128,18 +163,24 @@ export function TopBar({
   const showSessionBanner =
     Boolean(health?.session_nudge) && !health?.authenticated && !isDemoReplay && !bannerDismissed;
 
-  const modeShort = health?.mode === 'READ_ONLY' ? 'Read-Only' : 'Paper';
   const feedLabel = isDemoReplay
-    ? `Demo · ${modeShort}`
+    ? 'Feed: Replay'
     : health?.authenticated
-      ? `Live · ${modeShort}`
-      : `Offline · ${modeShort}`;
+      ? 'NSE Feed: Live'
+      : 'Feed: Offline';
   const dotClass = isDemoReplay
     ? 'th-dot-info'
     : health?.authenticated
       ? 'th-dot-live'
       : 'th-dot-warn';
   const guardModeApprove = health?.guard_mode === 'approve';
+  const capPaise = health?.max_order_value_paise ?? 5_000_000;
+  const capInrWhole = Math.max(0, Math.round(capPaise / 100));
+  const capLabel = `₹${groupIndianInteger(capInrWhole)}`;
+  const ttlSecs = health?.approval_ttl_secs ?? 60;
+  const shieldEnabled = Boolean(health?.shield_enabled);
+  const approveCmd = 'tapehelm mode approve --max-order-value-inr 50000';
+  const paperCmd = 'tapehelm mode paper';
 
   return (
     <>
@@ -215,7 +256,7 @@ export function TopBar({
           </div>
         </div>
 
-        {/* Right: Hairline-Divided Telemetry + Guard Mode Chip + Theme + Kill Switch */}
+        {/* Right: Unambiguous Feed + Clickable Execution Mode Popover + Theme + Kill Switch */}
         <div className="flex items-center gap-2.5 shrink-0">
           <div
             className="hidden sm:flex items-center gap-2.5 text-[12px]"
@@ -233,20 +274,155 @@ export function TopBar({
               </span>
             </span>
             <span className="th-telemetry-divider" aria-hidden="true" />
-            <span
-              className={
-                guardModeApprove
-                  ? 'th-badge th-badge-warn th-badge-mono'
-                  : 'th-badge th-badge-mono'
-              }
-              title={
-                guardModeApprove
-                  ? 'Two-key human approval gate active (tapehelm mode approve)'
-                  : 'Strict paper-only mode (live broker execution locked)'
-              }
-            >
-              {guardModeApprove ? 'APPROVE GATE' : 'PAPER LOCKED'}
-            </span>
+            <div ref={modeWrapRef} className="relative">
+              <button
+                type="button"
+                data-testid="execution-mode-btn"
+                aria-expanded={modePopoverOpen}
+                aria-haspopup="dialog"
+                onClick={() => setModePopoverOpen((open) => !open)}
+                className={
+                  guardModeApprove
+                    ? 'th-badge th-badge-warn th-badge-mono cursor-pointer'
+                    : 'th-badge th-badge-bid th-badge-mono cursor-pointer'
+                }
+                title={
+                  guardModeApprove
+                    ? `Two-Key Human Approval active (≤ ${capLabel}) — click for details`
+                    : 'Zero live orders — click to see how to enable Live Approval'
+                }
+              >
+                {guardModeApprove
+                  ? `LIVE · 2-KEY APPROVAL (≤ ${capLabel})`
+                  : 'PAPER ONLY'}
+              </button>
+
+              {modePopoverOpen && (
+                <div
+                  role="dialog"
+                  aria-label="Execution Mode Details"
+                  data-testid="execution-mode-popover"
+                  className="absolute right-0 mt-2 w-[360px] max-w-[calc(100vw-24px)] th-panel p-3.5 flex flex-col gap-3 z-50"
+                  style={{
+                    borderColor: 'var(--border-strong)',
+                    boxShadow: 'var(--shadow-toast)',
+                  }}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex flex-col gap-0.5">
+                      <span
+                        className="text-[11px] font-semibold uppercase tracking-[0.04em]"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        Execution Mode
+                      </span>
+                      <span
+                        className="text-[13px] font-semibold"
+                        style={{ color: 'var(--text-primary)' }}
+                      >
+                        {guardModeApprove
+                          ? 'Live Trading — Two-Key Human Approval Active'
+                          : 'Paper Only — Zero Live Orders'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setModePopoverOpen(false)}
+                      aria-label="Close execution mode details"
+                      className="th-icon-btn !w-6 !h-6"
+                    >
+                      <IconX size={12} />
+                    </button>
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <div
+                      className="grid grid-cols-3 gap-2 p-2 rounded border text-[11.5px]"
+                      style={{
+                        background: 'var(--bg-elevated)',
+                        borderColor: 'var(--border-subtle)',
+                      }}
+                    >
+                      <div className="flex flex-col">
+                        <span style={{ color: 'var(--text-muted)' }}>Order Cap</span>
+                        <span className="font-mono-num font-semibold" style={{ color: 'var(--text-primary)' }}>
+                          {capLabel}
+                        </span>
+                      </div>
+                      <div className="flex flex-col">
+                        <span style={{ color: 'var(--text-muted)' }}>Approval TTL</span>
+                        <span className="font-mono-num font-semibold" style={{ color: 'var(--text-primary)' }}>
+                          {ttlSecs}s
+                        </span>
+                      </div>
+                      <div className="flex flex-col">
+                        <span style={{ color: 'var(--text-muted)' }}>PATH Shield</span>
+                        <span className="font-mono-num font-semibold" style={{ color: 'var(--text-primary)' }}>
+                          {shieldEnabled ? 'Enabled' : 'Off'}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      {shieldEnabled
+                        ? "Direct 'kite' commands are protected."
+                        : "Run 'tapehelm shield on' to protect direct 'kite' commands."}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col gap-1.5 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                    <div>
+                      <strong style={{ color: 'var(--text-primary)' }}>Paper mode:</strong> Valid{' '}
+                      <code className="font-mono-num">kite ... --confirm</code> (with shield) or{' '}
+                      <code className="font-mono-num">tapehelm kite ... --confirm</code> commands simulate in the L2 paper sandbox.
+                    </div>
+                    <div>
+                      <strong style={{ color: 'var(--text-primary)' }}>Approve mode:</strong> Valid{' '}
+                      <code className="font-mono-num">kite ... --confirm</code> (with shield) or{' '}
+                      <code className="font-mono-num">tapehelm kite ... --confirm</code> commands pause {ttlSecs}s for your sign-off on{' '}
+                      <code className="font-mono-num">localhost:7700</code> or interactive TTY. Keep{' '}
+                      <code className="font-mono-num">tapehelm up</code> open for browser approvals (or run{' '}
+                      <code className="font-mono-num">tapehelm approve &lt;id&gt;</code> in a terminal).
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col gap-2">
+                    <div className="flex flex-col gap-1">
+                      <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        <span>Enable Live Approval</span>
+                        <button
+                          type="button"
+                          onClick={() => void copyModeCommand('approve', approveCmd)}
+                          className="th-chip-btn !h-[20px] !px-1.5 text-[10.5px]"
+                        >
+                          {copiedModeCmd === 'approve' ? <IconCheck size={11} /> : <IconCopy size={11} />}
+                          {copiedModeCmd === 'approve' ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
+                      <code className="th-approval-cmd text-[11px]">{approveCmd}</code>
+                    </div>
+
+                    <div className="flex flex-col gap-1">
+                      <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        <span>Lock Back to Paper Only</span>
+                        <button
+                          type="button"
+                          onClick={() => void copyModeCommand('paper', paperCmd)}
+                          className="th-chip-btn !h-[20px] !px-1.5 text-[10.5px]"
+                        >
+                          {copiedModeCmd === 'paper' ? <IconCheck size={11} /> : <IconCopy size={11} />}
+                          {copiedModeCmd === 'paper' ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
+                      <code className="th-approval-cmd text-[11px]">{paperCmd}</code>
+                    </div>
+                  </div>
+
+                  <p className="m-0 text-[11px] leading-snug" style={{ color: 'var(--text-muted)' }}>
+                    Mode switching requires an interactive terminal so AI agents cannot enable live trading autonomously.
+                  </p>
+                </div>
+              )}
+            </div>
             <span className="th-telemetry-divider" aria-hidden="true" />
             <span
               className="font-mono-num"
