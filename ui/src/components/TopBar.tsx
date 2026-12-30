@@ -197,7 +197,7 @@ export function TopBar({
             >
               Tapehelm
             </h1>
-            <span className="th-version-tag">v0.4.0</span>
+            <span className="th-version-tag">v0.4.1</span>
           </div>
 
           <div className="th-top-nav" role="tablist" aria-label="Trading workspaces">

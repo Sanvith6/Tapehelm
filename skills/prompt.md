@@ -1,4 +1,4 @@
-# Tapehelm — AI Agent Setup Prompt (`v0.4.0`)
+# Tapehelm — AI Agent Setup Prompt (`v0.4.1`)
 
 Copy and paste this prompt into **Google Antigravity**, **Claude Code**, **Cursor**, **Codex**, or **Gemini CLI** to enable the fail-closed Tapehelm AI-Agent Firewall, local stdio MCP server, and 5-level L2 paper sandbox:
 

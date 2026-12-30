@@ -346,6 +346,10 @@ impl McpServer {
 
     fn tool_check_risk_status(&self) -> Value {
         let gm = th_risk::load_guard_mode();
+        self.tool_check_risk_status_with_guard_mode(&gm)
+    }
+
+    fn tool_check_risk_status_with_guard_mode(&self, gm: &th_risk::GuardModeConfig) -> Value {
         let guard_mode_str = gm.mode.as_str();
         let is_approve = gm.mode == th_risk::GuardMode::Approve;
         let effective_max_order_value_paise = gm
@@ -1485,17 +1489,39 @@ mod tests {
     fn check_risk_status_exposes_guard_mode_and_workflow() {
         let kite = KiteAdapter::new("mock-kite", ExecutionMode::PaperOnly);
         let srv = McpServer::new(ExecutionMode::PaperOnly, kite).unwrap();
-        let status = srv.tool_check_risk_status();
-        assert!(
-            matches!(status["guard_mode"].as_str(), Some("paper" | "approve")),
-            "status={status}"
+
+        // 1. Clean default (no guard_mode.json on host): falls back to Paper + risk_config cap.
+        let default_gm = th_risk::GuardModeConfig::default();
+        let status_paper = srv.tool_check_risk_status_with_guard_mode(&default_gm);
+        assert_eq!(status_paper["guard_mode"], "paper");
+        assert_eq!(
+            status_paper["max_order_value_paise"].as_i64(),
+            Some(srv.risk_config.max_order_value_paise)
         );
-        assert!(status["max_order_value_paise"].as_i64().unwrap_or(0) > 0);
-        assert!(status["approval_ttl_secs"].as_u64().unwrap_or(0) > 0);
-        assert!(status["approval_ready"].is_boolean());
-        assert!(status["live_order_workflow"]
+        assert!(status_paper["max_order_value_paise"].as_i64().unwrap_or(0) > 0);
+        assert_eq!(status_paper["approval_ttl_secs"].as_u64(), Some(60));
+        assert!(status_paper["approval_ready"].is_boolean());
+        assert!(status_paper["live_order_workflow"]
             .as_str()
-            .is_some_and(|s| s.contains("tapehelm")));
+            .is_some_and(|s| s.contains("Paper mode") && s.contains("tapehelm")));
+
+        // 2. Configured Approve mode with explicit cap & TTL: reports configured cap cleanly.
+        let approve_gm = th_risk::GuardModeConfig {
+            mode: th_risk::GuardMode::Approve,
+            max_order_value_paise: Some(2_500_000),
+            approval_ttl_secs: 45,
+            updated_at_epoch_ms: 1_700_000_000_000,
+        };
+        let status_approve = srv.tool_check_risk_status_with_guard_mode(&approve_gm);
+        assert_eq!(status_approve["guard_mode"], "approve");
+        assert_eq!(
+            status_approve["max_order_value_paise"].as_i64(),
+            Some(2_500_000)
+        );
+        assert_eq!(status_approve["approval_ttl_secs"].as_u64(), Some(45));
+        assert!(status_approve["live_order_workflow"]
+            .as_str()
+            .is_some_and(|s| s.contains("Approve mode") && s.contains("tapehelm kite")));
     }
 
     #[test]

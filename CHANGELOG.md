@@ -3,6 +3,28 @@
 All notable changes to **Tapehelm** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-30
+
+Institutional Obsidian Desk / Kite Studio UI overhaul, credential-reveal & `--confirm` variant hardening (`5/5` guard test), interactive `tapehelm init` mode & PATH shield onboarding, per-strike GEX Zero-Gamma Flip + directional wall badges, Codex TOML & global Antigravity hooks, and always-visible Two-Key Approval UX.
+
+### Added
+- **Interactive First-Run Onboarding (`th-cli`):**
+  - Added `--mode paper|approve` (fail-closed `TTY_REQUIRED` on non-TTY or `--json`) and interactive TTY mode & PATH shield prompts to `tapehelm init`.
+  - Added OS-aware `PATH fix:` output (`$env:Path = ...` on Windows PowerShell, `export PATH=...` on Unix).
+- **Institutional UI & Two-Key Approval UX (`ui/`, `th-server`, `th-mcp`):**
+  - Refined Obsidian Desk (Dark) and Kite Studio (Light) themes with stepped hairline surfaces, 50px underline-tab TopBar, separate `Feed` vs. clickable read-only Execution Mode popover (`PAPER ONLY` / `LIVE · 2-KEY APPROVAL`), dynamic `document.title` pending-approval alerts, and always-visible **Two-Key Live Approvals** + **Recent Approval History** table in `AI Firewall`.
+  - Exposed `guard_mode`, `max_order_value_paise`, `approval_ttl_secs`, `approval_ready`, and `live_order_workflow` in MCP `check_risk_status` (with clean fallback to `risk_config.max_order_value_paise` on fresh hosts) and actionable `LIVE_CONFIRM_BLOCKED` guidance.
+
+### Fixed
+- **Credential Reveal & `--confirm` Hardening (`th-risk`, `th-cli`):**
+  - Hard-blocked `kite config show --reveal` / `--reveal=true` / `--show-token` (`CREDENTIAL_REVEAL_BLOCKED`) and `--confirm=true` / `--confirm=1` variants while keeping redacted `kite config show` allowed; upgraded `tapehelm guard test` to `5/5` checks.
+- **Options GEX Zero-Gamma Flip & Directional Wall Badges (`th-store`, `th-mcp`, `ui/`):**
+  - Replaced cumulative-sum flip detection with per-strike `net_gex_inr` sign-crossover interpolation nearest to spot (`solve_gamma_flip`).
+  - Fixed inverted Put/Call OI wall badges and regime summary copy (`OVERHEAD PUT OI` when `put_wall > spot`, `BELOW SPOT CALL OI` when `call_wall < spot`) across both the browser UI and MCP `get_gex_regime`.
+- **Codex & Antigravity Installers (`th-cli`):**
+  - Fixed `--client codex` to write Windows-safe single-quoted TOML `[mcp_servers.tapehelm]` into `~/.codex/config.toml` without touching `~/.claude/*`.
+  - Switched Antigravity's default hook location to global `~/.gemini/config/hooks.json` instead of workspace-local `.agents/hooks.json`.
+
 ## [0.4.0] - 2026-12-28
 
 Two-Key Human-in-the-Loop Approval Gate, transparent reversible `tapehelm shield`, one-command `tapehelm init`, full 6-family `kite-cli` write parity, anti-tamper hooks, and strict POSIX `install.sh` (`19.36 MB` single binary, `15/15` gates PASS, `192` automated tests).

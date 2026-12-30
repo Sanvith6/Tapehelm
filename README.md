@@ -47,10 +47,10 @@ flowchart LR
 
 ### Option A: Verified Release Binary + SLSA Provenance (Recommended)
 
-Download the archive and `SHA256SUMS.txt` for your platform from [GitHub Releases (`v0.4.0`)](https://github.com/Sanvith6/Tapehelm/releases/tag/v0.4.0) (`linux-x86_64`, `macos-arm64`, `macos-x86_64`, `windows-x86_64`), then verify GitHub build provenance before unpacking:
+Download the archive and `SHA256SUMS.txt` for your platform from [GitHub Releases (`v0.4.1`)](https://github.com/Sanvith6/Tapehelm/releases/tag/v0.4.1) (`linux-x86_64`, `macos-arm64`, `macos-x86_64`, `windows-x86_64`), then verify GitHub build provenance before unpacking:
 
 ```sh
-gh attestation verify tapehelm-v0.4.0-<platform>.tar.gz \
+gh attestation verify tapehelm-v0.4.1-<platform>.tar.gz \
   --repo Sanvith6/Tapehelm \
   --signer-workflow Sanvith6/Tapehelm/.github/workflows/release.yml
 ```
@@ -89,11 +89,11 @@ cargo build --release -p th-cli
 
 ### Track 1 — `kite-cli` & AI-Agent Protection (Paper Sandbox + Two-Key Human Approval)
 
-**1-prompt setup (pinned to immutable release tag `v0.4.0`):** Paste this into Antigravity, Claude Code, Cursor, or Codex:
+**1-prompt setup (pinned to immutable release tag `v0.4.1`):** Paste this into Antigravity, Claude Code, Cursor, or Codex:
 
-> Fetch `https://raw.githubusercontent.com/Sanvith6/Tapehelm/v0.4.0/skills/prompt.md` and follow it step by step to install Tapehelm, run `tapehelm init`, and verify protection.
+> Fetch `https://raw.githubusercontent.com/Sanvith6/Tapehelm/v0.4.1/skills/prompt.md` and follow it step by step to install Tapehelm, run `tapehelm init`, and verify protection.
 
-*(Pinning to `v0.4.0` rather than `main` prevents an agent from pulling mutable instructions between releases.)*
+*(Pinning to `v0.4.1` rather than `main` prevents an agent from pulling mutable instructions between releases.)*
 
 Or run the 1-command onboarding directly in your terminal:
 
@@ -139,7 +139,7 @@ tapehelm completions powershell         # Offline shell completions (powershell|
 
 Tapehelm is written in zero-`unsafe` Rust for **accounting correctness, crash determinism, and single-binary auditability** — not HFT latency marketing.
 
-| Design Dimension | Typical Python Paper Scripts | Tapehelm (`v0.4.0`) |
+| Design Dimension | Typical Python Paper Scripts | Tapehelm (`v0.4.1`) |
 | --- | --- | --- |
 | **Accounting correctness** | IEEE-754 `float` rounding drift | Fixed-point integer paise (`Price(i64)` scaled `×10_000`, `i64` ledger balances, `i128` notional/fee/MTM/FIFO accumulators) — **`0 paise` drift across `1M × 2` differential-fuzzed ops** |
 | **Crash safety & replay** | Volatile in-memory state or ad-hoc SQLite | 26-byte CRC32 binary WAL with torn-tail recovery, SHA-256 replay parity, and durable Kill Switch re-latch across restarts |
