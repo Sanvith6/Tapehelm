@@ -348,6 +348,9 @@ impl McpServer {
         let gm = th_risk::load_guard_mode();
         let guard_mode_str = gm.mode.as_str();
         let is_approve = gm.mode == th_risk::GuardMode::Approve;
+        let effective_max_order_value_paise = gm
+            .max_order_value_paise
+            .unwrap_or(self.risk_config.max_order_value_paise);
         let live_order_workflow = if is_approve {
             "Approve mode is active: to request a live order, run `tapehelm kite <exact kite-cli args> --confirm` (e.g. `tapehelm kite orders place --exchange NSE --tradingsymbol INFY --transaction-type BUY --order-type MARKET --quantity 1 --product CNC --market-protection -1 --confirm`). Execution pauses for 60s until the human signs off in the browser console or TTY."
         } else {
@@ -375,7 +378,7 @@ impl McpServer {
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("{:?}", self.mode)),
                 "guard_mode": guard_mode_str,
-                "max_order_value_paise": gm.max_order_value_paise,
+                "max_order_value_paise": effective_max_order_value_paise,
                 "approval_ttl_secs": gm.approval_ttl_secs,
                 "approval_ready": is_approve,
                 "live_order_workflow": live_order_workflow,
@@ -412,7 +415,7 @@ impl McpServer {
             "routed_to_console": false,
             "mode": format!("{:?}", self.mode),
             "guard_mode": guard_mode_str,
-            "max_order_value_paise": gm.max_order_value_paise,
+            "max_order_value_paise": effective_max_order_value_paise,
             "approval_ttl_secs": gm.approval_ttl_secs,
             "approval_ready": false,
             "live_order_workflow": live_order_workflow,
