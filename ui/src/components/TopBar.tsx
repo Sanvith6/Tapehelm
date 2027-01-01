@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { HealthResponse, WorkspaceTab } from '../types';
-import { groupIndianInteger } from './Formatters';
+import { formatRecapTimer, getNseMarketSessionLabel, groupIndianInteger } from './Formatters';
 import {
   IconActivity,
   IconAutopsy,
@@ -29,6 +29,8 @@ interface TopBarProps {
   openOrdersCount: number;
   blockedRiskCount: number;
   pendingApprovalsCount?: number;
+  alertsEnabled?: boolean;
+  onToggleAlerts?: () => void;
   onTriggerKillSwitch: () => Promise<void>;
   onResetKillSwitch: () => Promise<void>;
 }
@@ -52,6 +54,8 @@ export function TopBar({
   openOrdersCount,
   blockedRiskCount,
   pendingApprovalsCount = 0,
+  alertsEnabled = false,
+  onToggleAlerts,
   onTriggerKillSwitch,
   onResetKillSwitch,
 }: TopBarProps) {
@@ -166,20 +170,25 @@ export function TopBar({
   const feedLabel = isDemoReplay
     ? 'Feed: Replay'
     : health?.authenticated
-      ? 'NSE Feed: Live'
+      ? getNseMarketSessionLabel(Date.now())
       : 'Feed: Offline';
   const dotClass = isDemoReplay
     ? 'th-dot-info'
     : health?.authenticated
-      ? 'th-dot-live'
+      ? feedLabel === 'NSE Feed: Live'
+        ? 'th-dot-live'
+        : 'th-dot-warn'
       : 'th-dot-warn';
-  const guardModeApprove = health?.guard_mode === 'approve';
+  const guardMode = health?.guard_mode ?? 'paper';
+  const guardModeApprove = guardMode === 'approve';
+  const guardModeReadOnly = guardMode === 'readonly';
   const capPaise = health?.max_order_value_paise ?? 5_000_000;
   const capInrWhole = Math.max(0, Math.round(capPaise / 100));
   const capLabel = `₹${groupIndianInteger(capInrWhole)}`;
   const ttlSecs = health?.approval_ttl_secs ?? 60;
+  const recapLabel = formatRecapTimer(health?.remaining_secs ?? null);
   const shieldEnabled = Boolean(health?.shield_enabled);
-  const approveCmd = 'tapehelm mode approve --max-order-value-inr 50000';
+  const approveCmd = 'tapehelm mode approve --max-order-value-inr 50000 --for 30m';
   const paperCmd = 'tapehelm mode paper';
 
   return (
@@ -197,7 +206,7 @@ export function TopBar({
             >
               Tapehelm
             </h1>
-            <span className="th-version-tag">v0.4.1</span>
+            <span className="th-version-tag">v0.5.0</span>
           </div>
 
           <div className="th-top-nav" role="tablist" aria-label="Trading workspaces">
@@ -284,17 +293,25 @@ export function TopBar({
                 className={
                   guardModeApprove
                     ? 'th-badge th-badge-warn th-badge-mono cursor-pointer'
-                    : 'th-badge th-badge-bid th-badge-mono cursor-pointer'
+                    : guardModeReadOnly
+                      ? 'th-badge th-badge-info th-badge-mono cursor-pointer'
+                      : 'th-badge th-badge-bid th-badge-mono cursor-pointer'
                 }
                 title={
                   guardModeApprove
                     ? `Two-Key Human Approval active (≤ ${capLabel}) — click for details`
-                    : 'Zero live orders — click to see how to enable Live Approval'
+                    : guardModeReadOnly
+                      ? 'Strict Read-Only Firewall — blocks all --confirm writes'
+                      : 'Zero live orders — click to see how to enable Live Approval'
                 }
               >
                 {guardModeApprove
-                  ? `LIVE · 2-KEY APPROVAL (≤ ${capLabel})`
-                  : 'PAPER ONLY'}
+                  ? recapLabel
+                    ? `LIVE · 2-KEY (${recapLabel})`
+                    : `LIVE · 2-KEY APPROVAL (≤ ${capLabel})`
+                  : guardModeReadOnly
+                    ? 'READ-ONLY'
+                    : 'PAPER ONLY'}
               </button>
 
               {modePopoverOpen && (
@@ -321,8 +338,12 @@ export function TopBar({
                         style={{ color: 'var(--text-primary)' }}
                       >
                         {guardModeApprove
-                          ? 'Live Trading — Two-Key Human Approval Active'
-                          : 'Paper Only — Zero Live Orders'}
+                          ? recapLabel
+                            ? `Live Trading — 2-Key Approval (${recapLabel} left)`
+                            : 'Live Trading — Two-Key Human Approval Active'
+                          : guardModeReadOnly
+                            ? 'Read-Only Firewall — All Writes Blocked'
+                            : 'Paper Only — Zero Live Orders'}
                       </span>
                     </div>
                     <button
@@ -362,10 +383,23 @@ export function TopBar({
                         </span>
                       </div>
                     </div>
-                    <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                      {shieldEnabled
-                        ? "Direct 'kite' commands are protected."
-                        : "Run 'tapehelm shield on' to protect direct 'kite' commands."}
+                    <div className="flex items-center justify-between gap-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      <span>
+                        {shieldEnabled
+                          ? "Direct 'kite' commands are protected."
+                          : "Run 'tapehelm shield on' to protect direct 'kite' commands."}
+                      </span>
+                      {onToggleAlerts && (
+                        <button
+                          type="button"
+                          data-testid="alerts-toggle-popover"
+                          aria-pressed={alertsEnabled}
+                          onClick={onToggleAlerts}
+                          className="th-chip-btn !h-[22px] !px-2 text-[10.5px] shrink-0"
+                        >
+                          {alertsEnabled ? 'Alerts: On' : 'Alerts: Off'}
+                        </button>
+                      )}
                     </div>
                   </div>
 

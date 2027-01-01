@@ -208,3 +208,6 @@ export function detectBrokerCsvLabel(
   brokerFormat?: string | null,
   csvHeaderText?: string | null,
 ): string;
+
+export function formatRecapTimer(remainingSecs: number | null | undefined): string | null;
+export function getNseMarketSessionLabel(nowUtcMs?: number): string;

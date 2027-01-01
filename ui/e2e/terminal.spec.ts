@@ -804,7 +804,13 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
       'Valid kite ... --confirm (with shield) or tapehelm kite ... --confirm',
     );
     await expect(popover).toContainText("Run 'tapehelm shield on' to protect direct 'kite' commands.");
-    await expect(popover).toContainText('tapehelm mode approve --max-order-value-inr 50000');
+    await expect(popover).toContainText('tapehelm mode approve --max-order-value-inr 50000 --for 30m');
+    const alertsToggle = popover.getByTestId('alerts-toggle-popover');
+    await expect(alertsToggle).toContainText('Alerts: Off');
+    await alertsToggle.click();
+    await expect(alertsToggle).toContainText('Alerts: On');
+    await alertsToggle.click();
+    await expect(alertsToggle).toContainText('Alerts: Off');
     await expect(popover).toContainText('tapehelm mode paper');
     await page.keyboard.press('Escape');
     await expect(popover).toBeHidden();
@@ -891,6 +897,61 @@ test.describe('Tapehelm v0.2.1 Full Browser E2E Suite', () => {
     const stJson = (await stResp.json()) as { status: string; code?: string };
     expect(stJson.status).toBe('approved');
     expect(stJson.code).toBeUndefined();
+
+    guard.assertZeroErrors();
+  });
+
+  test('13. 3-mode pills (READ-ONLY & LIVE 2-KEY timer) and Kite session-expired banner pass WCAG AA', async ({
+    page,
+  }) => {
+    const guard = attachStrictErrorGuards(page);
+
+    // 1. Simulate `readonly` mode + live `expired` Kite session via /api/health override.
+    let modeVariant: 'readonly' | 'approve' = 'readonly';
+    await page.route('**/api/health', async (route) => {
+      const resp = await route.fetch();
+      const body = (await resp.json()) as Record<string, unknown>;
+      if (modeVariant === 'readonly') {
+        body.guard_mode = 'readonly';
+        body.remaining_secs = null;
+        body.demo_replay = false;
+        body.authenticated = false;
+        body.kite_session_status = 'expired';
+      } else {
+        body.guard_mode = 'approve';
+        body.remaining_secs = 840; // 14m
+        body.max_order_value_paise = 2_500_000;
+      }
+      await route.fulfill({
+        response: resp,
+        body: JSON.stringify(body),
+        headers: { ...resp.headers(), 'content-type': 'application/json' },
+      });
+    });
+
+    await page.goto(srv.authUrl, { waitUntil: 'domcontentloaded' });
+    await expect(page.getByTestId('execution-mode-btn')).toContainText('READ-ONLY');
+
+    // Switch to `approve` mode with 14m auto-recap timer and verify live countdown pill + WCAG AA.
+    modeVariant = 'approve';
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect(page.getByTestId('execution-mode-btn')).toContainText('LIVE · 2-KEY (14m)');
+
+    for (const mode of ['dark', 'light'] as const) {
+      const cur = await page.evaluate(() => document.documentElement.dataset.theme);
+      if (cur !== mode) {
+        await page.keyboard.press('Alt+t');
+        await expect(page.locator('html')).toHaveAttribute('data-theme', mode);
+        await page.waitForTimeout(250);
+      }
+      const axe = await new AxeBuilder({ page })
+        .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+        .analyze();
+      const severe = axe.violations.filter(
+        (v) => v.impact === 'critical' || v.impact === 'serious',
+      );
+      expect(severe, `WCAG AA violations in ${mode} mode with LIVE 2-KEY timer pill`).toEqual([]);
+    }
 
     guard.assertZeroErrors();
   });

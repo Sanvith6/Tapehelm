@@ -74,7 +74,7 @@ fn cli_version_completions_doctor_audit_replay_record_and_archive() {
     for flag in ["--version", "-V"] {
         let out = Command::new(&bin).arg(flag).output().unwrap();
         assert_eq!(out.status.code(), Some(0));
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tapehelm 0.4.1");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tapehelm 0.5.0");
     }
 
     // completions for all 4 shells
@@ -1336,7 +1336,14 @@ async fn status_kill_unkill_and_completions_e2e() {
             .unwrap();
         assert!(out.status.success(), "completions {shell} failed");
         let txt = String::from_utf8_lossy(&out.stdout);
-        assert!(txt.contains("status") && txt.contains("kill") && txt.contains("unkill"));
+        assert!(
+            txt.contains("tapehelm")
+                && txt.contains("status")
+                && txt.contains("kill")
+                && txt.contains("unkill")
+                && txt.contains("upgrade"),
+            "completions {shell} missing expected commands: {txt}"
+        );
     }
 
     // 2. Offline status reads WAL cleanly when no console is running.
@@ -2192,6 +2199,101 @@ fn phase3_init_wires_dual_antigravity_dirs_and_passes_guard_test() {
     );
     let plain_txt = String::from_utf8_lossy(&plain_init.stdout);
     assert!(plain_txt.contains("mode: paper"), "stdout={plain_txt}");
+}
+
+#[test]
+fn v050_readonly_mode_auto_recap_and_approve_watch_tty_lock() {
+    let bin = tapehelm_bin();
+    let mk = mock_kite_bin();
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path();
+    let missing_console = tmp.path().join("no_console.json");
+
+    // 1. Switch to `readonly` mode cleanly (no TTY lock needed for stricter lockdown).
+    let ro = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .args(["mode", "readonly", "--json"])
+        .output()
+        .unwrap();
+    assert!(ro.status.success(), "stderr={}", String::from_utf8_lossy(&ro.stderr));
+    let ro_v: Value = serde_json::from_slice(&ro.stdout).unwrap();
+    assert_eq!(ro_v["mode"], "readonly");
+
+    // 2. In `readonly` mode, `tapehelm kite orders place ... --confirm` MUST be hard-blocked
+    //    with READ_ONLY_MODE_BLOCKED, paper=false, real_kite_spawns=0.
+    let blk = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .env("TAPEHELM_KITE_BIN", &mk)
+        .env("MOCK_KITE_CONFIRM_TRIPWIRE", "1")
+        .env("TAPEHELM_CONSOLE_FILE", &missing_console)
+        .args([
+            "kite",
+            "orders",
+            "place",
+            "--exchange",
+            "NSE",
+            "--tradingsymbol",
+            "INFY",
+            "--transaction-type",
+            "BUY",
+            "--order-type",
+            "MARKET",
+            "--quantity",
+            "1",
+            "--market-protection",
+            "-1",
+            "--confirm",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(blk.status.code(), Some(2));
+    let blk_v: Value = serde_json::from_slice(&blk.stdout).unwrap();
+    assert_eq!(blk_v["verdict"], "BLOCKED");
+    assert_eq!(blk_v["rule"], "READ_ONLY_MODE_BLOCKED");
+    assert_eq!(blk_v["paper"], false);
+    assert_eq!(blk_v["real_kite_spawns"], 0);
+
+    // 3. Expired `approve` guard_mode.json MUST auto-recap back to `paper` with AUTO_RECAPPED_EXPIRED.
+    let gm_path = fake_home.join(".tapehelm").join("guard_mode.json");
+    std::fs::create_dir_all(gm_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &gm_path,
+        json!({
+            "mode": "approve",
+            "max_order_value_paise": 2_500_000,
+            "approval_ttl_secs": 60,
+            "expires_at_epoch_ms": 1_000_000_000_i64,
+            "revert_to_mode": "paper",
+            "updated_at_epoch_ms": 999_940_000_i64
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let recap = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .args(["mode", "--json"])
+        .output()
+        .unwrap();
+    assert!(recap.status.success());
+    let recap_v: Value = serde_json::from_slice(&recap.stdout).unwrap();
+    assert_eq!(recap_v["mode"], "paper");
+    assert_eq!(recap_v["last_audit_note"], "AUTO_RECAPPED_EXPIRED");
+    assert!(recap_v["expires_at_epoch_ms"].is_null());
+
+    // 4. Non-TTY `tapehelm approve --watch` MUST fail closed with exit 2 and TTY_REQUIRED.
+    let watch_out = Command::new(&bin)
+        .env("USERPROFILE", fake_home)
+        .env("HOME", fake_home)
+        .args(["approve", "--watch", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(watch_out.status.code(), Some(2));
+    let w_v: Value = serde_json::from_slice(&watch_out.stdout).unwrap();
+    assert_eq!(w_v["error"], "TTY_REQUIRED");
 }
 
 #[test]

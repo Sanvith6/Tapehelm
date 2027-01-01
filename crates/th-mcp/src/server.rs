@@ -355,11 +355,18 @@ impl McpServer {
         let effective_max_order_value_paise = gm
             .max_order_value_paise
             .unwrap_or(self.risk_config.max_order_value_paise);
-        let live_order_workflow = if is_approve {
-            "Approve mode is active: to request a live order, run `tapehelm kite <exact kite-cli args> --confirm` (e.g. `tapehelm kite orders place --exchange NSE --tradingsymbol INFY --transaction-type BUY --order-type MARKET --quantity 1 --product CNC --market-protection -1 --confirm`). Execution pauses for 60s until the human signs off in the browser console or TTY."
-        } else {
-            "Paper mode is active (zero live orders): use MCP `paper_place_order` or `tapehelm kite ...` for L2 paper simulation. Only a human in an interactive terminal can run `tapehelm mode approve`."
+        let live_order_workflow = match gm.mode {
+            th_risk::GuardMode::Approve => {
+                "Approve mode is active: to request a live order, run `tapehelm kite <exact kite-cli args> --confirm` (e.g. `tapehelm kite orders place --exchange NSE --tradingsymbol INFY --transaction-type BUY --order-type MARKET --quantity 1 --product CNC --market-protection -1 --confirm`). Execution pauses for 60s until the human signs off in the browser console or TTY."
+            }
+            th_risk::GuardMode::ReadOnly => {
+                "Read-Only mode is active (strict firewall): ALL mutating --confirm commands are blocked (0 live spawns, 0 paper fills). Only read-only queries and --dry-run are permitted."
+            }
+            th_risk::GuardMode::Paper => {
+                "Paper mode is active (zero live orders): use MCP `paper_place_order` or `tapehelm kite ...` for L2 paper simulation. Only a human in an interactive terminal can run `tapehelm mode approve`."
+            }
         };
+        let remaining_secs = gm.remaining_secs();
         if let Some(console_val) = console_get_json("/api/risk/feed") {
             let events = console_val
                 .get("events")
@@ -384,6 +391,8 @@ impl McpServer {
                 "guard_mode": guard_mode_str,
                 "max_order_value_paise": effective_max_order_value_paise,
                 "approval_ttl_secs": gm.approval_ttl_secs,
+                "expires_at_epoch_ms": gm.expires_at_epoch_ms,
+                "remaining_secs": remaining_secs,
                 "approval_ready": is_approve,
                 "live_order_workflow": live_order_workflow,
                 "kill_switch_tripped": console_val
@@ -421,6 +430,8 @@ impl McpServer {
             "guard_mode": guard_mode_str,
             "max_order_value_paise": effective_max_order_value_paise,
             "approval_ttl_secs": gm.approval_ttl_secs,
+            "expires_at_epoch_ms": gm.expires_at_epoch_ms,
+            "remaining_secs": remaining_secs,
             "approval_ready": false,
             "live_order_workflow": live_order_workflow,
             "kill_switch_tripped": self.risk.is_kill_switch_tripped(),
@@ -1510,6 +1521,9 @@ mod tests {
             mode: th_risk::GuardMode::Approve,
             max_order_value_paise: Some(2_500_000),
             approval_ttl_secs: 45,
+            expires_at_epoch_ms: None,
+            revert_to_mode: th_risk::GuardMode::Paper,
+            last_audit_note: None,
             updated_at_epoch_ms: 1_700_000_000_000,
         };
         let status_approve = srv.tool_check_risk_status_with_guard_mode(&approve_gm);

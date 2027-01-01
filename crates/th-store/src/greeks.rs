@@ -183,14 +183,35 @@ pub fn compute_greeks(
     risk_free_rate: f64,
     is_call: bool,
 ) -> OptionGreeks {
-    if spot <= 0.0 || strike <= 0.0 || !spot.is_finite() || !strike.is_finite() {
+    if spot <= 0.0
+        || strike <= 0.0
+        || !spot.is_finite()
+        || !strike.is_finite()
+        || !premium.is_finite()
+        || !risk_free_rate.is_finite()
+    {
         return OptionGreeks::default();
     }
-    let t = (days_to_expiry / 365.0).max(1.0 / (365.0 * 24.0));
-    let sigma = solve_iv(premium, spot, strike, t, risk_free_rate, is_call);
+    let safe_dte = if days_to_expiry.is_finite() && days_to_expiry > 0.0 {
+        days_to_expiry
+    } else {
+        0.0
+    };
+    // 0-DTE safety floor: clamp time-to-expiry to >= 1 minute (1 / 525_600 years)
+    // so expiry-day options at 15:29 IST never divide by zero or produce NaN/Inf.
+    let t = (safe_dte / 365.0).max(1.0 / 525_600.0);
+    let sigma = solve_iv(premium.max(0.0), spot, strike, t, risk_free_rate, is_call)
+        .clamp(0.01, 5.0);
     let sqrt_t = t.sqrt();
+    let denom = spot * sigma * sqrt_t;
+    if !denom.is_finite() || denom <= 1e-9 || !sigma.is_finite() || sqrt_t <= 0.0 {
+        return OptionGreeks::default();
+    }
     let d1 = ((spot / strike).ln() + (risk_free_rate + 0.5 * sigma * sigma) * t) / (sigma * sqrt_t);
     let d2 = d1 - sigma * sqrt_t;
+    if !d1.is_finite() || !d2.is_finite() {
+        return OptionGreeks::default();
+    }
     let pdf = norm_pdf(d1);
     let disc = (-risk_free_rate * t).exp();
 
@@ -199,21 +220,30 @@ pub fn compute_greeks(
     } else {
         norm_cdf(d1) - 1.0
     };
-    let gamma = pdf / (spot * sigma * sqrt_t);
+    let gamma = (pdf / denom).clamp(0.0, 1.0);
     let vega_per_pct = spot * pdf * sqrt_t * 0.01;
     let theta_annual = if is_call {
         -(spot * pdf * sigma) / (2.0 * sqrt_t) - risk_free_rate * strike * disc * norm_cdf(d2)
     } else {
         -(spot * pdf * sigma) / (2.0 * sqrt_t) + risk_free_rate * strike * disc * norm_cdf(-d2)
     };
-    let theta_daily = theta_annual / 365.0;
+    let theta_daily = (theta_annual / 365.0).clamp(-spot, spot);
+
+    let safe_round = |v: f64, scale: f64| -> i64 {
+        let scaled = v * scale;
+        if scaled.is_finite() {
+            scaled.round().clamp(-1e15, 1e15) as i64
+        } else {
+            0
+        }
+    };
 
     OptionGreeks {
-        iv_bps: (sigma * 10_000.0).round() as i64,
-        delta_e4: (delta * 10_000.0).round() as i64,
-        gamma_e6: (gamma * 1_000_000.0).round() as i64,
-        theta_e4: (theta_daily * 10_000.0).round() as i64,
-        vega_e4: (vega_per_pct * 10_000.0).round() as i64,
+        iv_bps: safe_round(sigma, 10_000.0),
+        delta_e4: safe_round(delta, 10_000.0),
+        gamma_e6: safe_round(gamma, 1_000_000.0),
+        theta_e4: safe_round(theta_daily, 10_000.0),
+        vega_e4: safe_round(vega_per_pct, 10_000.0),
     }
 }
 
@@ -366,6 +396,21 @@ mod tests {
         let put_px = bs_price(spot, 24_000.0, t, r, 0.18, false);
         let pg = compute_greeks(spot, 24_000.0, put_px, 7.0, r, false);
         assert!(pg.delta_e4 < 0 && pg.delta_e4 > -5_000);
+    }
+
+    #[test]
+    fn compute_greeks_zero_dte_and_zero_iv_stay_finite_and_bounded() {
+        // 0-DTE expiry-day ATM option with 0 premium / 0 DTE / 0 rate must never NaN/Inf or explode.
+        let g0 = compute_greeks(25_000.0, 25_000.0, 0.0, 0.0, 0.0, true);
+        assert!(g0.iv_bps >= 100 && g0.iv_bps <= 50_000, "g0={g0:?}");
+        assert!(g0.gamma_e6 >= 0 && g0.gamma_e6 <= 1_000_000, "g0={g0:?}");
+        assert!((-10_000..=10_000).contains(&g0.delta_e4), "g0={g0:?}");
+
+        let g_itm = compute_greeks(25_000.0, 24_900.0, 100.0, 0.0, 0.065, true);
+        assert!(g_itm.gamma_e6 >= 0 && g_itm.gamma_e6 <= 1_000_000, "g_itm={g_itm:?}");
+
+        let g_put = compute_greeks(25_000.0, 25_000.0, 0.0, f64::NAN, 0.065, false);
+        assert!(g_put.gamma_e6 >= 0 && g_put.gamma_e6 <= 1_000_000, "g_put={g_put:?}");
     }
 
     #[test]

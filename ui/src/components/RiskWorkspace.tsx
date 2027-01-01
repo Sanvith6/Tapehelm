@@ -19,6 +19,8 @@ interface RiskWorkspaceProps {
   risk: RiskFeedResponse | null;
   mode: string;
   health?: HealthResponse | null;
+  alertsEnabled?: boolean;
+  onToggleAlerts?: () => void;
   approvals: PendingApprovalItem[];
   decidingApprovalId: string | null;
   onApprovePending: (id: string, code: string) => Promise<void>;
@@ -71,6 +73,8 @@ export function RiskWorkspace({
   risk,
   mode,
   health = null,
+  alertsEnabled = false,
+  onToggleAlerts,
   approvals,
   decidingApprovalId,
   onApprovePending,
@@ -176,7 +180,9 @@ export function RiskWorkspace({
     });
   }, [events, filter, query]);
 
-  const guardModeApprove = health?.guard_mode === 'approve';
+  const guardMode = health?.guard_mode ?? 'paper';
+  const guardModeApprove = guardMode === 'approve';
+  const guardModeReadOnly = guardMode === 'readonly';
   const capInrWhole = Math.max(0, Math.round((health?.max_order_value_paise ?? 5_000_000) / 100));
   const capLabel = `₹${groupIndianInteger(capInrWhole)}`;
   const ttlSecs = health?.approval_ttl_secs ?? 60;
@@ -213,15 +219,35 @@ export function RiskWorkspace({
               className={
                 guardModeApprove
                   ? 'th-badge th-badge-warn th-badge-mono'
-                  : 'th-badge th-badge-bid th-badge-mono'
+                  : guardModeReadOnly
+                    ? 'th-badge th-badge-info th-badge-mono'
+                    : 'th-badge th-badge-bid th-badge-mono'
               }
             >
-              {guardModeApprove ? `APPROVE GATE · ≤ ${capLabel}` : 'PAPER ONLY'}
+              {guardModeApprove
+                ? `APPROVE GATE · ≤ ${capLabel}`
+                : guardModeReadOnly
+                  ? 'READ-ONLY'
+                  : 'PAPER ONLY'}
             </span>
           </div>
-          <span className="text-[11.5px] font-mono-num" style={{ color: 'var(--text-muted)' }}>
-            Single-use SHA-256 bound · TTL {ttlSecs}s
-          </span>
+          <div className="flex items-center gap-2">
+            {onToggleAlerts && (
+              <button
+                type="button"
+                data-testid="alerts-toggle-risk"
+                aria-pressed={alertsEnabled}
+                onClick={onToggleAlerts}
+                className="th-chip-btn !h-[24px] !px-2 text-[11px]"
+                title="Toggle desktop notifications and subtle two-tone chime for new pending live approvals"
+              >
+                {alertsEnabled ? 'Alerts: On' : 'Alerts: Off'}
+              </button>
+            )}
+            <span className="text-[11.5px] font-mono-num" style={{ color: 'var(--text-muted)' }}>
+              Single-use SHA-256 bound · TTL {ttlSecs}s
+            </span>
+          </div>
         </div>
 
         <p className="m-0 text-[12px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>

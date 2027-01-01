@@ -78,6 +78,15 @@ jobs:
       - name: Check Python SDK crate (th-py)
         run: cargo check --manifest-path crates/th-py/Cargo.toml --features pyo3/extension-module
 
+      - name: Linux musl static compile check
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          cargo check --target x86_64-unknown-linux-musl -p th-cli --bin tapehelm
+
   python-sdk-e2e:
     name: Python SDK E2E (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

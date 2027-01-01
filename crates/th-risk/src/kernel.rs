@@ -48,9 +48,9 @@ impl Default for RiskConfig {
             consecutive_loss_limit: 3,
             revenge_cooldown_ns: 15 * NS_PER_MIN,
             max_orders_per_sec: 9,
-            max_orders_per_min: 380,
-            max_orders_per_day: 4_800,
-            max_mods_per_order: 24,
+            max_orders_per_min: 400,
+            max_orders_per_day: 5_000,
+            max_mods_per_order: 25,
             sebi_algo_guard: true,
         }
     }
@@ -153,7 +153,7 @@ impl RiskKernel {
             .or_insert(0);
         if *count >= self.config.max_mods_per_order {
             return blocked(
-                "RATE_LIMIT_SHAPER",
+                "MAX_ORDER_MODS_EXCEEDED",
                 format!(
                     "order {client_order_id} reached max modifications ({})",
                     self.config.max_mods_per_order
@@ -274,13 +274,13 @@ impl RiskKernel {
         }
         if self.orders_min.len() >= self.config.max_orders_per_min as usize {
             return blocked(
-                "RATE_LIMIT_SHAPER",
+                "RATE_LIMIT_MINUTE_EXCEEDED",
                 format!("per-minute cap {} reached", self.config.max_orders_per_min),
             );
         }
         if self.orders_day.len() >= self.config.max_orders_per_day as usize {
             return blocked(
-                "RATE_LIMIT_SHAPER",
+                "RATE_LIMIT_DAILY_EXCEEDED",
                 format!("per-day cap {} reached", self.config.max_orders_per_day),
             );
         }
@@ -493,7 +493,41 @@ mod tests {
         assert_eq!(k.record_order_modify("m1"), RiskVerdict::Allowed);
         assert_eq!(
             rule_of(&k.record_order_modify("m1")),
-            Some("RATE_LIMIT_SHAPER")
+            Some("MAX_ORDER_MODS_EXCEEDED")
+        );
+    }
+
+    #[test]
+    fn zerodha_minute_daily_and_mod_rate_limits_return_distinct_rules() {
+        let mut k = RiskKernel::new(RiskConfig {
+            max_orders_per_sec: 100,
+            max_orders_per_min: 2,
+            max_orders_per_day: 3,
+            max_mods_per_order: 25,
+            ..Default::default()
+        });
+        let snap = PortfolioSnapshot::default();
+        let px = Price::from_raw(1_000_000);
+        assert_eq!(k.evaluate(&make_intent("m1", Side::Buy, 1), px, &snap, 100), RiskVerdict::Allowed);
+        assert_eq!(k.evaluate(&make_intent("m2", Side::Buy, 1), px, &snap, 200), RiskVerdict::Allowed);
+        assert_eq!(
+            rule_of(&k.evaluate(&make_intent("m3", Side::Buy, 1), px, &snap, 300)),
+            Some("RATE_LIMIT_MINUTE_EXCEEDED")
+        );
+        // Slide past 1 minute window -> 3rd daily order succeeds, 4th trips daily cap.
+        let t2 = NS_PER_MIN + 500;
+        assert_eq!(k.evaluate(&make_intent("d3", Side::Buy, 1), px, &snap, t2), RiskVerdict::Allowed);
+        assert_eq!(
+            rule_of(&k.evaluate(&make_intent("d4", Side::Buy, 1), px, &snap, t2 + 10)),
+            Some("RATE_LIMIT_DAILY_EXCEEDED")
+        );
+        // 25 modifications pass, 26th trips MAX_ORDER_MODS_EXCEEDED.
+        for _ in 0..25 {
+            assert_eq!(k.record_order_modify("ord-25"), RiskVerdict::Allowed);
+        }
+        assert_eq!(
+            rule_of(&k.record_order_modify("ord-25")),
+            Some("MAX_ORDER_MODS_EXCEEDED")
         );
     }
 

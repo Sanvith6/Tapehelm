@@ -1743,7 +1743,7 @@ dependencies = [
 
 [[package]]
 name = "th-audit"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "serde",
  "th-book",
@@ -1754,7 +1754,7 @@ dependencies = [
 
 [[package]]
 name = "th-book"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "th-core",
  "thiserror 2.0.24",
@@ -1762,7 +1762,7 @@ dependencies = [
 
 [[package]]
 name = "th-chaos"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "sha2 0.10.9",
  "tempfile",
@@ -1775,7 +1775,7 @@ dependencies = [
 
 [[package]]
 name = "th-cli"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -1783,6 +1783,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "th-audit",
  "th-book",
@@ -1803,7 +1804,7 @@ dependencies = [
 
 [[package]]
 name = "th-compat"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "axum",
  "http-body-util",
@@ -1824,7 +1825,7 @@ dependencies = [
 
 [[package]]
 name = "th-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "serde",
  "thiserror 2.0.24",
@@ -1832,7 +1833,7 @@ dependencies = [
 
 [[package]]
 name = "th-dhan"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "axum",
  "reqwest",
@@ -1845,7 +1846,7 @@ dependencies = [
 
 [[package]]
 name = "th-kite"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1856,7 +1857,7 @@ dependencies = [
 
 [[package]]
 name = "th-mcp"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "reqwest",
  "serde",
@@ -1872,7 +1873,7 @@ dependencies = [
 
 [[package]]
 name = "th-mock-kite"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1882,7 +1883,7 @@ dependencies = [
 
 [[package]]
 name = "th-risk"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1891,7 +1892,7 @@ dependencies = [
 
 [[package]]
 name = "th-server"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "axum",
  "getrandom 0.2.17",
@@ -1923,7 +1924,7 @@ dependencies = [
 
 [[package]]
 name = "th-store"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -1939,7 +1940,7 @@ dependencies = [
 
 [[package]]
 name = "th-sync"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "chacha20poly1305",
  "crc32fast",
@@ -1955,7 +1956,7 @@ dependencies = [
 
 [[package]]
 name = "th-wal"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "crc32fast",
  "sha2 0.10.9",

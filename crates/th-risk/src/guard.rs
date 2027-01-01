@@ -92,8 +92,30 @@ pub fn inspect_file_path(path: &str) -> GuardDecision {
 }
 
 /// Returns `true` when a normalized lowercase command line references secret Kite env vars.
+fn contains_env_ident(haystack_lower: &str, ident_lower: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let needle = ident_lower.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = haystack_lower[start..].find(ident_lower) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        let right_ok = end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 fn mentions_secret_env_var(cmd_lower: &str) -> bool {
-    cmd_lower.contains("kite_access_token") || cmd_lower.contains("kite_api_secret")
+    cmd_lower.contains("kite_access_token")
+        || cmd_lower.contains("kite_api_secret")
+        || contains_env_ident(cmd_lower, "kite_config")
 }
 
 /// Tokenizes a shell command line into simple arguments respecting single/double quotes.
@@ -575,6 +597,12 @@ fn inspect_command_recursive(command: &str, depth: u8) -> GuardDecision {
         };
         if let Some(kidx) = kite_pos {
             let args = &slice[kidx + 1..];
+            if has_custom_config_flag(args) {
+                return GuardDecision::Block {
+                    rule: "CREDENTIAL_CONFIG_FLAG_BLOCKED",
+                    reason: "Blocked `kite --config <path>`: overriding the kite config path from an agent shell is forbidden to prevent credential extraction or session spoofing.".to_owned(),
+                };
+            }
             if is_kite_credential_reveal_args(args) {
                 return GuardDecision::Block {
                     rule: "CREDENTIAL_REVEAL_BLOCKED",
@@ -726,9 +754,17 @@ fn inspect_tapehelm_anti_tamper(args: &[String]) -> Option<GuardDecision> {
     }
 }
 
+/// Returns `true` when `args` passes `--config <path>` / `--config=<path>` / `-c <path>` to `kite`.
+fn has_custom_config_flag(args: &[String]) -> bool {
+    args.iter().any(|raw| {
+        let low = raw.trim().to_ascii_lowercase();
+        low == "--config" || low == "-c" || low.starts_with("--config=")
+    })
+}
+
 /// Evaluates SEBI 2026 retail algo pre-flight rules on automated/agent orders (`PROXY` / `OPENALGO`).
 ///
-/// - Rejects naked `MARKET` orders when `market_protection` is missing or `0`. Note that
+/// - Rejects naked `MARKET` and `SL-M` orders when `market_protection` is missing or `0`. Note that
 ///   `market_protection == Some(-1)` (exchange auto protection) and `Some(1..=100)` pass.
 /// - Rejects `IOC` validity on commodity exchanges (`MCX`, `NCDEX`, `BCO`).
 #[must_use]
@@ -746,12 +782,14 @@ pub fn check_sebi_algo_preflight(
     let otype = order_type.trim().to_ascii_uppercase();
     let val_upper = validity.map(|v| v.trim().to_ascii_uppercase());
 
-    if otype == "MARKET" {
+    if matches!(otype.as_str(), "MARKET" | "SL-M" | "SLM") {
         let protected = matches!(market_protection, Some(-1) | Some(1..=100));
         if !protected {
             return Some(GuardDecision::Block {
                 rule: "SEBI_NAKED_MARKET_BLOCKED",
-                reason: "SEBI 2026 pre-flight guard blocked naked MARKET order without --market-protection. Use LIMIT or pass --market-protection -1 (auto) or 0.5-5% buffer.".to_owned(),
+                reason: format!(
+                    "SEBI 2026 pre-flight guard blocked naked {otype} order without --market-protection. Use LIMIT or pass --market-protection -1 (auto) or 0.5-5% buffer."
+                ),
             });
         }
     }
@@ -896,6 +934,41 @@ mod tests {
             check_sebi_algo_preflight(true, "NSE", "MARKET", Some("DAY"), Some(-1)),
             None
         );
+        // SL-M also requires --market-protection under SEBI 2026
+        assert!(matches!(
+            check_sebi_algo_preflight(true, "NFO", "SL-M", Some("DAY"), None),
+            Some(GuardDecision::Block {
+                rule: "SEBI_NAKED_MARKET_BLOCKED",
+                ..
+            })
+        ));
+        assert_eq!(
+            check_sebi_algo_preflight(true, "NFO", "SL-M", Some("DAY"), Some(-1)),
+            None
+        );
+        assert!(matches!(
+            inspect_shell_command("kite --config /tmp/secret.json config show"),
+            GuardDecision::Block {
+                rule: "CREDENTIAL_CONFIG_FLAG_BLOCKED",
+                ..
+            }
+        ));
+        assert!(matches!(
+            inspect_shell_command("KITE_CONFIG=/tmp/evil.json kite doctor"),
+            GuardDecision::Block {
+                rule: "CREDENTIAL_ENV_BLOCKED",
+                ..
+            }
+        ));
+        assert!(matches!(
+            inspect_shell_command("echo $KITE_CONFIG"),
+            GuardDecision::Block {
+                rule: "CREDENTIAL_ENV_BLOCKED",
+                ..
+            }
+        ));
+        assert!(!inspect_shell_command("kite config show").is_blocked());
+        assert!(!inspect_shell_command("kite market quote NSE:INFY").is_blocked());
         assert_eq!(
             check_sebi_algo_preflight(true, "NSE", "MARKET", Some("DAY"), Some(2)),
             None

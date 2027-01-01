@@ -28,6 +28,7 @@ import {
 interface L2WorkspaceProps {
   paper: PaperResponse | null;
   kiteAccount: KiteAccountResponse | null;
+  kiteSessionStatus?: 'active' | 'expired' | 'mock';
   kiteAccountLoading: boolean;
   onRefreshKiteAccount: () => Promise<void>;
   selectedBookToken: number | null;
@@ -339,6 +340,17 @@ export function L2Workspace(props: L2WorkspaceProps) {
               </span>
               <span className="th-badge th-badge-info">Read-Only · No Live Orders Sent</span>
               {kiteAcct.stale && <span className="th-badge th-badge-warn">Cached</span>}
+            </div>
+          ) : props.kiteSessionStatus === 'expired' && !paper?.demo_replay ? (
+            <div className="flex items-center gap-2 text-[12px] min-w-0 flex-wrap" data-testid="kite-session-expired-banner">
+              <span className="th-dot th-dot-warn" />
+              <span style={{ color: 'var(--text-secondary)' }}>
+                Kite session expired — run{' '}
+                <code className="font-mono-num" style={{ color: 'var(--text-primary)' }}>
+                  kite auth login
+                </code>{' '}
+                in your terminal, then click Refresh
+              </span>
             </div>
           ) : (
             <div className="flex items-center gap-2 text-[12px] min-w-0 flex-wrap">
