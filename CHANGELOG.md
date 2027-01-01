@@ -3,6 +3,31 @@
 All notable changes to **Tapehelm** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-30
+
+Core "Pen Cap" completion: 3-mode guard engine (`readonly` / `paper` / `approve`) with deterministic auto-recap timers, terminal-only `tapehelm approve --watch`, opt-in browser Desktop Notification + chime alerts, exact Zerodha rate limits + `SL-M` protection, 0-DTE GEX safety, `tapehelm upgrade`, and static Linux `musl` (`x86_64` + `aarch64`) release binaries.
+
+### Added
+- **Three-Mode Guard Engine & Auto-Recap Timer (`th-risk`, `th-cli`, `th-server`, `th-mcp`):**
+  - Added strict `GuardMode::ReadOnly` (`tapehelm mode readonly`) blocking every mutating `--confirm` write with `READ_ONLY_MODE_BLOCKED` (`paper: false`, `real_kite_spawns: 0`) while allowing reads and `--dry-run`.
+  - Added `--for <DURATION>` (`15m`, `30m`, `1h`, `2h`) and `--until-close` (`15:30:00 IST` NSE close with `15m` post-close fallback) to `tapehelm mode approve` plus an interactive auto-recap prompt (default `30m`). Expired `approve` windows fail closed to `paper` on load and persist `AUTO_RECAPPED_EXPIRED`.
+  - Updated interactive `tapehelm init` with the 3-mode picker (`Paper` / `Read-Only` / `Live + Two-Key Approval`) and exposed `expires_at_epoch_ms` / `remaining_secs` across `mode --json`, `/api/health`, and MCP `check_risk_status`.
+- **Unmissable Approval UX & Terminal Watch Mode (`th-cli`, `ui/`):**
+  - Added TTY-locked `tapehelm approve --watch` for browserless terminal approval queues.
+  - Added opt-in **Alerts: Off / On** toggle (`localStorage`-persisted) firing OS `Notification` + subtle two-tone Web Audio API chime for new pending live approvals, plus TopBar `READ-ONLY`, live countdown `LIVE · 2-KEY (<timer>)`, and IST NSE session state (`NSE: Pre-Open` / `NSE Feed: Live` / `NSE: Closed (Last Tick)`) indicators.
+- **`tapehelm upgrade` & Static Linux `musl` Releases (`th-cli`, `.github/workflows/`, `scripts/install.sh`):**
+  - Added `tapehelm upgrade [--check] [--version <X.Y.Z>] [--json]` with SHA-256 verification on Unix and PowerShell installer guidance on Windows, plus updated `tapehelm completions <bash|zsh|fish|powershell>`.
+  - Upgraded Linux release binaries to statically linked `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (verified zero `glibc` dependency in CI & Release), added Apple Silicon Rosetta 2 detection and `TAPEHELM_VERSION` normalization in POSIX `scripts/install.sh`.
+
+### Fixed
+- **Zerodha Rate Limits, `SL-M` Protection & Credential Hardening (`th-risk`):**
+  - Added distinct deterministic rate-limit rules (`RATE_LIMIT_MINUTE_EXCEEDED` at `400/min`, `RATE_LIMIT_DAILY_EXCEEDED` at `5,000/day`, `MAX_ORDER_MODS_EXCEEDED` at `25` mods/order).
+  - Extended SEBI 2026 `SEBI_NAKED_MARKET_BLOCKED` to cover naked `SL-M` orders without `--market-protection`.
+  - Blocked `kite --config <path>` (`CREDENTIAL_CONFIG_FLAG_BLOCKED`) and `$KITE_CONFIG` (`CREDENTIAL_ENV_BLOCKED`) exfiltration attempts.
+- **0-DTE GEX Safety & Kite Session-Expiry Recovery (`th-store`, `th-server`, `ui/`):**
+  - Clamped 0-DTE time-to-expiry to a `>= 1 minute` floor (`1 / 525_600` years) and guarded denominators so expiry-day options never produce `NaN`/`Inf`.
+  - Exposed `kite_session_status: "active" | "expired" | "mock"` in `/api/health` and rendered a calm inline recovery banner in `My Kite` when the daily Zerodha session expires.
+
 ## [0.4.1] - 2026-12-30
 
 Institutional Obsidian Desk / Kite Studio UI overhaul, credential-reveal & `--confirm` variant hardening (`5/5` guard test), interactive `tapehelm init` mode & PATH shield onboarding, per-strike GEX Zero-Gamma Flip + directional wall badges, Codex TOML & global Antigravity hooks, and always-visible Two-Key Approval UX.

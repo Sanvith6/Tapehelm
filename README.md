@@ -47,10 +47,10 @@ flowchart LR
 
 ### Option A: Verified Release Binary + SLSA Provenance (Recommended)
 
-Download the archive and `SHA256SUMS.txt` for your platform from [GitHub Releases (`v0.4.1`)](https://github.com/Sanvith6/Tapehelm/releases/tag/v0.4.1) (`linux-x86_64`, `macos-arm64`, `macos-x86_64`, `windows-x86_64`), then verify GitHub build provenance before unpacking:
+Download the archive and `SHA256SUMS.txt` for your platform from [GitHub Releases (`v0.5.0`)](https://github.com/Sanvith6/Tapehelm/releases/tag/v0.5.0) (static `linux-x86_64-musl`, static `linux-aarch64-musl`, `macos-arm64`, `macos-x86_64`, `windows-x86_64`), then verify GitHub build provenance before unpacking:
 
 ```sh
-gh attestation verify tapehelm-v0.4.1-<platform>.tar.gz \
+gh attestation verify tapehelm-v0.5.0-<platform>.tar.gz \
   --repo Sanvith6/Tapehelm \
   --signer-workflow Sanvith6/Tapehelm/.github/workflows/release.yml
 ```
@@ -89,26 +89,29 @@ cargo build --release -p th-cli
 
 ### Track 1 — `kite-cli` & AI-Agent Protection (Paper Sandbox + Two-Key Human Approval)
 
-**1-prompt setup (pinned to immutable release tag `v0.4.1`):** Paste this into Antigravity, Claude Code, Cursor, or Codex:
+**1-prompt setup (pinned to immutable release tag `v0.5.0`):** Paste this into Antigravity, Claude Code, Cursor, or Codex:
 
-> Fetch `https://raw.githubusercontent.com/Sanvith6/Tapehelm/v0.4.1/skills/prompt.md` and follow it step by step to install Tapehelm, run `tapehelm init`, and verify protection.
+> Fetch `https://raw.githubusercontent.com/Sanvith6/Tapehelm/v0.5.0/skills/prompt.md` and follow it step by step to install Tapehelm, run `tapehelm init`, and verify protection.
 
-*(Pinning to `v0.4.1` rather than `main` prevents an agent from pulling mutable instructions between releases.)*
+*(Pinning to `v0.5.0` rather than `main` prevents an agent from pulling mutable instructions between releases.)*
 
 Or run the 1-command onboarding directly in your terminal:
 
 ```sh
-# 1. Auto-detect AI IDEs (Antigravity, Claude Code, Cursor, Codex), wire hooks + MCP, and run 5/5 guard test
+# 1. Auto-detect AI IDEs (Antigravity, Claude Code, Cursor, Codex), wire hooks + MCP, pick mode, and run 5/5 guard test
 tapehelm init
 
 # 2. Restart/reload MCP in your AI IDE, then optionally enable transparent terminal-wide `kite` protection:
 tapehelm shield on           # reversible PATH shim (~/.tapehelm/shield/bin); revert anytime with `tapehelm shield off`
 
-# 3. Optional: opt into Two-Key Human Approval for live `--confirm` orders (interactive TTY required)
-tapehelm mode approve --max-order-value-inr 25000 --ttl 60
+# 3. Choose one of three explicit fail-closed execution modes:
+tapehelm mode paper                                                   # Default: L2 paper sandbox (0 live orders)
+tapehelm mode readonly                                                # Strict: blocks ALL --confirm writes (0 paper fills)
+tapehelm mode approve --max-order-value-inr 25000 --for 30m           # Two-Key Human Approval (auto-recaps to paper after 30m)
+tapehelm mode approve --max-order-value-inr 25000 --until-close       # Auto-recaps at 15:30 IST NSE close
 ```
 
-- **Silent zero-browser mode vs. local console:** `tapehelm hook check`, `tapehelm kite`, `tapehelm shield`, and `tapehelm mcp serve` work headlessly in `paper` mode (zero live orders). Run `tapehelm up` for the visual 4-tab desk, Kill Switch, and browser **Pending Live Approval** banner (auto-opens unless `--no-open` or `CI=true`, and falls back to a free loopback port if `7700` is busy).
+- **Silent zero-browser mode vs. local console:** `tapehelm hook check`, `tapehelm kite`, `tapehelm shield`, and `tapehelm mcp serve` work headlessly in `paper` or `readonly` mode (zero live orders). Run `tapehelm up` for the visual 4-tab desk, Kill Switch, opt-in browser Desktop Notification + chime alerts, and **Pending Live Approval** banner — or stay 100% in the terminal with `tapehelm approve --watch`.
 - **Terminal-native controls (no browser required):**
 
 ```sh
@@ -117,8 +120,10 @@ tapehelm status --json                  # Live console or offline WAL Kill Switc
 tapehelm kill --reason "manual halt"    # Immediately latch Kill Switch (console API or offline WAL)
 tapehelm unkill                         # Clear paper Kill Switch
 tapehelm approvals                      # List pending live approvals + 4-char confirmation codes
+tapehelm approve --watch                # Interactive terminal approval queue (TTY-locked, no browser needed)
 tapehelm approve APR-000001             # Interactive TTY single-use sign-off (rejects piped stdin)
 tapehelm reject APR-000001              # Reject pending live command
+tapehelm upgrade --check                # Check GitHub Releases for newer Tapehelm versions (--json supported)
 tapehelm completions powershell         # Offline shell completions (powershell|bash|zsh|fish)
 ```
 
@@ -139,12 +144,12 @@ tapehelm completions powershell         # Offline shell completions (powershell|
 
 Tapehelm is written in zero-`unsafe` Rust for **accounting correctness, crash determinism, and single-binary auditability** — not HFT latency marketing.
 
-| Design Dimension | Typical Python Paper Scripts | Tapehelm (`v0.4.1`) |
+| Design Dimension | Typical Python Paper Scripts | Tapehelm (`v0.5.0`) |
 | --- | --- | --- |
 | **Accounting correctness** | IEEE-754 `float` rounding drift | Fixed-point integer paise (`Price(i64)` scaled `×10_000`, `i64` ledger balances, `i128` notional/fee/MTM/FIFO accumulators) — **`0 paise` drift across `1M × 2` differential-fuzzed ops** |
 | **Crash safety & replay** | Volatile in-memory state or ad-hoc SQLite | 26-byte CRC32 binary WAL with torn-tail recovery, SHA-256 replay parity, and durable Kill Switch re-latch across restarts |
-| **Auditability & supply chain** | Virtualenv + transitive package tree | Single **`19.36 MB`** static binary (`0` Rust `unsafe` lines, `0` disallowed floats, `192` automated tests across `15/15` gates, GitHub SLSA provenance) |
-| **India-specific fidelity** | LTP fills / generic or US fee models | 5-level NSE depth + resting `LIMIT`/`SL`/`SL-M`/`TRAILING_SL`, post-April 2026 Indian statutory charges, SEBI 2026 naked-`MARKET` & commodity-`IOC` pre-flight checks (`tapehelm kite` + MCP), and default rate caps (`9/s`, `380/m`, `4,800/d`, `24` mods) intentionally inside `kite-cli` limits (`10/s`, `400/m`, `5,000/d`, `25` mods) |
+| **Auditability & supply chain** | Virtualenv + transitive package tree | Single **`~19.5 MB`** static binary (static Linux `musl` x86_64/arm64, macOS universal targets, Windows x64; `0` Rust `unsafe` lines, `0` disallowed floats, `200+` automated tests across `15/15` gates, GitHub SLSA provenance) |
+| **India-specific fidelity** | LTP fills / generic or US fee models | 5-level NSE depth + resting `LIMIT`/`SL`/`SL-M`/`TRAILING_SL`, post-April 2026 Indian statutory charges, SEBI 2026 naked-`MARKET`/`SL-M` & commodity-`IOC` pre-flight checks (`tapehelm kite` + MCP), and Zerodha Kite rate caps (`9/s`, `400/m`, `5,000/d`, `25` mods/order) |
 | **License** | Often GPL / AGPL | **Apache-2.0** |
 
 > **What differential fuzzing actually caught:** An earlier 100k-op differential fuzz run caught a real **2-paisa accounting drift** from rounding `mark * qty` and `avg_entry_price * qty` independently after multi-level sub-paisa VWAP fills. Tracking exact signed integer `cost_basis_paise` in `PaperLedger` eliminated the drift (`max_conservation_drift_paise = 0` across `1M × 2` ops).
@@ -153,9 +158,11 @@ Tapehelm is written in zero-`unsafe` Rust for **accounting correctness, crash de
 
 ---
 
-## Limitations, Non-Goals & Recommended Safe Setup
+## Scope, Boundaries & Recommended Safe Setup
 
-Tapehelm is intentionally narrow. Do not treat paper fills or audit output as a live execution guarantee:
+Tapehelm enforces local guardrails on **CLI `--confirm` writes via `tapehelm shield` (`PATH` shim) and AI-agent `PreToolUse` hooks, local stdio MCP tools, and credential-leak commands** (`config.json`, `KITE_ACCESS_TOKEN`, `KITE_CONFIG`, `--config`, `config show --reveal`). What sits **outside** its boundary: interactive `b`/`s` hotkeys inside `kite`'s full-screen TUI, direct full-path binary invocations that bypass `PATH`, and custom scripts calling Zerodha REST APIs directly with raw tokens.
+
+Tapehelm is also intentionally narrow as a simulator — do not treat paper fills or audit output as a live execution guarantee:
 
 - **No exchange queue priority:** Resting `LIMIT` orders do not model FIFO position at top-of-book.
 - **No hidden or iceberg liquidity:** The matcher sees only the 5 visible depth levels emitted by broker feeds.

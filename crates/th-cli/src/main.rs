@@ -159,6 +159,7 @@ fn main() -> ExitCode {
         "approve" => return cmd_approve(rest),
         "reject" => return cmd_reject(rest),
         "agent" => return agent::cmd_agent_exit(rest),
+        "upgrade" => return cmd_upgrade(rest),
         "completions" => cmd_completions(rest),
         "mcp" => cmd_mcp(rest),
         other => {
@@ -330,6 +331,10 @@ fn print_subcommand_usage(sub: &str) -> bool {
                tapehelm guard --exec -- <CMD> [ARGS...]\n\
              Runs the 3-check zero-side-effect firewall self-proof or guards a command before executing directly (no shell).\n"
         }
+        "upgrade" => {
+            "Usage: tapehelm upgrade [--check] [--version <X.Y.Z>] [--json]\n\
+             Checks GitHub Releases for newer Tapehelm versions or upgrades in place with SHA-256 verification.\n"
+        }
         "completions" => {
             "Usage: tapehelm completions <bash|zsh|fish|powershell>\n\
              Prints shell completion script to stdout.\n"
@@ -474,16 +479,16 @@ fn cmd_completions(args: &[String]) -> Result<(), String> {
         .ok_or_else(|| "expected shell: bash|zsh|fish|powershell".to_owned())?;
     let script = match shell.as_str() {
         "bash" => {
-            "_tapehelm_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n  COMPREPLY=( $(compgen -W \"version init shield status kill unkill mode approvals approve reject doctor audit replay record archive up daemon connect watch agent hook guard kite mcp completions --config --help --version --broker --mode --max-daily-loss --webhook --once --no-live --mock --no-open --reason --json\" -- \"$cur\") )\n}\ncomplete -F _tapehelm_completions tapehelm"
+            "_tapehelm_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n  COMPREPLY=( $(compgen -W \"version init shield status kill unkill mode approvals approve reject doctor audit replay record archive up daemon connect watch agent hook guard kite mcp upgrade completions --config --help --version --broker --mode --for --until-close --watch --check --max-daily-loss --webhook --once --no-live --mock --no-open --reason --json\" -- \"$cur\") )\n}\ncomplete -F _tapehelm_completions tapehelm"
         }
         "zsh" => {
-            "#compdef tapehelm\n_tapehelm() {\n  local -a cmds\n  cmds=(version init shield status kill unkill mode approvals approve reject doctor audit replay record archive up daemon connect watch agent hook guard kite mcp completions)\n  _describe 'command' cmds\n}\ncompdef _tapehelm tapehelm"
+            "#compdef tapehelm\n_tapehelm() {\n  local -a cmds\n  cmds=(version init shield status kill unkill mode approvals approve reject doctor audit replay record archive up daemon connect watch agent hook guard kite mcp upgrade completions)\n  _describe 'command' cmds\n}\ncompdef _tapehelm tapehelm"
         }
         "fish" => {
-            "complete -c tapehelm -f -a \"version init shield status kill unkill mode approvals approve reject doctor audit replay record archive up daemon connect watch agent hook guard kite mcp completions\"\ncomplete -c tapehelm -l config -d 'Config file path'\ncomplete -c tapehelm -l max-daily-loss -d 'Daily loss cap in INR'\ncomplete -c tapehelm -l webhook -d 'HTTPS alert webhook URL'\ncomplete -c tapehelm -l once -d 'Run single watch poll'\ncomplete -c tapehelm -l no-live -d 'Offline doctor check only'\ncomplete -c tapehelm -l mock -d 'Run offline demo replay'\ncomplete -c tapehelm -l no-open -d 'Do not auto-open browser'\ncomplete -c tapehelm -l json -d 'JSON output'"
+            "complete -c tapehelm -f -a \"version init shield status kill unkill mode approvals approve reject doctor audit replay record archive up daemon connect watch agent hook guard kite mcp upgrade completions\"\ncomplete -c tapehelm -l config -d 'Config file path'\ncomplete -c tapehelm -l max-daily-loss -d 'Daily loss cap in INR'\ncomplete -c tapehelm -l webhook -d 'HTTPS alert webhook URL'\ncomplete -c tapehelm -l once -d 'Run single watch poll'\ncomplete -c tapehelm -l no-live -d 'Offline doctor check only'\ncomplete -c tapehelm -l mock -d 'Run offline demo replay'\ncomplete -c tapehelm -l no-open -d 'Do not auto-open browser'\ncomplete -c tapehelm -l check -d 'Check for newer Tapehelm release'\ncomplete -c tapehelm -l watch -d 'Watch pending live approvals in terminal'\ncomplete -c tapehelm -l json -d 'JSON output'"
         }
         "powershell" | "pwsh" => {
-            "Register-ArgumentCompleter -Native -CommandName tapehelm -ScriptBlock {\n  param($wordToComplete)\n  @('version','init','shield','status','kill','unkill','mode','approvals','approve','reject','doctor','audit','replay','record','archive','up','daemon','connect','watch','agent','hook','guard','kite','mcp','completions','--config','--broker','--mode','--max-daily-loss','--webhook','--once','--no-live','--mock','--no-open','--reason','--json','--help') | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n}"
+            "Register-ArgumentCompleter -Native -CommandName tapehelm -ScriptBlock {\n  param($wordToComplete)\n  @('version','init','shield','status','kill','unkill','mode','approvals','approve','reject','doctor','audit','replay','record','archive','up','daemon','connect','watch','agent','hook','guard','kite','mcp','upgrade','completions','--config','--broker','--mode','--for','--until-close','--watch','--check','--max-daily-loss','--webhook','--once','--no-live','--mock','--no-open','--reason','--json','--help') | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n}"
         }
         other => return Err(format!("unsupported shell '{other}' (use bash|zsh|fish|powershell)")),
     };
@@ -3907,6 +3912,292 @@ fn cmd_connect(args: &[String]) -> Result<(), String> {
     })
 }
 
+fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn is_newer_semver(current: &str, latest: &str) -> bool {
+    match (parse_semver_tuple(current), parse_semver_tuple(latest)) {
+        (Some(cur), Some(lat)) => lat > cur,
+        _ => false,
+    }
+}
+
+fn build_upgrade_check_json(current: &str, latest: &str, repo: &str) -> serde_json::Value {
+    let cur_clean = current.trim().trim_start_matches(['v', 'V']);
+    let lat_clean = latest.trim().trim_start_matches(['v', 'V']);
+    let tag = format!("v{lat_clean}");
+    json!({
+        "current_version": cur_clean,
+        "latest_version": lat_clean,
+        "update_available": is_newer_semver(cur_clean, lat_clean),
+        "release_url": format!("https://github.com/{repo}/releases/tag/{tag}")
+    })
+}
+
+fn fetch_latest_release_tag(repo: &str) -> Result<String, String> {
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .user_agent(format!("tapehelm/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("failed to build HTTP client: {e}"))?;
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let resp = client
+        .get(&url)
+        .send()
+        .map_err(|e| format!("failed to fetch {url}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("GitHub API returned HTTP {}", resp.status()));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .map_err(|e| format!("failed to parse GitHub release JSON: {e}"))?;
+    body.get("tag_name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "GitHub release response missing tag_name".to_owned())
+}
+
+fn cmd_upgrade(args: &[String]) -> ExitCode {
+    let mut check_only = false;
+    let mut json_mode = false;
+    let mut target_version: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--check" => check_only = true,
+            "--json" => json_mode = true,
+            "--version" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("error: missing version after --version (e.g. 0.5.0)");
+                    return ExitCode::from(2);
+                };
+                if parse_semver_tuple(v).is_none() {
+                    eprintln!("error: invalid semver '{v}' (expected X.Y.Z)");
+                    return ExitCode::from(2);
+                }
+                target_version = Some(v.trim().trim_start_matches(['v', 'V']).to_owned());
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown upgrade flag '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let repo = std::env::var("TAPEHELM_REPO")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Sanvith6/Tapehelm".to_owned());
+    let current = env!("CARGO_PKG_VERSION");
+
+    if check_only {
+        let latest_tag = match fetch_latest_release_tag(&repo) {
+            Ok(t) => t,
+            Err(err) => {
+                if json_mode {
+                    println!("{}", json!({ "ok": false, "error": err }));
+                } else {
+                    eprintln!("error: {err}");
+                }
+                return ExitCode::from(1);
+            }
+        };
+        let payload = build_upgrade_check_json(current, &latest_tag, &repo);
+        if json_mode {
+            if let Ok(s) = serde_json::to_string_pretty(&payload) {
+                println!("{s}");
+            }
+        } else {
+            let latest = payload["latest_version"].as_str().unwrap_or(&latest_tag);
+            let url = payload["release_url"].as_str().unwrap_or("");
+            if payload["update_available"].as_bool().unwrap_or(false) {
+                println!("Update available: tapehelm {current} -> {latest}");
+                println!("Release: {url}");
+                println!("Run `tapehelm upgrade` to install.");
+            } else {
+                println!("tapehelm {current} is up to date (latest: {latest}).");
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let version_str = match target_version {
+        Some(v) => v,
+        None => match fetch_latest_release_tag(&repo) {
+            Ok(t) => t.trim_start_matches(['v', 'V']).to_owned(),
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::from(1);
+            }
+        },
+    };
+    let tag = format!("v{version_str}");
+
+    #[cfg(windows)]
+    {
+        let script_url = format!("https://raw.githubusercontent.com/{repo}/main/scripts/install.ps1");
+        let cmd_str = format!("$env:TAPEHELM_VERSION = '{tag}'; irm {script_url} | iex");
+        if json_mode {
+            println!(
+                "{}",
+                json!({
+                    "ok": true,
+                    "platform": "windows",
+                    "target_version": version_str,
+                    "install_command": cmd_str
+                })
+            );
+        } else {
+            println!("On Windows, run the verified PowerShell installer to upgrade safely (handles running .exe locks via .old rename):");
+            println!("  {cmd_str}");
+        }
+        ExitCode::SUCCESS
+    }
+
+    #[cfg(not(windows))]
+    {
+        match perform_unix_self_upgrade(&repo, &tag, json_mode) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                if json_mode {
+                    println!("{}", json!({ "ok": false, "error": err }));
+                } else {
+                    eprintln!("error: {err}");
+                }
+                ExitCode::from(1)
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn perform_unix_self_upgrade(repo: &str, tag: &str, json_mode: bool) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+
+    let target = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "x86_64-unknown-linux-musl",
+        ("linux", "aarch64") => "aarch64-unknown-linux-musl",
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        (os, arch) => return Err(format!("unsupported upgrade platform {os}/{arch}")),
+    };
+    let archive_name = format!("tapehelm-{tag}-{target}.tar.gz");
+    let base_url = format!("https://github.com/{repo}/releases/download/{tag}");
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(120))
+        .user_agent(format!("tapehelm/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("failed to build HTTP client: {e}"))?;
+
+    let sums_text = client
+        .get(format!("{base_url}/SHA256SUMS.txt"))
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .and_then(reqwest::blocking::Response::text)
+        .map_err(|e| format!("failed to download SHA256SUMS.txt: {e}"))?;
+    let expected_sha = sums_text
+        .lines()
+        .find_map(|line| {
+            let mut parts = line.split_whitespace();
+            let hash = parts.next()?;
+            let name = parts.next()?;
+            if name == archive_name {
+                Some(hash.to_ascii_lowercase())
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| format!("checksum entry not found for {archive_name}"))?;
+
+    let archive_bytes = client
+        .get(format!("{base_url}/{archive_name}"))
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .and_then(reqwest::blocking::Response::bytes)
+        .map_err(|e| format!("failed to download {archive_name}: {e}"))?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(&archive_bytes);
+    let actual_sha = format!("{:x}", hasher.finalize());
+    if actual_sha != expected_sha {
+        return Err(format!(
+            "SHA-256 mismatch for {archive_name}: expected {expected_sha}, got {actual_sha}"
+        ));
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "tapehelm-upgrade-{}-{}",
+        std::process::id(),
+        th_risk::guard_mode::now_epoch_ms()
+    ));
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+    let archive_path = tmp_dir.join(&archive_name);
+    std::fs::write(&archive_path, &archive_bytes).map_err(|e| e.to_string())?;
+
+    let status = std::process::Command::new("tar")
+        .args(["-xzf"])
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(&tmp_dir)
+        .status()
+        .map_err(|e| format!("failed to extract archive via tar: {e}"))?;
+    if !status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(format!("tar extraction failed with status {status}"));
+    }
+
+    let new_bin = tmp_dir
+        .join(format!("tapehelm-{tag}-{target}"))
+        .join("tapehelm");
+    let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let parent = current_exe
+        .parent()
+        .ok_or_else(|| "could not determine current binary parent dir".to_owned())?;
+    let staged = parent.join(format!(".tapehelm.upgrade.{}.tmp", std::process::id()));
+    std::fs::copy(&new_bin, &staged).map_err(|e| format!("failed to stage new binary: {e}"))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
+    }
+    std::fs::rename(&staged, &current_exe)
+        .map_err(|e| format!("failed to atomically replace {}: {e}", current_exe.display()))?;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    if json_mode {
+        println!(
+            "{}",
+            json!({
+                "ok": true,
+                "upgraded_to": tag,
+                "path": current_exe.display().to_string(),
+                "sha256": actual_sha
+            })
+        );
+    } else {
+        println!(
+            "Upgraded {} to {tag} (SHA-256 verified: {actual_sha}).",
+            current_exe.display()
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod path_hint_tests {
     use super::*;
@@ -3917,5 +4208,27 @@ mod path_hint_tests {
         assert_eq!(win, r#"PATH fix: $env:Path = "C:\Users\demo\bin;$env:Path""#);
         let unix = format_path_fix_hint(std::path::Path::new("/usr/local/bin"), false);
         assert_eq!(unix, r#"PATH fix: export PATH="/usr/local/bin:$PATH""#);
+    }
+
+    #[test]
+    fn upgrade_semver_comparison_and_json_shape_are_deterministic() {
+        assert_eq!(parse_semver_tuple("0.4.1"), Some((0, 4, 1)));
+        assert_eq!(parse_semver_tuple("v0.5.0"), Some((0, 5, 0)));
+        assert_eq!(parse_semver_tuple("V1.2.3-rc1"), Some((1, 2, 3)));
+        assert_eq!(parse_semver_tuple("invalid"), None);
+
+        assert!(is_newer_semver("0.4.1", "0.5.0"));
+        assert!(is_newer_semver("0.4.1", "v0.5.0"));
+        assert!(!is_newer_semver("0.5.0", "0.5.0"));
+        assert!(!is_newer_semver("0.5.0", "0.4.1"));
+
+        let v = build_upgrade_check_json("0.4.1", "v0.5.0", "Sanvith6/Tapehelm");
+        assert_eq!(v["current_version"], "0.4.1");
+        assert_eq!(v["latest_version"], "0.5.0");
+        assert_eq!(v["update_available"], true);
+        assert_eq!(
+            v["release_url"],
+            "https://github.com/Sanvith6/Tapehelm/releases/tag/v0.5.0"
+        );
     }
 }

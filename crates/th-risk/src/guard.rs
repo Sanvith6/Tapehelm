@@ -92,8 +92,30 @@ pub fn inspect_file_path(path: &str) -> GuardDecision {
 }
 
 /// Returns `true` when a normalized lowercase command line references secret Kite env vars.
+fn contains_env_ident(haystack_lower: &str, ident_lower: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let needle = ident_lower.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = haystack_lower[start..].find(ident_lower) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        let right_ok = end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 fn mentions_secret_env_var(cmd_lower: &str) -> bool {
-    cmd_lower.contains("kite_access_token") || cmd_lower.contains("kite_api_secret")
+    cmd_lower.contains("kite_access_token")
+        || cmd_lower.contains("kite_api_secret")
+        || contains_env_ident(cmd_lower, "kite_config")
 }
 
 /// Tokenizes a shell command line into simple arguments respecting single/double quotes.
@@ -931,6 +953,22 @@ mod tests {
                 ..
             }
         ));
+        assert!(matches!(
+            inspect_shell_command("KITE_CONFIG=/tmp/evil.json kite doctor"),
+            GuardDecision::Block {
+                rule: "CREDENTIAL_ENV_BLOCKED",
+                ..
+            }
+        ));
+        assert!(matches!(
+            inspect_shell_command("echo $KITE_CONFIG"),
+            GuardDecision::Block {
+                rule: "CREDENTIAL_ENV_BLOCKED",
+                ..
+            }
+        ));
+        assert!(!inspect_shell_command("kite config show").is_blocked());
+        assert!(!inspect_shell_command("kite market quote NSE:INFY").is_blocked());
         assert_eq!(
             check_sebi_algo_preflight(true, "NSE", "MARKET", Some("DAY"), Some(2)),
             None

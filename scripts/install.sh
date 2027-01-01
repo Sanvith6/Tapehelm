@@ -8,8 +8,16 @@ INSTALL_DIR="${TAPEHELM_INSTALL_DIR:-$HOME/.local/bin}"
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 
+# Detect Apple Silicon running under Rosetta 2 so M-series Macs install native arm64.
+if [ "${OS}" = "Darwin" ] && [ "${ARCH}" = "x86_64" ]; then
+  if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || printf '0')" = "1" ]; then
+    ARCH="arm64"
+  fi
+fi
+
 case "${OS}:${ARCH}" in
-  Linux:x86_64)   TARGET="x86_64-unknown-linux-gnu" ;;
+  Linux:x86_64)   TARGET="x86_64-unknown-linux-musl" ;;
+  Linux:aarch64|Linux:arm64) TARGET="aarch64-unknown-linux-musl" ;;
   Darwin:arm64)   TARGET="aarch64-apple-darwin" ;;
   Darwin:x86_64)  TARGET="x86_64-apple-darwin" ;;
   *)
@@ -25,7 +33,10 @@ if [ "${VERSION}" = "latest" ]; then
   }
   TAG="$(printf '%s\n' "${RELEASE_JSON}" | sed -n 's/.*"tag_name" *: *"\([^"]*\)".*/\1/p' | head -n 1)"
 else
-  TAG="${VERSION}"
+  case "${VERSION}" in
+    v*) TAG="${VERSION}" ;;
+    *)  TAG="v${VERSION}" ;;
+  esac
 fi
 
 if [ -z "${TAG}" ] || [ "${TAG}" = "latest" ]; then

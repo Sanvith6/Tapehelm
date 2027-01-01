@@ -74,7 +74,7 @@ fn cli_version_completions_doctor_audit_replay_record_and_archive() {
     for flag in ["--version", "-V"] {
         let out = Command::new(&bin).arg(flag).output().unwrap();
         assert_eq!(out.status.code(), Some(0));
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tapehelm 0.4.1");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tapehelm 0.5.0");
     }
 
     // completions for all 4 shells
@@ -1336,7 +1336,14 @@ async fn status_kill_unkill_and_completions_e2e() {
             .unwrap();
         assert!(out.status.success(), "completions {shell} failed");
         let txt = String::from_utf8_lossy(&out.stdout);
-        assert!(txt.contains("status") && txt.contains("kill") && txt.contains("unkill"));
+        assert!(
+            txt.contains("tapehelm")
+                && txt.contains("status")
+                && txt.contains("kill")
+                && txt.contains("unkill")
+                && txt.contains("upgrade"),
+            "completions {shell} missing expected commands: {txt}"
+        );
     }
 
     // 2. Offline status reads WAL cleanly when no console is running.
